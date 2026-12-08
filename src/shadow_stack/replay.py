@@ -195,7 +195,13 @@ def run_adapter(
 
 def run_log_checker(root: Path, checker: LogCheckerConfig) -> ReplayOutcome:
     """Run one production log/receipt invariant checker."""
-    logs = expand_input_globs(root, (checker.log_glob,))
+    # Receipts and run logs commonly live under .runs/ or .flows/; only skip
+    # version-control and dependency directories when expanding log globs.
+    logs = expand_input_globs(
+        root,
+        (checker.log_glob,),
+        skip_dirs=frozenset({".git", "__pycache__", "node_modules"}),
+    )
     if not logs:
         if checker.allow_empty_logs:
             return ReplayOutcome(

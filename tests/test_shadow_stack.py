@@ -17,6 +17,7 @@ from shadow_stack.config import (
     DoomLoopConfig,
     GateSpec,
     HygieneConfig,
+    LogCheckerConfig,
     ReplayAdapterConfig,
     ReplayConfig,
     SpecDriftConfig,
@@ -422,3 +423,41 @@ def test_init_doctor_and_cli_smoke(tmp_path: Path) -> None:
     (tmp_path / "go.mod").write_text("module example.com/demo2\n", encoding="utf-8")
     d2 = compute_gate_input_digest(tmp_path, spec)
     assert d1.digest != d2.digest
+
+
+def test_log_checker_reads_dot_runs_receipts(tmp_path: Path) -> None:
+    runs_dir = tmp_path / ".runs" / "gates"
+    runs_dir.mkdir(parents=True)
+    receipt = runs_dir / "receipt-1.json"
+    receipt.write_text(json.dumps({"ok": True}), encoding="utf-8")
+
+    checker_script = tmp_path / "check_logs.py"
+    checker_script.write_text(
+        "import json, sys\n"
+        "for p in sys.argv[1:]:\n"
+        "    data = json.loads(open(p, encoding='utf-8').read())\n"
+        "    if data.get('ok') is not True:\n"
+        "        sys.exit(1)\n",
+        encoding="utf-8",
+    )
+
+    cfg = ReplayConfig(
+        log_checkers=(
+            LogCheckerConfig(
+                name="dot-runs-receipts",
+                log_glob=".runs/gates/receipt-*.json",
+                command=(sys.executable, str(checker_script)),
+                allow_empty_logs=False,
+            ),
+        )
+    )
+    passed = run_all_replays(tmp_path, cfg, verify_mutant=False)
+    assert len(passed) == 1
+    assert passed[0].verdict == "PASSED"
+    assert passed[0].files_checked == 1
+
+    # Corrupt receipt must now fail instead of matching 0 files.
+    receipt.write_text(json.dumps({"ok": False}), encoding="utf-8")
+    failed = run_all_replays(tmp_path, cfg, verify_mutant=False)
+    assert failed[0].verdict == "FAILED"
+    assert failed[0].files_checked == 1
