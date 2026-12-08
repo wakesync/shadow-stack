@@ -1,0 +1,221 @@
+"""Anti-vacuity and 'Verified-but-Vacuous' static and output checker.
+
+Catches common ways formal checks and test suites report green while proving
+nothing:
+- `quint run` invoked without `--invariant`
+- Trivial Quint invariants (`val inv = true`) or `assume(false)`
+- Dafny verification bypasses (`{:verify false}`, `{:axiom}`, `assume false`, `ensures true`)
+- Zero-test or skipped-everything test suite outputs
+- Missing spec-drift headers on formal specifications
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from shadow_stack.cache import expand_input_globs
+from shadow_stack.config import VacuityConfig
+
+QUINT_RUN_CMD = re.compile(r"\bquint\s+run\b([^\n;&|]*)")
+QUINT_INV_FLAG = re.compile(r"--invariant(?:=|\s+)([A-Za-z_][A-Za-z0-9_]*)")
+QUINT_TRIVIAL_INV = re.compile(
+    r"^\s*(?:pure\s+)?val\s+[A-Za-z0-9_]*inv[A-Za-z0-9_]*\s*(?::\s*bool\s*)?=\s*true\s*$",
+    re.IGNORECASE,
+)
+QUINT_ASSUME_FALSE = re.compile(r"\bassume\s*\(\s*false\s*\)")
+
+DAFNY_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("dafny-verify-false", re.compile(r"\{:verify\s+false\}")),
+    ("dafny-axiom", re.compile(r"\{:axiom\}")),
+    ("dafny-assume-false", re.compile(r"\bassume\s+(?:\{:axiom\}\s+)?false\b")),
+    ("dafny-ensures-true", re.compile(r"^\s*ensures\s+true\s*$")),
+    ("dafny-decreases-star", re.compile(r"\bdecreases\s+\*")),
+)
+
+ZERO_TEST_OUTPUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("pytest-zero-tests", re.compile(r"\b(?:collected 0 items|no tests ran)\b", re.IGNORECASE)),
+    ("js-zero-tests", re.compile(r"\b0\s+pass(?:ed)?\b.*\b0\s+fail", re.IGNORECASE)),
+    ("go-no-tests", re.compile(r"\[no test files\]")),
+    ("cargo-zero-tests", re.compile(r"running 0 tests")),
+)
+
+ALL_SKIPPED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "pytest-all-skipped",
+        re.compile(r"^(?=.*\b\d+\s+skipped\b)(?!.*\b[1-9]\d*\s+passed\b).*$", re.IGNORECASE),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class VacuityFinding:
+    """Single anti-vacuity finding."""
+
+    path: str
+    line: int
+    rule: str
+    message: str
+
+
+def _has_spec_drift_header(text: str) -> bool:
+    has_covered = bool(re.search(r"covered_files\s*:", text))
+    has_anchor = bool(re.search(r"last_checked_(?:sha|digest)\s*:", text))
+    return has_covered and has_anchor
+
+
+def check_quint_spec(rel_path: str, text: str, require_headers: bool) -> list[VacuityFinding]:
+    """Audit one Quint specification for vacuous invariants or missing structure."""
+    findings: list[VacuityFinding] = []
+    if require_headers and not _has_spec_drift_header(text):
+        findings.append(
+            VacuityFinding(
+                path=rel_path,
+                line=1,
+                rule="missing-spec-header",
+                message="Quint spec missing covered_files + last_checked_sha/last_checked_digest header",
+            )
+        )
+
+    has_action = False
+    has_invariant = False
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.split("//", 1)[0]
+        if re.search(r"\baction\s+[A-Za-z_]", stripped):
+            has_action = True
+        if re.search(r"\bval\s+[A-Za-z0-9_]*inv[A-Za-z0-9_]*\b", stripped, re.IGNORECASE):
+            has_invariant = True
+        if QUINT_TRIVIAL_INV.match(stripped):
+            findings.append(
+                VacuityFinding(
+                    path=rel_path,
+                    line=lineno,
+                    rule="quint-trivial-invariant",
+                    message="Quint invariant is hardcoded to true",
+                )
+            )
+        if QUINT_ASSUME_FALSE.search(stripped):
+            findings.append(
+                VacuityFinding(
+                    path=rel_path,
+                    line=lineno,
+                    rule="quint-assume-false",
+                    message="Quint spec contains assume(false)",
+                )
+            )
+
+    if not has_action:
+        findings.append(
+            VacuityFinding(
+                path=rel_path,
+                line=1,
+                rule="quint-no-actions",
+                message="Quint spec declares no action transitions",
+            )
+        )
+    if not has_invariant:
+        findings.append(
+            VacuityFinding(
+                path=rel_path,
+                line=1,
+                rule="quint-no-invariant",
+                message="Quint spec declares no invariant value (val *inv*)",
+            )
+        )
+    return findings
+
+
+def check_dafny_spec(rel_path: str, text: str, require_headers: bool) -> list[VacuityFinding]:
+    """Audit one Dafny specification for verification bypasses."""
+    findings: list[VacuityFinding] = []
+    if require_headers and not _has_spec_drift_header(text):
+        findings.append(
+            VacuityFinding(
+                path=rel_path,
+                line=1,
+                rule="missing-spec-header",
+                message="Dafny spec missing covered_files + last_checked_sha/last_checked_digest header",
+            )
+        )
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.split("//", 1)[0]
+        for rule, pattern in DAFNY_BYPASS_PATTERNS:
+            if pattern.search(stripped):
+                findings.append(
+                    VacuityFinding(
+                        path=rel_path,
+                        line=lineno,
+                        rule=rule,
+                        message=f"Dafny spec contains verification bypass ({rule})",
+                    )
+                )
+    return findings
+
+
+def check_command_file(rel_path: str, text: str) -> list[VacuityFinding]:
+    """Check build/CI/config files for vacuous formal verification invocations."""
+    findings: list[VacuityFinding] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for match in QUINT_RUN_CMD.finditer(line):
+            args_segment = match.group(1)
+            # Ignore `quint run --mbt --out-itf` trace generation commands only if
+            # `--invariant` is also supplied; MBT without invariants can still hide violations.
+            if not QUINT_INV_FLAG.search(args_segment):
+                findings.append(
+                    VacuityFinding(
+                        path=rel_path,
+                        line=lineno,
+                        rule="quint-run-missing-invariant",
+                        message="quint run invoked without --invariant=<name>",
+                    )
+                )
+    return findings
+
+
+def check_test_output_vacuity(gate_name: str, combined_output: str) -> list[VacuityFinding]:
+    """Inspect test command output for zero-test or skipped-everything runs."""
+    findings: list[VacuityFinding] = []
+    for rule, pattern in ZERO_TEST_OUTPUT_PATTERNS:
+        if pattern.search(combined_output):
+            findings.append(
+                VacuityFinding(
+                    path=f"gate:{gate_name}",
+                    line=1,
+                    rule=rule,
+                    message=f"Test suite executed zero tests ({rule})",
+                )
+            )
+    for line in combined_output.splitlines():
+        for rule, pattern in ALL_SKIPPED_PATTERNS:
+            if pattern.match(line.strip()):
+                findings.append(
+                    VacuityFinding(
+                        path=f"gate:{gate_name}",
+                        line=1,
+                        rule=rule,
+                        message=f"Test suite skipped every test ({rule})",
+                    )
+                )
+    return findings
+
+
+def run_vacuity_check(root: Path, cfg: VacuityConfig) -> list[VacuityFinding]:
+    """Run all static anti-vacuity checks over configured specs and command files."""
+    resolved_root = root.resolve()
+    findings: list[VacuityFinding] = []
+
+    for rel in expand_input_globs(resolved_root, cfg.quint_globs):
+        text = (resolved_root / rel).read_text(encoding="utf-8", errors="replace")
+        findings.extend(check_quint_spec(rel, text, cfg.require_spec_headers))
+
+    for rel in expand_input_globs(resolved_root, cfg.dafny_globs):
+        text = (resolved_root / rel).read_text(encoding="utf-8", errors="replace")
+        findings.extend(check_dafny_spec(rel, text, cfg.require_spec_headers))
+
+    for rel in expand_input_globs(resolved_root, cfg.command_files):
+        text = (resolved_root / rel).read_text(encoding="utf-8", errors="replace")
+        findings.extend(check_command_file(rel, text))
+
+    return findings

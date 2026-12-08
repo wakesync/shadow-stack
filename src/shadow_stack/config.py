@@ -1,0 +1,508 @@
+"""Configuration schema, TOML loader, and canonical hashing primitives."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, cast
+
+GateVerdict = Literal["PASSED", "FAILED", "INFRA_FAIL"]
+VALID_VERDICTS: tuple[GateVerdict, ...] = ("PASSED", "FAILED", "INFRA_FAIL")
+DEFAULT_CONFIG_FILENAME = "shadow-stack.toml"
+DEFAULT_TIMEOUT_SECONDS = 600.0
+DEFAULT_FORBIDDEN_ARTIFACTS: tuple[str, ...] = (
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+)
+
+
+class ConfigError(ValueError):
+    """Raised when shadow-stack.toml is missing, invalid, or fails closed."""
+
+
+def canonical_json(value: Any) -> str:
+    """Serialize a JSON-compatible object deterministically with sorted keys."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def sha256_hex(data: str | bytes) -> str:
+    """Return the lowercase SHA-256 hex digest of text or raw bytes."""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _empty_str_dict() -> dict[str, str]:
+    return {}
+
+
+def _empty_gate_dict() -> dict[str, GateSpec]:
+    return {}
+
+
+@dataclass(frozen=True)
+class GateSpec:
+    """Single deterministic gate target declared in shadow-stack.toml."""
+
+    name: str
+    commands: tuple[tuple[str, ...], ...]
+    inputs: tuple[str, ...] = ()
+    depends_on: tuple[str, ...] = ()
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    allow_cache: bool = True
+    required: bool = True
+    env: dict[str, str] = field(default_factory=_empty_str_dict)
+
+
+@dataclass(frozen=True)
+class HygieneConfig:
+    """Configuration for the public hygiene and anti-slop gate."""
+
+    paths: tuple[str, ...] = (".",)
+    exclude: tuple[str, ...] = (
+        ".git",
+        ".venv",
+        ".build",
+        ".runs",
+        ".flows",
+        "node_modules",
+        "dist",
+        "build",
+        "target",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+    )
+    forbid_secrets: bool = True
+    forbid_home_paths: bool = True
+    forbid_em_dash: bool = True
+    denylist: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class VacuityConfig:
+    """Configuration for the formal-verification and test anti-vacuity gate."""
+
+    quint_globs: tuple[str, ...] = ("specs/**/*.qnt", "packages/**/quint/**/*.qnt")
+    dafny_globs: tuple[str, ...] = ("specs/**/*.dfy", "packages/**/dafny/**/*.dfy")
+    command_files: tuple[str, ...] = (
+        "shadow-stack.toml",
+        "package.json",
+        "Makefile",
+        "justfile",
+        ".github/workflows/*.yml",
+        ".github/workflows/*.yaml",
+    )
+    require_spec_headers: bool = True
+    forbid_zero_tests: bool = True
+
+
+@dataclass(frozen=True)
+class SpecDriftConfig:
+    """Configuration for spec-to-code drift detection."""
+
+    spec_globs: tuple[str, ...] = (
+        "specs/**/*.qnt",
+        "specs/**/*.dfy",
+        "packages/**/quint/**/*.qnt",
+        "packages/**/dafny/**/*.dfy",
+    )
+    strict: bool = True
+
+
+@dataclass(frozen=True)
+class DoomLoopConfig:
+    """Configuration for anti-doom-loop circuit breakers."""
+
+    max_retries_per_signature: int = 2
+    max_identical_diff_count: int = 2
+    max_consecutive_same_test_fail: int = 3
+    reviewer_families: tuple[str, ...] = ("anthropic", "openai", "google")
+    state_dir: str = ".runs/doom-loop"
+
+
+@dataclass(frozen=True)
+class ReplayAdapterConfig:
+    """One language-agnostic ITF trace replay adapter + mutant proof check."""
+
+    name: str
+    trace_glob: str
+    command: tuple[str, ...]
+    mutant_env_var: str = "REPLAY_MUTANT"
+    mutant_env_value: str = "1"
+    require_mutant_fail: bool = True
+    timeout_seconds: float = 120.0
+
+
+@dataclass(frozen=True)
+class LogCheckerConfig:
+    """One production log or receipt invariant checker."""
+
+    name: str
+    log_glob: str
+    command: tuple[str, ...]
+    timeout_seconds: float = 120.0
+    allow_empty_logs: bool = False
+
+
+@dataclass(frozen=True)
+class ReplayConfig:
+    """Configuration for model-to-code trace replay and log-trace checking."""
+
+    adapters: tuple[ReplayAdapterConfig, ...] = ()
+    log_checkers: tuple[LogCheckerConfig, ...] = ()
+
+
+@dataclass(frozen=True)
+class ShadowStackConfig:
+    """Top-level configuration loaded from shadow-stack.toml."""
+
+    project_name: str
+    root: Path
+    config_path: Path
+    watched_paths: tuple[str, ...] = ("src", "tests", "specs", "playbooks", "shadow-stack.toml")
+    forbidden_artifacts: tuple[str, ...] = DEFAULT_FORBIDDEN_ARTIFACTS
+    receipts_dir: str = ".runs/gates"
+    cache_dir: str = ".flows"
+    default_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    gates: dict[str, GateSpec] = field(default_factory=_empty_gate_dict)
+    hygiene: HygieneConfig = field(default_factory=HygieneConfig)
+    vacuity: VacuityConfig = field(default_factory=VacuityConfig)
+    spec_drift: SpecDriftConfig = field(default_factory=SpecDriftConfig)
+    doom_loop: DoomLoopConfig = field(default_factory=DoomLoopConfig)
+    replay: ReplayConfig = field(default_factory=ReplayConfig)
+
+
+def _as_table(raw: Any, field_name: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{field_name} must be a table")
+    return cast(dict[str, Any], raw)
+
+
+def _as_str_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError(f"{field_name} must be a list of strings")
+    items = cast(list[Any], raw)
+    if not all(isinstance(item, str) for item in items):
+        raise ConfigError(f"{field_name} must be a list of strings")
+    return tuple(cast(list[str], items))
+
+
+def _as_commands(raw: Any, field_name: str) -> tuple[tuple[str, ...], ...]:
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError(f"{field_name} must be a non-empty list of argv lists")
+    raw_list = cast(list[Any], raw)
+    parsed: list[tuple[str, ...]] = []
+    for idx, cmd in enumerate(raw_list):
+        if not isinstance(cmd, list) or not cmd:
+            raise ConfigError(f"{field_name}[{idx}] must be a non-empty list of non-empty strings")
+        cmd_parts = cast(list[Any], cmd)
+        if not all(isinstance(part, str) and part != "" for part in cmd_parts):
+            raise ConfigError(f"{field_name}[{idx}] must be a non-empty list of non-empty strings")
+        parsed.append(tuple(cast(list[str], cmd_parts)))
+    return tuple(parsed)
+
+
+def _as_positive_float(raw: Any, field_name: str, default: float) -> float:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or float(raw) <= 0:
+        raise ConfigError(f"{field_name} must be a positive number")
+    return float(raw)
+
+
+def _as_positive_int(raw: Any, field_name: str, default: int) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ConfigError(f"{field_name} must be a positive integer")
+    return raw
+
+
+def _validate_dag(gates: dict[str, GateSpec]) -> None:
+    """Fail closed on unknown dependencies or dependency cycles."""
+    for name, spec in gates.items():
+        for dep in spec.depends_on:
+            if dep not in gates:
+                raise ConfigError(f"Gate '{name}' depends on unknown gate '{dep}'")
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def dfs(node: str, trail: list[str]) -> None:
+        if node in visited:
+            return
+        if node in visiting:
+            cycle = " -> ".join([*trail, node])
+            raise ConfigError(f"Cyclic gate dependency detected: {cycle}")
+        visiting.add(node)
+        for dep in gates[node].depends_on:
+            dfs(dep, [*trail, node])
+        visiting.remove(node)
+        visited.add(node)
+
+    for gate_name in gates:
+        dfs(gate_name, [])
+
+
+def resolve_execution_order(gates: dict[str, GateSpec], targets: list[str]) -> list[str]:
+    """Expand requested targets with transitive dependencies in topological order."""
+    if not targets:
+        raise ConfigError("At least one gate target is required")
+
+    seen_req: set[str] = set()
+    for target in targets:
+        if target in seen_req:
+            raise ConfigError(f"Duplicate gate target requested: '{target}'")
+        if target not in gates:
+            raise ConfigError(f"Unknown gate target: '{target}'")
+        seen_req.add(target)
+
+    ordered: list[str] = []
+    visited: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in visited:
+            return
+        for dep in gates[name].depends_on:
+            visit(dep)
+        visited.add(name)
+        ordered.append(name)
+
+    for target in targets:
+        visit(target)
+    return ordered
+
+
+def load_config(root: Path, config_path: Path | None = None) -> ShadowStackConfig:
+    """Load and strictly validate shadow-stack.toml from disk."""
+    resolved_root = root.resolve()
+    cfg_file = (
+        config_path.resolve()
+        if config_path is not None
+        else resolved_root / DEFAULT_CONFIG_FILENAME
+    )
+    if not cfg_file.is_file():
+        raise ConfigError(f"Config file not found: {cfg_file}")
+
+    try:
+        raw = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"Failed to parse {cfg_file}: {exc}") from exc
+
+    project = _as_table(raw.get("project", {}), "[project]")
+
+    project_name = project.get("name", resolved_root.name)
+    if not isinstance(project_name, str) or not project_name.strip():
+        raise ConfigError("project.name must be a non-empty string")
+
+    watched_paths = _as_str_tuple(
+        project.get("watched_paths", ["src", "tests", "specs", "playbooks", "shadow-stack.toml"]),
+        "project.watched_paths",
+    )
+    forbidden_artifacts = _as_str_tuple(
+        project.get("forbidden_artifacts", list(DEFAULT_FORBIDDEN_ARTIFACTS)),
+        "project.forbidden_artifacts",
+    )
+    receipts_dir = project.get("receipts_dir", ".runs/gates")
+    cache_dir = project.get("cache_dir", ".flows")
+    if not isinstance(receipts_dir, str) or not receipts_dir.strip():
+        raise ConfigError("project.receipts_dir must be a non-empty string")
+    if not isinstance(cache_dir, str) or not cache_dir.strip():
+        raise ConfigError("project.cache_dir must be a non-empty string")
+    default_timeout = _as_positive_float(
+        project.get("default_timeout_seconds"),
+        "project.default_timeout_seconds",
+        DEFAULT_TIMEOUT_SECONDS,
+    )
+
+    raw_gates = _as_table(raw.get("gates", {}), "[gates]")
+    gates: dict[str, GateSpec] = {}
+    for gate_name, raw_gate_body in raw_gates.items():
+        if not gate_name.strip():
+            raise ConfigError("Gate names must be non-empty strings")
+        if gate_name == "all":
+            raise ConfigError("Gate name 'all' is reserved")
+        gate_body = _as_table(raw_gate_body, f"[gates.{gate_name}]")
+        commands = _as_commands(gate_body.get("commands"), f"gates.{gate_name}.commands")
+        inputs = _as_str_tuple(gate_body.get("inputs", []), f"gates.{gate_name}.inputs")
+        depends_on = _as_str_tuple(gate_body.get("depends_on", []), f"gates.{gate_name}.depends_on")
+        timeout = _as_positive_float(
+            gate_body.get("timeout_seconds"),
+            f"gates.{gate_name}.timeout_seconds",
+            default_timeout,
+        )
+        allow_cache = gate_body.get("allow_cache", True)
+        required = gate_body.get("required", True)
+        if not isinstance(allow_cache, bool):
+            raise ConfigError(f"gates.{gate_name}.allow_cache must be a boolean")
+        if not isinstance(required, bool):
+            raise ConfigError(f"gates.{gate_name}.required must be a boolean")
+        raw_env = _as_table(gate_body.get("env", {}), f"gates.{gate_name}.env")
+        if not all(isinstance(v, str) for v in raw_env.values()):
+            raise ConfigError(f"gates.{gate_name}.env must be a string-to-string table")
+        gates[gate_name] = GateSpec(
+            name=gate_name,
+            commands=commands,
+            inputs=inputs,
+            depends_on=depends_on,
+            timeout_seconds=timeout,
+            allow_cache=allow_cache,
+            required=required,
+            env={k: str(v) for k, v in raw_env.items()},
+        )
+
+    _validate_dag(gates)
+
+    raw_hygiene = _as_table(raw.get("hygiene", {}), "[hygiene]")
+    hygiene = HygieneConfig(
+        paths=_as_str_tuple(raw_hygiene.get("paths", ["."]), "hygiene.paths"),
+        exclude=_as_str_tuple(
+            raw_hygiene.get("exclude", list(HygieneConfig.exclude)), "hygiene.exclude"
+        ),
+        forbid_secrets=bool(raw_hygiene.get("forbid_secrets", True)),
+        forbid_home_paths=bool(raw_hygiene.get("forbid_home_paths", True)),
+        forbid_em_dash=bool(raw_hygiene.get("forbid_em_dash", True)),
+        denylist=_as_str_tuple(raw_hygiene.get("denylist", []), "hygiene.denylist"),
+    )
+
+    raw_vacuity = _as_table(raw.get("vacuity", {}), "[vacuity]")
+    vacuity = VacuityConfig(
+        quint_globs=_as_str_tuple(
+            raw_vacuity.get("quint_globs", list(VacuityConfig.quint_globs)),
+            "vacuity.quint_globs",
+        ),
+        dafny_globs=_as_str_tuple(
+            raw_vacuity.get("dafny_globs", list(VacuityConfig.dafny_globs)),
+            "vacuity.dafny_globs",
+        ),
+        command_files=_as_str_tuple(
+            raw_vacuity.get("command_files", list(VacuityConfig.command_files)),
+            "vacuity.command_files",
+        ),
+        require_spec_headers=bool(raw_vacuity.get("require_spec_headers", True)),
+        forbid_zero_tests=bool(raw_vacuity.get("forbid_zero_tests", True)),
+    )
+
+    raw_drift = _as_table(raw.get("spec_drift", {}), "[spec_drift]")
+    spec_drift = SpecDriftConfig(
+        spec_globs=_as_str_tuple(
+            raw_drift.get("spec_globs", list(SpecDriftConfig.spec_globs)),
+            "spec_drift.spec_globs",
+        ),
+        strict=bool(raw_drift.get("strict", True)),
+    )
+
+    raw_loop = _as_table(raw.get("doom_loop", {}), "[doom_loop]")
+    doom_loop = DoomLoopConfig(
+        max_retries_per_signature=_as_positive_int(
+            raw_loop.get("max_retries_per_signature"),
+            "doom_loop.max_retries_per_signature",
+            2,
+        ),
+        max_identical_diff_count=_as_positive_int(
+            raw_loop.get("max_identical_diff_count"),
+            "doom_loop.max_identical_diff_count",
+            2,
+        ),
+        max_consecutive_same_test_fail=_as_positive_int(
+            raw_loop.get("max_consecutive_same_test_fail"),
+            "doom_loop.max_consecutive_same_test_fail",
+            3,
+        ),
+        reviewer_families=_as_str_tuple(
+            raw_loop.get("reviewer_families", ["anthropic", "openai", "google"]),
+            "doom_loop.reviewer_families",
+        ),
+        state_dir=str(raw_loop.get("state_dir", ".runs/doom-loop")),
+    )
+
+    raw_replay = _as_table(raw.get("replay", {}), "[replay]")
+
+    adapters: list[ReplayAdapterConfig] = []
+    raw_adapters = raw_replay.get("adapters", [])
+    if not isinstance(raw_adapters, list):
+        raise ConfigError("replay.adapters must be an array of tables")
+    for idx, raw_item in enumerate(cast(list[Any], raw_adapters)):
+        item = _as_table(raw_item, f"replay.adapters[{idx}]")
+        name = item.get("name")
+        trace_glob = item.get("trace_glob")
+        cmd = item.get("command")
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"replay.adapters[{idx}].name must be a non-empty string")
+        if not isinstance(trace_glob, str) or not trace_glob.strip():
+            raise ConfigError(f"replay.adapters[{idx}].trace_glob must be a non-empty string")
+        if not isinstance(cmd, list) or not cmd:
+            raise ConfigError(f"replay.adapters[{idx}].command must be a non-empty argv list")
+        cmd_parts = cast(list[Any], cmd)
+        if not all(isinstance(p, str) and p for p in cmd_parts):
+            raise ConfigError(f"replay.adapters[{idx}].command must be a non-empty argv list")
+        adapters.append(
+            ReplayAdapterConfig(
+                name=name,
+                trace_glob=trace_glob,
+                command=tuple(cast(list[str], cmd_parts)),
+                mutant_env_var=str(item.get("mutant_env_var", "REPLAY_MUTANT")),
+                mutant_env_value=str(item.get("mutant_env_value", "1")),
+                require_mutant_fail=bool(item.get("require_mutant_fail", True)),
+                timeout_seconds=_as_positive_float(
+                    item.get("timeout_seconds"),
+                    f"replay.adapters[{idx}].timeout_seconds",
+                    120.0,
+                ),
+            )
+        )
+
+    log_checkers: list[LogCheckerConfig] = []
+    raw_log_checkers = raw_replay.get("log_checkers", [])
+    if not isinstance(raw_log_checkers, list):
+        raise ConfigError("replay.log_checkers must be an array of tables")
+    for idx, raw_item in enumerate(cast(list[Any], raw_log_checkers)):
+        item = _as_table(raw_item, f"replay.log_checkers[{idx}]")
+        name = item.get("name")
+        log_glob = item.get("log_glob")
+        cmd = item.get("command")
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"replay.log_checkers[{idx}].name must be a non-empty string")
+        if not isinstance(log_glob, str) or not log_glob.strip():
+            raise ConfigError(f"replay.log_checkers[{idx}].log_glob must be a non-empty string")
+        if not isinstance(cmd, list) or not cmd:
+            raise ConfigError(f"replay.log_checkers[{idx}].command must be a non-empty argv list")
+        cmd_parts = cast(list[Any], cmd)
+        if not all(isinstance(p, str) and p for p in cmd_parts):
+            raise ConfigError(f"replay.log_checkers[{idx}].command must be a non-empty argv list")
+        log_checkers.append(
+            LogCheckerConfig(
+                name=name,
+                log_glob=log_glob,
+                command=tuple(cast(list[str], cmd_parts)),
+                timeout_seconds=_as_positive_float(
+                    item.get("timeout_seconds"),
+                    f"replay.log_checkers[{idx}].timeout_seconds",
+                    120.0,
+                ),
+                allow_empty_logs=bool(item.get("allow_empty_logs", False)),
+            )
+        )
+
+    return ShadowStackConfig(
+        project_name=project_name,
+        root=resolved_root,
+        config_path=cfg_file,
+        watched_paths=watched_paths,
+        forbidden_artifacts=forbidden_artifacts,
+        receipts_dir=receipts_dir,
+        cache_dir=cache_dir,
+        default_timeout_seconds=default_timeout,
+        gates=gates,
+        hygiene=hygiene,
+        vacuity=vacuity,
+        spec_drift=spec_drift,
+        doom_loop=doom_loop,
+        replay=ReplayConfig(adapters=tuple(adapters), log_checkers=tuple(log_checkers)),
+    )

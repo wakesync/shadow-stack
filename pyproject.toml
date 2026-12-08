@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "shadow-stack"
+version = "0.1.0"
+description = "Language-agnostic deterministic dev stack: fail-closed gates, content-addressed receipts, formal verification anti-vacuity, trace replay, and anti-doom-loop circuit breakers."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+shadow-stack = "shadow_stack.cli:main"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.390,<2.0.0",
+    "pytest>=8.3.0,<9.0.0",
+    "ruff>=0.8.0,<1.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shadow_stack"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "RUF",
+    "T20",
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/shadow_stack/cli.py" = ["T201"]
+"tests/*.py" = ["T201"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+include = ["src", "tests"]
+exclude = [".venv", ".build", ".runs", ".flows"]
+reportMissingTypeStubs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -ra -p no:cacheprovider"

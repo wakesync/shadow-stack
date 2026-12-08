@@ -1,0 +1,21 @@
+name: Shadow Stack Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Python and locked dev dependencies
+        run: uv sync --locked
+      - name: Doctor check
+        run: uv run --locked shadow-stack doctor
+      - name: Run all fail-closed gates
+        run: uv run --locked shadow-stack gate all --no-cache
+      - name: Verify emitted latest receipt
+        run: uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json

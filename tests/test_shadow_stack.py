@@ -1,0 +1,424 @@
+"""Comprehensive unit, adversarial, and integration tests for Shadow Stack."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from shadow_stack.cache import StepCache, compute_gate_input_digest
+from shadow_stack.cli import main as cli_main
+from shadow_stack.config import (
+    ConfigError,
+    DoomLoopConfig,
+    GateSpec,
+    HygieneConfig,
+    ReplayAdapterConfig,
+    ReplayConfig,
+    SpecDriftConfig,
+    VacuityConfig,
+    load_config,
+)
+from shadow_stack.doom_loop import (
+    DoomLoopGuard,
+    compute_diff_hash,
+    normalize_failure_signature,
+    select_next_reviewer_family,
+)
+from shadow_stack.hygiene import run_hygiene_check
+from shadow_stack.replay import run_all_replays
+from shadow_stack.runner import run_gates, verify_receipt
+from shadow_stack.scaffold import init_repo, run_doctor
+from shadow_stack.spec_drift import compute_covered_digest, run_spec_drift_check
+from shadow_stack.vacuity import check_test_output_vacuity, run_vacuity_check
+
+
+def _write_toml(root: Path, body: str) -> Path:
+    path = root / "shadow-stack.toml"
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_step_cache_refuses_failures_and_dirty_trees(tmp_path: Path) -> None:
+    cache = StepCache(tmp_path / "cache.sqlite")
+    with pytest.raises(ValueError, match="Refusing to cache non-passing"):
+        cache.put(
+            run_id="r1",
+            gate_name="test",
+            input_digest="abc",
+            receipt={"gate": "test", "verdict": "FAILED", "ok": False, "tree_clean": True},
+        )
+    with pytest.raises(ValueError, match="Refusing to cache non-passing"):
+        cache.put(
+            run_id="r2",
+            gate_name="test",
+            input_digest="abc",
+            receipt={"gate": "test", "verdict": "INFRA_FAIL", "ok": False, "tree_clean": True},
+        )
+    with pytest.raises(ValueError, match="dirty-tree"):
+        cache.put(
+            run_id="r3",
+            gate_name="test",
+            input_digest="abc",
+            receipt={"gate": "test", "verdict": "PASSED", "ok": True, "tree_clean": False},
+        )
+    assert cache.ledger_count() == 0
+
+    good = {"gate": "test", "verdict": "PASSED", "ok": True, "tree_clean": True}
+    cache.put(run_id="r4", gate_name="test", input_digest="abc", receipt=good)
+    assert cache.get("test", "abc") == good
+    assert cache.ledger_count() == 1
+
+
+def test_runner_dag_cache_and_receipt_verification(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+name = "demo"
+watched_paths = ["src", "shadow-stack.toml"]
+
+[gates.step_a]
+commands = [["{sys.executable}", "-c", "print('ok a')"]]
+inputs = ["src/**/*.py"]
+
+[gates.step_b]
+commands = [["{sys.executable}", "-c", "print('ok b')"]]
+inputs = ["src/**/*.py"]
+depends_on = ["step_a"]
+""",
+    )
+    cfg = load_config(tmp_path)
+    first = run_gates(cfg, ["all"], use_cache=True)
+    assert first.ok is True
+    assert first.verdict == "PASSED"
+    assert first.expected_targets == ("step_a", "step_b")
+    assert all(not g["cache_hit"] for g in first.gates)
+
+    second = run_gates(cfg, ["all"], use_cache=True)
+    assert second.ok is True
+    assert all(g["cache_hit"] for g in second.gates)
+
+    # Mutating an input invalidates cache digest.
+    (tmp_path / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    third = run_gates(cfg, ["all"], use_cache=True)
+    assert third.ok is True
+    assert all(not g["cache_hit"] for g in third.gates)
+
+    raw_receipt = json.loads(third.receipt_path.read_text(encoding="utf-8"))
+    ok, errs = verify_receipt(raw_receipt, required_targets=["step_a", "step_b"])
+    assert ok is True
+    assert errs == []
+
+
+def test_runner_fail_closed_timeout_mutation_and_cycle(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.txt").write_text("clean\n", encoding="utf-8")
+
+    # Dependency cycle rejected on load.
+    _write_toml(
+        tmp_path,
+        f"""
+[gates.a]
+commands = [["{sys.executable}", "-c", "pass"]]
+depends_on = ["b"]
+
+[gates.b]
+commands = [["{sys.executable}", "-c", "pass"]]
+depends_on = ["a"]
+""",
+    )
+    with pytest.raises(ConfigError, match="Cyclic gate dependency"):
+        load_config(tmp_path)
+
+    # Timeout -> INFRA_FAIL, never cached.
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+watched_paths = ["src"]
+
+[gates.slow]
+commands = [["{sys.executable}", "-c", "import time; time.sleep(2)"]]
+inputs = ["src/**/*"]
+timeout_seconds = 0.2
+""",
+    )
+    cfg = load_config(tmp_path)
+    res_timeout = run_gates(cfg, ["slow"], use_cache=True)
+    assert res_timeout.verdict == "INFRA_FAIL"
+    assert res_timeout.ok is False
+
+    # Mutating watched tree -> INFRA_FAIL.
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+watched_paths = ["src"]
+
+[gates.mutator]
+commands = [["{sys.executable}", "-c", "open('src/a.txt', 'w').write('mutated')"]]
+inputs = ["src/**/*"]
+""",
+    )
+    cfg_mut = load_config(tmp_path)
+    res_mut = run_gates(cfg_mut, ["mutator"], use_cache=True)
+    assert res_mut.verdict == "INFRA_FAIL"
+    assert res_mut.gates[0]["tree_clean"] is False
+
+
+def test_verify_receipt_rejects_missing_and_duplicate_targets() -> None:
+    bad_missing: dict[str, Any] = {
+        "verdict": "PASSED",
+        "ok": True,
+        "expected_targets": ["a", "b"],
+        "gates": [{"gate": "a", "verdict": "PASSED", "ok": True, "tree_clean": True}],
+    }
+    ok, errs = verify_receipt(bad_missing)
+    assert ok is False
+    assert any("Missing expected" in e for e in errs)
+
+    bad_dup: dict[str, Any] = {
+        "verdict": "PASSED",
+        "ok": True,
+        "expected_targets": ["a"],
+        "gates": [
+            {"gate": "a", "verdict": "PASSED", "ok": True, "tree_clean": True},
+            {"gate": "a", "verdict": "PASSED", "ok": True, "tree_clean": True},
+        ],
+    }
+    ok_dup, errs_dup = verify_receipt(bad_dup)
+    assert ok_dup is False
+    assert any("Duplicate gate" in e for e in errs_dup)
+
+
+def test_hygiene_detects_secrets_home_paths_em_dash_and_denylist_without_leaking(
+    tmp_path: Path,
+) -> None:
+    fake_secret = "sk" + "-ant-FAKEVALUE123456789012345"
+    fake_home = "/" + "home" + "/alice/secret.txt"
+    (tmp_path / "leak.txt").write_text(
+        f"token={fake_secret}\npath={fake_home}\ntext=bad \u2014 dash\nhost=internal-box-99\n",
+        encoding="utf-8",
+    )
+    cfg = HygieneConfig(denylist=("internal-box-99",))
+    findings = run_hygiene_check(tmp_path, cfg)
+    rules = {f.rule for f in findings}
+    assert rules == {"secret", "home-path", "em-dash", "denylist"}
+    # Ensure secret payload is never echoed in finding messages.
+    assert all(fake_secret not in f.message for f in findings)
+
+
+def test_vacuity_catches_quint_dafny_and_zero_tests(tmp_path: Path) -> None:
+    (tmp_path / "specs").mkdir()
+    (tmp_path / "specs" / "bad.qnt").write_text(
+        "module bad {\n  val inv = true\n}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "specs" / "bad.dfy").write_text(
+        "method {:verify false} Foo() ensures true { assume false; }\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Makefile").write_text(
+        "verify:\n\tquint run specs/bad.qnt\n",
+        encoding="utf-8",
+    )
+    findings = run_vacuity_check(tmp_path, VacuityConfig())
+    rules = {f.rule for f in findings}
+    assert "missing-spec-header" in rules
+    assert "quint-trivial-invariant" in rules
+    assert "quint-no-actions" in rules
+    assert "dafny-verify-false" in rules
+    assert "dafny-assume-false" in rules
+    assert "quint-run-missing-invariant" in rules
+
+    # Zero-test and all-skipped output detection.
+    assert check_test_output_vacuity("test", "collected 0 items\nno tests ran in 0.01s")
+    assert check_test_output_vacuity("test", "5 skipped in 0.02s")
+    assert not check_test_output_vacuity("test", "12 passed, 1 skipped in 0.10s")
+
+
+def test_spec_drift_digest_and_git_sha(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "specs").mkdir()
+    impl = tmp_path / "src" / "core.py"
+    impl.write_text("v = 1\n", encoding="utf-8")
+
+    # Digest mode passes when matching, fails when implementation changes.
+    digest = compute_covered_digest(tmp_path, ("src/core.py",))
+    spec = tmp_path / "specs" / "core.qnt"
+    spec.write_text(
+        f"// covered_files: src/core.py\n// last_checked_digest: {digest}\nmodule core {{}}\n",
+        encoding="utf-8",
+    )
+    assert run_spec_drift_check(tmp_path, SpecDriftConfig()) == []
+
+    impl.write_text("v = 2\n", encoding="utf-8")
+    drifted = run_spec_drift_check(tmp_path, SpecDriftConfig())
+    assert len(drifted) == 1
+    assert drifted[0].rule == "spec-digest-drift"
+
+    # Git SHA mode catches uncommitted/committed edits since anchor.
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True)
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    spec.write_text(
+        f"// covered_files: src/core.py\n// last_checked_sha: {head_sha}\nmodule core {{}}\n",
+        encoding="utf-8",
+    )
+    assert run_spec_drift_check(tmp_path, SpecDriftConfig()) == []
+    impl.write_text("v = 3\n", encoding="utf-8")
+    sha_drift = run_spec_drift_check(tmp_path, SpecDriftConfig())
+    assert len(sha_drift) == 1
+    assert sha_drift[0].rule == "spec-sha-drift"
+
+
+def test_doom_loop_breakers_and_reviewer_rotation(tmp_path: Path) -> None:
+    cfg = DoomLoopConfig(
+        max_retries_per_signature=2,
+        max_identical_diff_count=2,
+        max_consecutive_same_test_fail=3,
+        reviewer_families=("anthropic", "openai", "google"),
+    )
+    guard = DoomLoopGuard(tmp_path / "loop", cfg)
+
+    # Missing receipt -> fail closed.
+    missing = guard.record_attempt(
+        task_id="t0", receipt_path=tmp_path / "does-not-exist.json", diff_text="diff a"
+    )
+    assert missing.decision == "ESCALATE_MISSING_RECEIPT"
+    assert missing.should_escalate is True
+
+    # Identical diff twice -> escalate.
+    r_fail = tmp_path / "fail.json"
+    r_fail.write_text(
+        json.dumps(
+            {
+                "verdict": "FAILED",
+                "ok": False,
+                "expected_targets": ["test"],
+                "gates": [
+                    {
+                        "gate": "test",
+                        "verdict": "FAILED",
+                        "ok": False,
+                        "error": "boom at 2026-12-08T12:00:00Z",
+                        "commands": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    d1 = guard.record_attempt(
+        task_id="t1", receipt_path=r_fail, diff_text="+a = 1", author_family="google"
+    )
+    assert d1.decision == "CONTINUE"
+    assert d1.recommended_reviewer_family in ("anthropic", "openai")
+    d2 = guard.record_attempt(
+        task_id="t1", receipt_path=r_fail, diff_text="+a = 1", author_family="google"
+    )
+    assert d2.decision == "ESCALATE_IDENTICAL_DIFF"
+    assert d2.should_escalate is True
+
+    # Failure signature normalization strips timestamps/line numbers and triggers retry budget.
+    s1 = normalize_failure_signature("test", "err at foo.py:12 2026-12-08T10:00:00Z")
+    s2 = normalize_failure_signature("test", "err at foo.py:99 2026-12-09T11:22:33Z")
+    assert s1 == s2
+    assert compute_diff_hash("index aaa..bbb\n+line\n") == compute_diff_hash(
+        "index ccc..ddd\n+line\n"
+    )
+
+    for i in range(1, 4):
+        dec = guard.record_attempt(task_id="t2", receipt_path=r_fail, diff_text=f"+try = {i}")
+        if i <= 2:
+            assert dec.decision == "CONTINUE"
+        else:
+            assert dec.decision == "ESCALATE_RETRY_BUDGET"
+
+    # Reviewer rotation skips author and rotates least-recently-used.
+    assert (
+        select_next_reviewer_family(("anthropic", "openai", "google"), author_family="google")
+        == "anthropic"
+    )
+    assert (
+        select_next_reviewer_family(
+            ("anthropic", "openai", "google"),
+            author_family="google",
+            recent_reviewers=["anthropic"],
+        )
+        == "openai"
+    )
+
+
+def test_replay_kills_mutant_and_catches_surviving_mutant(tmp_path: Path) -> None:
+    traces_dir = tmp_path / "traces"
+    traces_dir.mkdir()
+    (traces_dir / "t.itf.json").write_text(
+        json.dumps({"vars": ["x"], "states": [{"x": 0}, {"x": 1}]}),
+        encoding="utf-8",
+    )
+
+    good_adapter = tmp_path / "good_adapter.py"
+    good_adapter.write_text(
+        "import os, sys\nsys.exit(1 if os.environ.get('REPLAY_MUTANT') == '1' else 0)\n",
+        encoding="utf-8",
+    )
+    vacuous_adapter = tmp_path / "vacuous_adapter.py"
+    vacuous_adapter.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+    cfg = ReplayConfig(
+        adapters=(
+            ReplayAdapterConfig(
+                name="good",
+                trace_glob="traces/*.itf.json",
+                command=(sys.executable, str(good_adapter)),
+            ),
+            ReplayAdapterConfig(
+                name="vacuous",
+                trace_glob="traces/*.itf.json",
+                command=(sys.executable, str(vacuous_adapter)),
+            ),
+        )
+    )
+    outcomes = run_all_replays(tmp_path, cfg, verify_mutant=True)
+    by_name = {o.name: o for o in outcomes}
+    assert by_name["good"].verdict == "PASSED"
+    assert by_name["good"].mutant_killed is True
+    assert by_name["vacuous"].verdict == "FAILED"
+    assert "Mutant survived" in by_name["vacuous"].message
+
+
+def test_init_doctor_and_cli_smoke(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text("module example.com/demo\n", encoding="utf-8")
+    lang, created = init_repo(tmp_path)
+    assert lang == "go"
+    assert (tmp_path / "shadow-stack.toml").is_file()
+    assert (tmp_path / "playbooks" / "PRINCIPLES.md").is_file()
+    assert len(created) >= 6
+
+    report = run_doctor(tmp_path)
+    assert report.ok is True
+    assert report.config_ok is True
+    assert report.tree_clean is True
+
+    rc = cli_main(["--root", str(tmp_path), "doctor", "--json"])
+    assert rc == 0
+
+    # Verify read-set digest changes when file edits happen.
+    spec = GateSpec(name="g", commands=(("echo", "ok"),), inputs=("go.mod",))
+    d1 = compute_gate_input_digest(tmp_path, spec)
+    (tmp_path / "go.mod").write_text("module example.com/demo2\n", encoding="utf-8")
+    d2 = compute_gate_input_digest(tmp_path, spec)
+    assert d1.digest != d2.digest

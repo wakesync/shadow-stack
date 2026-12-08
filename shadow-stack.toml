@@ -1,0 +1,93 @@
+[project]
+name = "shadow-stack"
+watched_paths = ["src", "tests", "specs", "playbooks", "shadow-stack.toml", "pyproject.toml"]
+forbidden_artifacts = ["__pycache__", ".pytest_cache", ".ruff_cache"]
+receipts_dir = ".runs/gates"
+cache_dir = ".flows"
+default_timeout_seconds = 300
+
+[hygiene]
+paths = ["."]
+forbid_secrets = true
+forbid_home_paths = true
+forbid_em_dash = true
+denylist = []
+
+[vacuity]
+quint_globs = ["specs/**/*.qnt"]
+dafny_globs = ["specs/**/*.dfy"]
+command_files = [
+  "shadow-stack.toml",
+  ".github/workflows/*.yml",
+  ".github/workflows/*.yaml",
+]
+require_spec_headers = true
+forbid_zero_tests = true
+
+[spec_drift]
+spec_globs = ["specs/**/*.qnt", "specs/**/*.dfy"]
+strict = true
+
+[doom_loop]
+max_retries_per_signature = 2
+max_identical_diff_count = 2
+max_consecutive_same_test_fail = 3
+reviewer_families = ["anthropic", "openai", "google"]
+state_dir = ".runs/doom-loop"
+
+[[replay.adapters]]
+name = "gate-lifecycle-itf"
+trace_glob = "specs/traces/*.itf.json"
+command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_gate_adapter.py"]
+mutant_env_var = "REPLAY_MUTANT"
+mutant_env_value = "1"
+require_mutant_fail = true
+timeout_seconds = 60
+
+[[replay.log_checkers]]
+name = "gate-receipts"
+log_glob = ".runs/gates/receipt-*.json"
+command = ["uv", "run", "--locked", "python3", "-B", "tests/check_receipt_logs.py"]
+timeout_seconds = 60
+allow_empty_logs = true
+
+[gates.hygiene]
+commands = [["uv", "run", "--locked", "shadow-stack", "hygiene"]]
+inputs = ["src/**/*", "tests/**/*", "specs/**/*", "playbooks/**/*", "shadow-stack.toml", "pyproject.toml", "*.md"]
+timeout_seconds = 60
+
+[gates.vacuity]
+commands = [["uv", "run", "--locked", "shadow-stack", "vacuity"]]
+inputs = ["specs/**/*", "shadow-stack.toml", ".github/workflows/*.yml"]
+timeout_seconds = 60
+
+[gates.drift]
+commands = [["uv", "run", "--locked", "shadow-stack", "drift"]]
+inputs = ["specs/**/*", "src/shadow_stack/cache.py", "src/shadow_stack/doom_loop.py"]
+allow_cache = false
+timeout_seconds = 60
+
+[gates.lint]
+commands = [
+  ["uv", "run", "--locked", "ruff", "check", "src", "tests"],
+  ["uv", "run", "--locked", "ruff", "format", "--check", "src", "tests"],
+]
+inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock"]
+timeout_seconds = 120
+
+[gates.types]
+commands = [["uv", "run", "--locked", "pyright"]]
+inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock"]
+timeout_seconds = 120
+
+[gates.test]
+commands = [["uv", "run", "--locked", "pytest"]]
+inputs = ["src/**/*.py", "tests/**/*.py", "specs/**/*", "pyproject.toml", "uv.lock"]
+depends_on = ["hygiene", "vacuity", "drift"]
+timeout_seconds = 180
+
+[gates.replay]
+commands = [["uv", "run", "--locked", "shadow-stack", "replay"]]
+inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/check_receipt_logs.py", "shadow-stack.toml"]
+depends_on = ["test"]
+timeout_seconds = 120

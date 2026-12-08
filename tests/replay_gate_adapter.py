@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""ITF trace replay adapter for specs/gate_lifecycle.qnt.
+
+Replays Quint ITF states directly against real StepCache and DoomLoopGuard code.
+When REPLAY_MUTANT=1 is set, weakens identical-diff escalation so the replay
+harness proves it can catch a protocol regression.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from shadow_stack.cache import StepCache
+from shadow_stack.config import DoomLoopConfig
+from shadow_stack.doom_loop import DoomLoopGuard
+
+
+def _write_receipt(path: Path, *, passed: bool, error: str = "") -> None:
+    verdict = "PASSED" if passed else "FAILED"
+    payload: dict[str, Any] = {
+        "run_id": "replay",
+        "project": "shadow-stack",
+        "verdict": verdict,
+        "ok": passed,
+        "expected_targets": ["test"],
+        "gates": [
+            {
+                "gate": "test",
+                "verdict": verdict,
+                "ok": passed,
+                "tree_clean": True,
+                "error": error,
+                "commands": [],
+            }
+        ],
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def replay_trace(trace_path: Path, *, mutant: bool) -> None:
+    data: Any = json.loads(trace_path.read_text(encoding="utf-8"))
+    states: list[dict[str, Any]] = data["states"]
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        cache = StepCache(tmp / "step-cache.sqlite")
+        cfg = DoomLoopConfig(
+            max_retries_per_signature=2,
+            max_identical_diff_count=99 if mutant else 2,
+            max_consecutive_same_test_fail=99,
+            reviewer_families=("anthropic", "openai", "google"),
+            state_dir=str(tmp / "loop"),
+        )
+        guard = DoomLoopGuard(tmp / "loop", cfg)
+        last_diff = "diff --git a/x.py b/x.py\n+x = 1\n"
+        diff_counter = 0
+
+        for idx, state in enumerate(states):
+            meta = state.get("#meta", {})
+            action = meta.get("action", "")
+            expected_escalated = bool(state["escalated"])
+            expected_cached = list(state["cachedEntries"])
+
+            if action == "init":
+                assert cache.ledger_count() == 0
+                continue
+
+            receipt_file = tmp / f"receipt-{idx}.json"
+            if action == "recordPass":
+                key = str(meta.get("key", "gate:clean"))
+                _write_receipt(receipt_file, passed=True)
+                receipt_data = json.loads(receipt_file.read_text(encoding="utf-8"))
+                cache.put(
+                    run_id=f"run-{idx}",
+                    gate_name=key,
+                    input_digest="digest-1",
+                    receipt=receipt_data["gates"][0],
+                )
+                decision = guard.record_attempt(
+                    task_id="itf-task",
+                    receipt_path=receipt_file,
+                    diff_text=f"diff pass {idx}",
+                )
+                assert cache.get(key, "digest-1") is not None
+                assert decision.should_escalate == expected_escalated
+            elif action == "recordFailNewDiff":
+                diff_counter += 1
+                last_diff = f"diff --git a/x.py b/x.py\n+x = {diff_counter}\n"
+                same_sig = bool(meta.get("sameSig", False))
+                err = "assertion failed: same" if same_sig else f"assertion failed: {diff_counter}"
+                _write_receipt(receipt_file, passed=False, error=err)
+                # Confirm StepCache refuses to cache failing receipt.
+                failed_gate = json.loads(receipt_file.read_text(encoding="utf-8"))["gates"][0]
+                try:
+                    cache.put(
+                        run_id=f"run-{idx}",
+                        gate_name="gate:fail",
+                        input_digest="digest-fail",
+                        receipt=failed_gate,
+                    )
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("StepCache accepted a FAILED verdict")
+                decision = guard.record_attempt(
+                    task_id="itf-task",
+                    receipt_path=receipt_file,
+                    diff_text=last_diff,
+                )
+                assert decision.should_escalate == expected_escalated, (
+                    f"state {idx}: escalated={decision.should_escalate}, expected={expected_escalated}"
+                )
+            elif action == "recordFailSameDiff":
+                _write_receipt(receipt_file, passed=False, error="assertion failed: repeat")
+                decision = guard.record_attempt(
+                    task_id="itf-task",
+                    receipt_path=receipt_file,
+                    diff_text=last_diff,
+                )
+                assert decision.should_escalate == expected_escalated, (
+                    f"state {idx}: escalated={decision.should_escalate}, expected={expected_escalated}"
+                )
+            else:
+                raise AssertionError(f"Unknown ITF action: {action}")
+
+            for cached_key in expected_cached:
+                assert cache.get(cached_key, "digest-1") is not None
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("usage: replay_gate_adapter.py <trace.itf.json>", file=sys.stderr)
+        return 2
+    mutant = os.environ.get("REPLAY_MUTANT") == "1"
+    replay_trace(Path(sys.argv[1]), mutant=mutant)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

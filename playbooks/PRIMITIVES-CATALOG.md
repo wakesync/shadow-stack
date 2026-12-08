@@ -1,0 +1,24 @@
+# Primitives Catalog
+
+Shadow Stack is a living catalog of deterministic coding primitives that reduce agent slop and prevent ship/fix doom loops. New primitives enter here once proven with tests and fail-first evidence.
+
+## Shipped in v0
+
+| Primitive | Source Lineage | What It Prevents | CLI Surface |
+| --- | --- | --- | --- |
+| Fail-closed DAG gate runner | SwarmLab, OpenSwarm | Silent skips, missing targets, dirty-tree side effects, runaway hangs | `shadow-stack gate` |
+| Content-addressed SQLite step cache (head + immutable ledger) | Smithers `@smthrs/step-cache`, Vibestack read-sets | Redundant reruns, poisoned caches (never caches `FAILED` / `INFRA_FAIL`) | `shadow-stack gate` |
+| Public hygiene scanner | SwarmLab, Steward | Leaked API keys, private keys, local home paths, em dashes, internal identifiers | `shadow-stack hygiene` |
+| Anti-vacuity checker | Verified-but-Vacuous, Steward, SwarmLab | `quint run` without `--invariant`, trivial invariants, Dafny bypasses, 0-test suites | `shadow-stack vacuity` |
+| Spec-to-code drift detector | Steward, SwarmLab | Formal models silently going stale after implementation edits | `shadow-stack drift` |
+| ITF trace replay + `REPLAY_MUTANT=1` gate | Vibestack, Steward | Model-to-code divergence and checks that can never fail | `shadow-stack replay` |
+| Production log-trace invariant checker | SwarmLab, Steward | Real-world budget/timing/state violations missed by synthetic traces | `shadow-stack replay` |
+| Anti-doom-loop circuit breaker | Shadow Stack | Infinite retry loops on same error, identical diffs twice, stagnant failures, same-family self-review | `shadow-stack loop` |
+| Mode-routed short playbooks | Poteto `pstack` | Context bloat and unfocused agent improvisation | `AGENTS.md`, `playbooks/` |
+
+## Queued Next
+
+- Optional TypeScript Smithers sidecar bridge (`@smthrs/targets` + `@smthrs/step-cache` native execution) for repos already running Node/Effect.
+- Per-language replay adapter packs (TypeScript/Bun, Go, Rust, Solidity/Foundry).
+- Patch guard primitive (reject path traversal, symlink escapes, binary diffs, and edits to frozen oracle/verifier paths).
+- Cross-run regression ledger for benchmarked software factory metrics.
