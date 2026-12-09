@@ -230,6 +230,11 @@ def test_vacuity_catches_quint_dafny_and_zero_tests(tmp_path: Path) -> None:
         "verify:\n\tquint run specs/bad.qnt\n",
         encoding="utf-8",
     )
+    (tmp_path / "shadow-stack.toml").write_text(
+        '[gates.qbad]\ncommands = [["quint", "run", "specs/bad.qnt"]]\n'
+        '[gates.qok]\ncommands = [["quint", "run", "--invariant=inv", "specs/ok.qnt"]]\n',
+        encoding="utf-8",
+    )
     findings = run_vacuity_check(tmp_path, VacuityConfig())
     rules = {f.rule for f in findings}
     assert "missing-spec-header" in rules
@@ -238,6 +243,13 @@ def test_vacuity_catches_quint_dafny_and_zero_tests(tmp_path: Path) -> None:
     assert "dafny-verify-false" in rules
     assert "dafny-assume-false" in rules
     assert "quint-run-missing-invariant" in rules
+    toml_quint = [
+        f
+        for f in findings
+        if f.path == "shadow-stack.toml" and f.rule == "quint-run-missing-invariant"
+    ]
+    assert len(toml_quint) == 1
+    assert "qbad" in toml_quint[0].message
 
     # Zero-test and all-skipped output detection.
     assert check_test_output_vacuity("test", "collected 0 items\nno tests ran in 0.01s")

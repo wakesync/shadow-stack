@@ -24,7 +24,7 @@ module gate_lifecycle {
     escalated' = false,
   }
 
-  action recordPass(key: str) = all {
+  action recordPass(key: str): bool = all {
     not(escalated),
     cachedEntries' = cachedEntries.union(Set(key)),
     cachedPassedOnly' = cachedPassedOnly,
@@ -34,7 +34,7 @@ module gate_lifecycle {
     escalated' = false,
   }
 
-  action recordFailNewDiff(sameSig: bool) = {
+  action recordFailNewDiff(sameSig: bool): bool = {
     val nextSig = if (sameSig) sameSigCount + 1 else 1
     val mustEscalate = nextSig > MAX_RETRIES
     all {
@@ -48,7 +48,7 @@ module gate_lifecycle {
     }
   }
 
-  action recordFailSameDiff = {
+  action recordFailSameDiff: bool = {
     val nextDiff = sameDiffCount + 1
     val mustEscalate = nextDiff >= MAX_SAME_DIFF
     all {

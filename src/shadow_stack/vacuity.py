@@ -12,8 +12,10 @@ nothing:
 from __future__ import annotations
 
 import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 from shadow_stack.cache import expand_input_globs
 from shadow_stack.config import VacuityConfig
@@ -154,6 +156,20 @@ def check_dafny_spec(rel_path: str, text: str, require_headers: bool) -> list[Va
     return findings
 
 
+def _argv_has_quint_run_without_inv(argv: list[str]) -> bool:
+    for idx in range(len(argv) - 1):
+        cmd_name = Path(argv[idx]).name
+        if cmd_name == "quint" and argv[idx + 1] == "run":
+            rest = argv[idx + 2 :]
+            has_inv = any(
+                part.startswith("--invariant=") or (part == "--invariant" and j + 1 < len(rest))
+                for j, part in enumerate(rest)
+            )
+            if not has_inv:
+                return True
+    return False
+
+
 def check_command_file(rel_path: str, text: str) -> list[VacuityFinding]:
     """Check build/CI/config files for vacuous formal verification invocations."""
     findings: list[VacuityFinding] = []
@@ -171,6 +187,34 @@ def check_command_file(rel_path: str, text: str) -> list[VacuityFinding]:
                         message="quint run invoked without --invariant=<name>",
                     )
                 )
+
+    if rel_path.endswith(".toml"):
+        try:
+            parsed = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            parsed = {}
+        raw_gates = parsed.get("gates", {})
+        if isinstance(raw_gates, dict):
+            for gate_name, gate_body in cast(dict[str, Any], raw_gates).items():
+                if not isinstance(gate_body, dict):
+                    continue
+                commands = cast(dict[str, Any], gate_body).get("commands", [])
+                if not isinstance(commands, list):
+                    continue
+                for raw_cmd in cast(list[Any], commands):
+                    if isinstance(raw_cmd, list) and all(
+                        isinstance(x, str) for x in cast(list[Any], raw_cmd)
+                    ):
+                        argv = cast(list[str], raw_cmd)
+                        if _argv_has_quint_run_without_inv(argv):
+                            findings.append(
+                                VacuityFinding(
+                                    path=rel_path,
+                                    line=1,
+                                    rule="quint-run-missing-invariant",
+                                    message=f"Gate '{gate_name}' invokes quint run without --invariant=<name>",
+                                )
+                            )
     return findings
 
 
