@@ -94,7 +94,7 @@ JS_REQUIRE = re.compile(
 )
 JS_TRIVIA = r"(?:\s|//[^\r\n]*(?:\r?\n|\Z)|/\*(?:[^*]|\*(?!/))*\*/)*"
 JS_MODULE_SPECIFIER = re.compile(rf"{JS_TRIVIA}(?P<quote>['\"])(?P<name>[^'\"\n]+)(?P=quote)")
-JS_CALL_CLOSE = re.compile(rf"{JS_TRIVIA}\)")
+JS_CALL_CLOSE = re.compile(rf"{JS_TRIVIA}(?:,{JS_TRIVIA})?\)")
 JS_IMPORT_BINDING = re.compile(r"^(?P<name>[\w$]+)(?:\s+as\s+|\s*:\s*)(?P<alias>[\w$]+)$")
 
 

@@ -1497,6 +1497,7 @@ it.only('case');"""
         ("import check, { it as spec } from 'node:test';", "spec.only"),
         ("import { default as check } from 'node:test';", "check.only"),
         ("const { test: check } = require('vitest');", "check.only"),
+        ("const { test: check } = require('vitest',);", "check.only"),
         ("const { describe: group, it: spec } = require('node:test');", "spec.only"),
         ("const nt = require('node:test');", "nt.only"),
         ("const nt = require('node:test');", "nt.it.only"),
