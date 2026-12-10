@@ -486,6 +486,12 @@ def test_doctor_fix_cleans_forbidden_artifacts_without_touching_sources(tmp_path
     outside.mkdir(exist_ok=True)
     outside_file = outside / "keep.txt"
     outside_file.write_text("keep\n", encoding="utf-8")
+    outside_pyc = outside / "__pycache__" / "escape.pyc"
+    outside_pyc.parent.mkdir(parents=True, exist_ok=True)
+    outside_pyc.write_bytes(b"pyc")
+    (tmp_path / "src" / "assets.pyc").mkdir(parents=True, exist_ok=True)
+    assets_keep = tmp_path / "src" / "assets.pyc" / "keep.txt"
+    assets_keep.write_text("dir-not-pyc\n", encoding="utf-8")
     symlink_cache = tmp_path / "src" / "__pycache__"
     symlink_cache.symlink_to(outside, target_is_directory=True)
 
@@ -494,7 +500,7 @@ def test_doctor_fix_cleans_forbidden_artifacts_without_touching_sources(tmp_path
         f"""
 [project]
 name = "clean-demo"
-watched_paths = ["src", "tests", "../outside", "shadow-stack.toml"]
+watched_paths = ["src", "tests", "../{outside.name}", "shadow-stack.toml"]
 forbidden_artifacts = ["__pycache__", ".pytest_cache"]
 
 [gates.ok]
@@ -514,9 +520,11 @@ inputs = ["src/**/*.py"]
     assert "src/pkg/__pycache__" in fixed.cleaned_artifacts
     assert "tests/.pytest_cache" in fixed.cleaned_artifacts
     assert (tmp_path / "src" / "pkg" / "mod.py").read_text(encoding="utf-8") == "x = 1\n"
-    # Symlink and outside target must both survive untouched.
+    # Symlink, outside target (including forbidden artifact), and .pyc-named directory must survive.
     assert symlink_cache.is_symlink()
     assert outside_file.read_text(encoding="utf-8") == "keep\n"
+    assert outside_pyc.is_file()
+    assert assets_keep.read_text(encoding="utf-8") == "dir-not-pyc\n"
 
     # When only .ruff_cache is forbidden, standalone .pyc files must not be deleted.
     loose_pyc = tmp_path / "src" / "pkg" / "loose.pyc"
@@ -537,6 +545,108 @@ inputs = ["src/**/*.py"]
     ruff_only = run_doctor(tmp_path, fix=True)
     assert ruff_only.ok is True
     assert loose_pyc.is_file()
+
+    # Non-regular files (FIFOs) inside watched paths must not block tree hashing.
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "src" / "pipe.fifo"
+        os.mkfifo(fifo_path)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "shadow_stack.cli",
+                "--root",
+                str(tmp_path),
+                "doctor",
+                "--json",
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout)["ok"] is True
+
+    # Directly watching a forbidden directory must still detect and clean it.
+    direct_cache = tmp_path / "direct_cache" / "__pycache__"
+    direct_cache.mkdir(parents=True)
+    (direct_cache / "keep.txt").write_text("x\n", encoding="utf-8")
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+name = "direct-watch"
+watched_paths = ["direct_cache/__pycache__", "shadow-stack.toml"]
+forbidden_artifacts = ["__pycache__"]
+
+[gates.ok]
+commands = [["{sys.executable}", "-c", "pass"]]
+inputs = ["shadow-stack.toml"]
+""",
+    )
+    direct_dirty = run_doctor(tmp_path)
+    assert direct_dirty.tree_clean is False
+    assert "direct_cache/__pycache__" in direct_dirty.artifact_violations
+    direct_fixed = run_doctor(tmp_path, fix=True)
+    assert direct_fixed.ok is True
+    assert direct_fixed.tree_clean is True
+    assert "direct_cache/__pycache__" in direct_fixed.cleaned_artifacts
+    assert not direct_cache.exists()
+
+    # Directly watching a file inside a forbidden directory removes only that file.
+    nested_dir = tmp_path / "nested_cache" / "__pycache__"
+    nested_dir.mkdir(parents=True)
+    watched_note = nested_dir / "note.txt"
+    sibling_note = nested_dir / "sibling.txt"
+    watched_note.write_text("x\n", encoding="utf-8")
+    sibling_note.write_text("y\n", encoding="utf-8")
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+name = "direct-file-watch"
+watched_paths = ["nested_cache/__pycache__/note.txt", "shadow-stack.toml"]
+forbidden_artifacts = ["__pycache__"]
+
+[gates.ok]
+commands = [["{sys.executable}", "-c", "pass"]]
+inputs = ["shadow-stack.toml"]
+""",
+    )
+    nested_dirty = run_doctor(tmp_path)
+    assert nested_dirty.tree_clean is False
+    assert "nested_cache/__pycache__/note.txt" in nested_dirty.artifact_violations
+    nested_fixed = run_doctor(tmp_path, fix=True)
+    assert nested_fixed.ok is True
+    assert not watched_note.exists()
+    assert sibling_note.is_file()
+
+    # Literal filename in forbidden_artifacts removes only that exact file.
+    literal_dir = tmp_path / "literal_pyc"
+    literal_dir.mkdir()
+    one_pyc = literal_dir / "one.pyc"
+    other_pyc = literal_dir / "other.pyc"
+    one_pyc.write_bytes(b"1")
+    other_pyc.write_bytes(b"2")
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+name = "literal-pyc"
+watched_paths = ["literal_pyc", "shadow-stack.toml"]
+forbidden_artifacts = ["one.pyc"]
+
+[gates.ok]
+commands = [["{sys.executable}", "-c", "pass"]]
+inputs = ["shadow-stack.toml"]
+""",
+    )
+    literal_fixed = run_doctor(tmp_path, fix=True)
+    assert literal_fixed.ok is True
+    assert not one_pyc.exists()
+    assert other_pyc.is_file()
 
 
 def test_runner_inherits_pythondontwritebytecode_when_pycache_forbidden(tmp_path: Path) -> None:
@@ -594,14 +704,16 @@ inputs = ["src/**/*.py"]
     assert summary2.ok is True
 
 
-def test_clean_dogfooding_invocation_without_pythondontwritebytecode() -> None:
+def test_clean_dogfooding_invocation_without_pythondontwritebytecode(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     env = os.environ.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     env.pop("PYTHONPYCACHEPREFIX", None)
     env.pop("SHADOW_STACK_ALLOW_BYTECODE", None)
 
-    # Verify editable checkout import sets sys.dont_write_bytecode and leaves no __pycache__.
+    # Plain library import must preserve sys.dont_write_bytecode (redirect cache to tmp_path).
+    lib_env = env.copy()
+    lib_env["PYTHONPYCACHEPREFIX"] = str(tmp_path / "pycache")
     probe = subprocess.run(
         [
             sys.executable,
@@ -610,7 +722,7 @@ def test_clean_dogfooding_invocation_without_pythondontwritebytecode() -> None:
             "print(json.dumps({'file': shadow_stack.__file__, 'no_pyc': sys.dont_write_bytecode}))",
         ],
         cwd=repo_root,
-        env=env,
+        env=lib_env,
         capture_output=True,
         text=True,
         check=False,
@@ -621,7 +733,7 @@ def test_clean_dogfooding_invocation_without_pythondontwritebytecode() -> None:
         Path(probe_data["file"]).resolve()
         == (repo_root / "src" / "shadow_stack" / "__init__.py").resolve()
     )
-    assert probe_data["no_pyc"] is True
+    assert probe_data["no_pyc"] is False
     assert not (repo_root / "src" / "shadow_stack" / "__pycache__").exists()
 
     # Invoke the CLI module in a fresh Python process without -B or PYTHONDONTWRITEBYTECODE.

@@ -12,6 +12,7 @@ from shadow_stack.runner import (
     compute_watched_tree_digest,
     is_bytecode_forbidden,
     is_forbidden_artifact,
+    resolve_safe_watched_path,
 )
 
 PLAYBOOK_TEMPLATES: dict[str, str] = {
@@ -219,29 +220,6 @@ def init_repo(
     return detected, created
 
 
-def _is_safe_watched_dir(resolved_root: Path, entry: str) -> Path | None:
-    """Validate a watched directory entry stays inside root with no symlink traversal."""
-    entry_path = Path(entry)
-    if entry_path.is_absolute():
-        return None
-    current = resolved_root
-    for part in entry_path.parts:
-        if part in ("", "."):
-            continue
-        if part == "..":
-            return None
-        current = current / part
-        if current.is_symlink() or not current.exists():
-            return None
-    if not current.is_dir():
-        return None
-    try:
-        current.resolve().relative_to(resolved_root)
-    except ValueError:
-        return None
-    return current
-
-
 def clean_forbidden_artifacts(
     root: Path,
     watched_paths: tuple[str, ...],
@@ -254,8 +232,22 @@ def clean_forbidden_artifacts(
     removed: set[str] = set()
 
     for entry in watched_paths:
-        target = _is_safe_watched_dir(resolved_root, entry)
+        target = resolve_safe_watched_path(resolved_root, entry)
         if target is None:
+            continue
+        target_rel = target.relative_to(resolved_root)
+        if target.is_dir() and any(part in forbidden_set for part in target_rel.parts):
+            shutil.rmtree(target)
+            removed.add(target_rel.as_posix())
+            continue
+        if target.is_file():
+            if any(part in forbidden_set for part in target_rel.parts) or is_forbidden_artifact(
+                target.name, target.suffix, forbidden_set, forbid_pyc=forbid_pyc
+            ):
+                target.unlink(missing_ok=True)
+                removed.add(target_rel.as_posix())
+            continue
+        if not target.is_dir():
             continue
         for dirpath_str, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
             dirpath = Path(dirpath_str)

@@ -11,17 +11,30 @@ from pathlib import Path
 __version__ = "0.1.0"
 
 
+def _is_cli_invocation() -> bool:
+    """Return True only when the current process is launching the shadow-stack CLI."""
+    prog = Path(sys.argv[0]).name.lower() if sys.argv else ""
+    if prog in {"shadow-stack", "shadow-stack.exe", "shadow-stack-script.pyw"}:
+        return True
+    orig = getattr(sys, "orig_argv", ())
+    return any(
+        arg == "-m" and orig[idx + 1] in {"shadow_stack", "shadow_stack.cli"}
+        for idx, arg in enumerate(orig[:-1])
+    )
+
+
 def _suppress_editable_self_bytecode() -> None:
-    """Prevent editable-install imports from leaving __pycache__ in watched trees.
+    """Prevent editable-install CLI startup from leaving __pycache__ in watched trees.
 
     When the console script entrypoint (`shadow-stack`) imports `shadow_stack.cli`,
     CPython writes `__pycache__/__init__.*.pyc` before `__init__.py` executes and
     then writes bytecode for every submodule before `main()` runs. Setting
-    `sys.dont_write_bytecode = True` here stops all submodule bytecode writes and
-    cleans up only this module's just-created `.pyc` when running from a source
-    checkout (never inside site-packages/dist-packages).
+    `sys.dont_write_bytecode = True` during CLI startup stops all submodule
+    bytecode writes and cleans up only this module's just-created `.pyc` when
+    running from a source checkout (never inside site-packages/dist-packages).
+    Plain library imports leave `sys.dont_write_bytecode` untouched.
     """
-    if os.environ.get("SHADOW_STACK_ALLOW_BYTECODE") == "1":
+    if os.environ.get("SHADOW_STACK_ALLOW_BYTECODE") == "1" or not _is_cli_invocation():
         return
     src_path = Path(__file__).resolve()
     if "site-packages" in src_path.parts or "dist-packages" in src_path.parts:

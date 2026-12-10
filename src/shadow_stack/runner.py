@@ -57,7 +57,7 @@ def _truncate(text: str, limit: int = MAX_STREAM_CHARS) -> str:
 
 def is_bytecode_forbidden(forbidden_artifacts: tuple[str, ...]) -> bool:
     """Return True when Python bytecode artifacts are configured as forbidden."""
-    return any(a == "__pycache__" or a.endswith(".pyc") for a in forbidden_artifacts)
+    return any(a in ("__pycache__", ".pyc", "*.pyc") for a in forbidden_artifacts)
 
 
 def is_forbidden_artifact(
@@ -71,39 +71,84 @@ def is_forbidden_artifact(
     return name in forbidden_set or (forbid_pyc and suffix == ".pyc")
 
 
+def resolve_safe_watched_path(root: Path, entry: str) -> Path | None:
+    """Validate a watched path stays inside root with no symlink traversal."""
+    resolved_root = root.resolve()
+    entry_path = Path(entry)
+    if entry_path.is_absolute():
+        return None
+    current = resolved_root
+    for part in entry_path.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        current = current / part
+        if current.is_symlink() or not current.exists():
+            return None
+    try:
+        current.resolve().relative_to(resolved_root)
+    except ValueError:
+        return None
+    return current
+
+
 def compute_watched_tree_digest(
     root: Path,
     watched_paths: tuple[str, ...],
     forbidden_artifacts: tuple[str, ...],
 ) -> tuple[str, list[str]]:
     """Hash watched source trees and detect forbidden artifacts left inside them."""
+    resolved_root = root.resolve()
     forbidden_set = set(forbidden_artifacts)
     forbid_pyc = is_bytecode_forbidden(forbidden_artifacts)
     violations: set[str] = set()
     entries: list[Path] = []
 
     for entry in watched_paths:
-        target = root / entry
-        if not target.exists() or target.is_symlink():
+        target = resolve_safe_watched_path(resolved_root, entry)
+        if target is None:
+            continue
+        target_rel = target.relative_to(resolved_root)
+        if any(part in forbidden_set for part in target_rel.parts):
+            violations.add(target_rel.as_posix())
             continue
         if target.is_file():
-            entries.append(target)
-            continue
-        for candidate in sorted(target.rglob("*")):
-            if candidate.is_symlink():
-                continue
-            rel = candidate.relative_to(root)
-            if any(part in forbidden_set for part in rel.parts) or (
-                forbid_pyc and candidate.suffix == ".pyc"
+            if is_forbidden_artifact(
+                target.name, target.suffix, forbidden_set, forbid_pyc=forbid_pyc
             ):
-                violations.add(rel.as_posix())
-                continue
-            if candidate.is_file():
-                entries.append(candidate)
+                violations.add(target_rel.as_posix())
+            else:
+                entries.append(target)
+            continue
+        for dirpath_str, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+            dirpath = Path(dirpath_str)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                dpath = dirpath / dname
+                if dpath.is_symlink():
+                    continue
+                rel = dpath.relative_to(resolved_root)
+                if dname in forbidden_set:
+                    violations.add(rel.as_posix())
+                else:
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                fpath = dirpath / fname
+                if fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(resolved_root)
+                if is_forbidden_artifact(fname, fpath.suffix, forbidden_set, forbid_pyc=forbid_pyc):
+                    violations.add(rel.as_posix())
+                    continue
+                if fpath.is_file():
+                    entries.append(fpath)
 
     hasher = hashlib.sha256()
-    for fpath in sorted(set(entries), key=lambda p: p.relative_to(root).as_posix()):
-        rel_str = fpath.relative_to(root).as_posix()
+    for fpath in sorted(set(entries), key=lambda p: p.relative_to(resolved_root).as_posix()):
+        rel_str = fpath.relative_to(resolved_root).as_posix()
         hasher.update(rel_str.encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(fpath.read_bytes())
