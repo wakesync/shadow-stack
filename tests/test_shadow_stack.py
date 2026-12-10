@@ -820,7 +820,7 @@ def test_detect_language_profiles(tmp_path: Path) -> None:
     (bun_dir / "bun.lock").write_text("", encoding="utf-8")
     assert detect_language(bun_dir) == "bun"
 
-    # Generic TS repo (pnpm + vitest + build).
+    # Generic TS repo (pnpm + vitest + build) and Node 22.0 (pre-type-stripping) stay 'ts'.
     ts_dir = tmp_path / "ts_repo"
     ts_dir.mkdir()
     (ts_dir / "package.json").write_text(
@@ -828,12 +828,20 @@ def test_detect_language_profiles(tmp_path: Path) -> None:
             {
                 "name": "web-app",
                 "packageManager": "pnpm@10.0.0",
+                "engines": {"node": ">=22.0"},
                 "scripts": {"build": "tsc", "test": "vitest run"},
             }
         ),
         encoding="utf-8",
     )
     assert detect_language(ts_dir) == "ts"
+    node22_dir = tmp_path / "node22_repo"
+    node22_dir.mkdir()
+    (node22_dir / "package.json").write_text(
+        json.dumps({"name": "n22", "engines": {"node": ">=22.0"}}),
+        encoding="utf-8",
+    )
+    assert detect_language(node22_dir) == "ts"
 
     # Zephyr RTOS via CMakeLists.txt.
     zephyr_dir = tmp_path / "zephyr_repo"
@@ -878,9 +886,12 @@ def test_init_with_replay_ts_pack_runs_on_node(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    lang, created = init_repo(tmp_path, with_replay="ts")
+    # Pre-existing hand-written AGENTS.md must never be overwritten even with force=True.
+    (tmp_path / "AGENTS.md").write_text("# Custom Repo Agents\n", encoding="utf-8")
+    lang, created = init_repo(tmp_path, with_replay="ts", force=True)
     assert lang == "node-ts"
-    assert (tmp_path / "AGENTS.md").is_file()
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == "# Custom Repo Agents\n"
+    assert (tmp_path / "AGENTS.shadow-stack.md").is_file()
     assert (tmp_path / "tests" / "itf.ts").is_file()
     assert (tmp_path / "tests" / "replay_adapter.ts").is_file()
     assert (tmp_path / "specs" / "traces" / "example.itf.json").is_file()
@@ -916,7 +927,8 @@ def test_examples_ts_replay_adapter_on_node_and_bun() -> None:
                 command=("bun", "run", "examples/ts-replay-adapter/example_adapter.ts"),
             )
         )
-    assert adapters, "Expected at least node or bun to be available for TS replay test"
+    if not adapters:
+        pytest.skip("Neither node nor bun is available on PATH")
     outcomes = run_all_replays(
         repo_root, ReplayConfig(adapters=tuple(adapters)), verify_mutant=True
     )
@@ -938,6 +950,10 @@ def test_vacuity_node_bun_cargo_pytest_and_test_only_edges(tmp_path: Path) -> No
     assert any(
         f.rule == "node-all-skipped"
         for f in check_test_output_vacuity("test", "# tests 3\n# pass 0\n# fail 0\n# skipped 3\n")
+    )
+    assert any(
+        f.rule == "node-all-skipped"
+        for f in check_test_output_vacuity("test", "# tests 2\n# pass 0\n# fail 0\n# todo 2\n")
     )
     assert not check_test_output_vacuity("test", "# tests 3\n# pass 2\n# fail 0\n# skipped 1\n")
 
@@ -974,15 +990,19 @@ def test_vacuity_node_bun_cargo_pytest_and_test_only_edges(tmp_path: Path) -> No
     # Pytest log line mentioning '0 skipped' must not false-positive.
     assert not check_test_output_vacuity("test", "processed 10 items, 0 skipped\n1 passed in 0.1s")
 
-    # Static .only() detection in JS/TS test files.
+    # Static .only() / fit() / test.describe.only() detection in JS/TS test files.
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "focus.test.ts").write_text(
         "// test.only('commented out is fine', () => {});\n"
-        "test.only('focused test hides siblings', () => {});\n",
+        "test.only('focused test hides siblings', () => {});\n"
+        "test.describe.only('focused suite', () => {});\n"
+        "fit('focused jasmine/jest test', () => {});\n",
         encoding="utf-8",
     )
     findings = run_vacuity_check(tmp_path, VacuityConfig())
     only_hits = [f for f in findings if f.rule == "js-test-only"]
-    assert len(only_hits) == 1
-    assert only_hits[0].path == "tests/focus.test.ts"
-    assert only_hits[0].line == 2
+    assert [(f.path, f.line) for f in only_hits] == [
+        ("tests/focus.test.ts", 2),
+        ("tests/focus.test.ts", 3),
+        ("tests/focus.test.ts", 4),
+    ]

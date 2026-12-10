@@ -64,7 +64,9 @@ ALL_SKIPPED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-JS_TEST_ONLY_PATTERN = re.compile(r"^\s*(?:describe|it|test|suite)\s*\.\s*only\s*\(")
+JS_TEST_ONLY_PATTERN = re.compile(
+    r"^\s*(?:(?:(?:test\s*\.\s*)?describe|it|test|suite)\s*\.\s*only|f(?:it|describe))\s*\("
+)
 CARGO_RUNNING_ZERO = re.compile(r"\brunning 0 tests\b")
 CARGO_RUNNING_NONZERO = re.compile(r"\brunning [1-9]\d* tests?\b")
 CARGO_ALL_IGNORED = re.compile(
@@ -73,7 +75,7 @@ CARGO_ALL_IGNORED = re.compile(
 CARGO_SOME_PASSED = re.compile(r"test result:\s*ok\.\s*[1-9]\d*\s+passed;")
 NODE_PASS_ZERO = re.compile(r"(?m)^\s*(?:#|\u2139)\s*pass\s+0\s*$")
 NODE_PASS_NONZERO = re.compile(r"(?m)^\s*(?:#|\u2139)\s*pass\s+[1-9]\d*\s*$")
-NODE_SKIPPED_NONZERO = re.compile(r"(?m)^\s*(?:#|\u2139)\s*skipped\s+[1-9]\d*\s*$")
+NODE_SKIPPED_NONZERO = re.compile(r"(?m)^\s*(?:#|\u2139)\s*(?:skipped|todo)\s+[1-9]\d*\s*$")
 BUN_PASS_ZERO = re.compile(r"(?m)^\s*0\s+pass\s*$")
 BUN_PASS_NONZERO = re.compile(r"(?m)^\s*[1-9]\d*\s+pass\s*$")
 BUN_FAIL_ZERO = re.compile(r"(?m)^\s*0\s+fail\s*$")

@@ -174,7 +174,7 @@ runItfReplay((trace, { mutant }) => {
   }
 }).catch((err: unknown) => {
   const msg = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`[replay] FAIL: ${msg}\n`);
+  process.stderr.write(`[replay] FAIL: ${msg}\\n`);
   process.exit(1);
 });
 """
@@ -263,9 +263,12 @@ def _detect_package_json_profile(pkg_path: Path) -> str:
     raw_engines = pkg.get("engines", {})
     if isinstance(raw_engines, dict) and "build" not in scripts:
         node_ver = str(cast(dict[Any, Any], raw_engines).get("node", ""))
-        ver_match = re.search(r"(\d+)", node_ver)
-        if ver_match and int(ver_match.group(1)) >= 22:
-            return "node-ts"
+        ver_match = re.search(r"(\d+)(?:\.(\d+))?", node_ver)
+        if ver_match:
+            major = int(ver_match.group(1))
+            minor = int(ver_match.group(2) or 0)
+            if major >= 24 or (major == 23 and minor >= 6):
+                return "node-ts"
     return "ts"
 
 
@@ -567,9 +570,15 @@ def init_repo(
         created.append(cfg_path)
 
     agents_path = resolved / "AGENTS.md"
-    if force or not agents_path.exists():
+    if not agents_path.exists():
         agents_path.write_text(render_agents_md(resolved.name, detected), encoding="utf-8")
         created.append(agents_path)
+    else:
+        # Never overwrite an existing hand-written AGENTS.md even under --force.
+        sidecar_agents = resolved / "AGENTS.shadow-stack.md"
+        if force or not sidecar_agents.exists():
+            sidecar_agents.write_text(render_agents_md(resolved.name, detected), encoding="utf-8")
+            created.append(sidecar_agents)
 
     playbooks_dir = resolved / "playbooks"
     playbooks_dir.mkdir(parents=True, exist_ok=True)

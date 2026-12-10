@@ -97,10 +97,14 @@ class VacuityConfig:
         ".github/workflows/*.yaml",
     )
     test_globs: tuple[str, ...] = (
+        "src/**/*.test.*",
+        "src/**/*.spec.*",
         "test/**/*.test.*",
         "test/**/*.spec.*",
         "tests/**/*.test.*",
         "tests/**/*.spec.*",
+        "**/__tests__/**/*.ts",
+        "**/__tests__/**/*.js",
     )
     require_spec_headers: bool = True
     forbid_zero_tests: bool = True
