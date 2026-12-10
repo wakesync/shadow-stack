@@ -65,12 +65,63 @@ ALL_SKIPPED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-JS_NONCODE = re.compile(
-    r'//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`(?:\\[\s\S]|[^`\\])*`'
+# Consume comments, quoted strings and common regex literals as complete tokens.
+# Quoted strings cannot span unescaped line terminators in JavaScript.
+JS_TOKEN = re.compile(
+    r"""//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*' """.rstrip()
+    + r"|(?P<regex>/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+/[a-z]*)"
+    + r"|(?P<jsx>(?<=\>)[^<>{}\n]+(?=</))|[`{}]"
 )
+JS_TEMPLATE_TOKEN = re.compile(r"\\[\s\S]|\$\{|`|[^\\`$]+|.", re.DOTALL)
 JS_TEST_ONLY_PATTERN = re.compile(
-    r"(?<![\w$.])(?:(?:(?:test\s*\.\s*)?describe|it|test|suite)\s*\.\s*only|f(?:it|describe))\s*\("
+    r"(?<![\w$.])(?:f(?:it|describe)|(?:test(?:\s*\.\s*describe(?:\s*\.\s*(?:serial|parallel))?)?"
+    r"|it|describe|suite|context|specify)(?:\s*\.\s*concurrent)?\s*\.\s*only(?:\s*\.\s*each)?)\s*\("
 )
+
+
+def _js_code(text: str, jsx: bool) -> str:
+    """Mask non-code without changing offsets; scan template expressions as code."""
+    chars = list(text)
+    template = False
+    braces: list[int] = []
+    pos = 0
+    while pos < len(text):
+        if template:
+            match = JS_TEMPLATE_TOKEN.match(text, pos)
+            assert match is not None
+            if match[0] == "${":
+                braces.append(0)
+                template = False
+            elif match[0] == "`":
+                template = False
+        else:
+            match = JS_TOKEN.search(text, pos)
+            if match is None:
+                break
+            token = match[0]
+            if match.lastgroup == "jsx" and not jsx:
+                pos = match.start() + 1
+                continue
+            if match.lastgroup == "regex":
+                prefix = text[: match.start()].rstrip()
+                if prefix and prefix[-1] not in "=(:,[!&|?;{}" and not prefix.endswith("return"):
+                    pos = match.start() + 1
+                    continue
+            if token == "`":
+                template = True
+            elif token in ("{", "}"):
+                if braces:
+                    braces[-1] += 1 if token == "{" else -1
+                    if braces[-1] < 0:
+                        braces.pop()
+                        template = True
+                pos = match.end()
+                continue
+        chars[match.start() : match.end()] = re.sub(r"[^\n]", " ", match[0])
+        pos = match.end()
+    return "".join(chars)
+
+
 CARGO_RUNNING_ZERO = re.compile(r"\brunning 0 tests\b")
 CARGO_RUNNING_NONZERO = re.compile(r"\brunning [1-9]\d* tests?\b")
 CARGO_ALL_IGNORED = re.compile(
@@ -256,9 +307,13 @@ def check_command_file(rel_path: str, text: str) -> list[VacuityFinding]:
 def check_test_file_vacuity(rel_path: str, text: str) -> list[VacuityFinding]:
     """Detect focused `.only(...)` test calls that silently skip sibling tests."""
     findings: list[VacuityFinding] = []
-    code = JS_NONCODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
-    for lineno, line in enumerate(code.splitlines(), start=1):
-        if JS_TEST_ONLY_PATTERN.search(line):
+    code = _js_code(text, rel_path.endswith((".jsx", ".tsx")))
+    previous = 0
+    lineno = 1
+    for match in JS_TEST_ONLY_PATTERN.finditer(code):
+        lineno += code.count("\n", previous, match.start())
+        previous = match.start()
+        if not code[:previous].rstrip().endswith("."):
             findings.append(
                 VacuityFinding(
                     path=rel_path,

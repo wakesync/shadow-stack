@@ -1439,3 +1439,37 @@ def test_nested_focus_ignores_quoted_and_commented_calls(tmp_path: Path) -> None
         'const label = "it.only("; // test.only(\n/*\ndescribe.only(\n*/\ndescribe("x", () => { it.only("y", () => {}) });'
     )
     assert [f.line for f in run_vacuity_check(tmp_path, VacuityConfig())] == [5]
+
+
+@pytest.mark.parametrize(
+    "callee",
+    [
+        "it\n .only",
+        "test\n .only",
+        "describe\n .only",
+        "test.only.each",
+        "it.only.each",
+        "describe.only.each",
+        "it.concurrent.only",
+        "test.describe.serial.only",
+        "test.describe.parallel.only",
+        "context.only",
+        "specify.only",
+    ],
+)
+def test_focus_call_source_line(callee: str) -> None:
+    from shadow_stack.vacuity import check_test_file_vacuity
+
+    source = "const label = `plain it.only() ${\n" + callee + "('case')}`;"
+    assert [f.line for f in check_test_file_vacuity("widget.test.ts", source)] == [2]
+
+
+def test_focus_masking_literals_and_member_calls() -> None:
+    from shadow_stack.vacuity import check_test_file_vacuity
+
+    source = """const pattern = /can't/i;
+const view = <p>Don't say "it.only()"</p>;
+suite.it.only(); suite . it.only(); // it.only()
+const label = 'it.only()'; /* it.only() */
+it.only('case');"""
+    assert [f.line for f in check_test_file_vacuity("widget.test.tsx", source)] == [5]
