@@ -103,12 +103,13 @@ class VacuityConfig:
         "test/**/*.spec.*",
         "tests/**/*.test.*",
         "tests/**/*.spec.*",
-        "**/__tests__/**/*.ts",
-        "**/__tests__/**/*.js",
         *(
-            f"{workspace}/*/{folder}/**/*.{kind}.*"
+            f"**/__tests__/**/*.{ext}"
+            for ext in ("ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs")
+        ),
+        *(
+            f"{workspace}/**/*.{kind}.*"
             for workspace in ("packages", "apps")
-            for folder in ("src", "test", "tests", "__tests__")
             for kind in ("test", "spec")
         ),
     )
