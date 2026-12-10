@@ -1354,3 +1354,26 @@ def test_init_cli_reports_scaffold_error_without_traceback(
         "init error: Refusing to write to symlink: AGENTS.shadow-stack.md"
     ]
     assert agents.read_text(encoding="utf-8") == "handwritten\n"
+
+
+def test_write_rechecks_directory_after_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shadow_stack import scaffold
+
+    repo = tmp_path / "repo"
+    parent = repo / "nested"
+    parent.mkdir(parents=True)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+
+    def changed(root: Path, relative: str, *, overwrite: bool) -> Path:
+        target = resolve_scaffold_target(root, relative, overwrite=overwrite)
+        parent.rmdir()
+        parent.symlink_to(outside, target_is_directory=True)
+        return target
+
+    monkeypatch.setattr(scaffold, "resolve_scaffold_target", changed)
+    with pytest.raises(ScaffoldError):
+        write_scaffold_file(repo, "nested/deep/output", "body")
+    assert not list(outside.iterdir())

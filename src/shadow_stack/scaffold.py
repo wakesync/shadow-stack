@@ -617,33 +617,35 @@ def write_scaffold_file(root: Path, relative: str, body: str) -> Path:
     resolved_root = root.resolve()
     parts = target.relative_to(resolved_root).parts
 
-    # Create missing parents one level at a time so a symlink is never traversed.
-    current = resolved_root
-    for index, part in enumerate(parts[:-1]):
-        current = current / part
-        with contextlib.suppress(FileExistsError):
-            os.mkdir(current)
-        if not stat.S_ISDIR(os.lstat(current).st_mode):
-            shown = "/".join(parts[: index + 1])
-            raise ScaffoldError(f"Refusing to write through non-directory: {shown}")
-
-    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    if not (
+        hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and {os.open, os.mkdir} <= os.supports_dir_fd
+    ):
+        raise ScaffoldError("Safe descriptor-relative writes are unavailable")
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        fd = os.open(target, flags, 0o666)
+        with contextlib.ExitStack() as stack:
+            parent = os.open(root, directory)
+            stack.callback(os.close, parent)
+            for part in parts[:-1]:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=parent)
+                parent = os.open(part, directory, dir_fd=parent)
+                stack.callback(os.close, parent)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(parts[-1], flags, 0o666, dir_fd=parent)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                raise ScaffoldError(f"Refusing to write to linked or non-regular file: {relative}")
+            os.ftruncate(fd, 0)
+            with open(fd, "w", encoding="utf-8", closefd=False) as handle:
+                handle.write(body)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EMLINK):
-            raise ScaffoldError(f"Refusing to write to symlink: {relative}") from exc
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            raise ScaffoldError(f"Refusing symlink or non-directory: {relative}") from exc
         raise
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-            raise ScaffoldError(f"Refusing to write to linked or non-regular file: {relative}")
-        os.ftruncate(fd, 0)
-    except BaseException:
-        os.close(fd)
-        raise
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(body)
     return target
 
 
