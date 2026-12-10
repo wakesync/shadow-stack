@@ -1056,7 +1056,11 @@ def test_generated_zephyr_and_vacuity_gates(tmp_path: Path) -> None:
     assert not gates["vacuity"].allow_cache
     assert {"src/**/*", "packages/**/*"} <= set(gates["vacuity"].inputs)
     assert gates["test"].commands == (
-        ("ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"),
+        (
+            "sh",
+            "-c",
+            "cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error",
+        ),
     )
     assert not gates["test"].allow_cache
     findings = check_test_output_vacuity("test", "Test project build\nNo tests were found!!!\n")
@@ -1151,7 +1155,11 @@ def test_generated_zephyr_test_gate_fails_closed_without_tests(tmp_path: Path) -
     cfg = load_config(tmp_path)
     gate = cfg.gates["test"]
     assert gate.commands == (
-        ("ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"),
+        (
+            "sh",
+            "-c",
+            "cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error",
+        ),
     )
     command = list(gate.commands[0])
 

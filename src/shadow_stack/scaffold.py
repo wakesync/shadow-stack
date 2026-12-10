@@ -526,7 +526,7 @@ timeout_seconds = 300
 [gates.test]
 # Assumes the CMake build tree is build/ (configure and build it first) and CMake 3.20+.
 # --no-tests=error makes a run that registers zero tests fail instead of passing.
-commands = [["ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"]]
+commands = [["sh", "-c", "cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error"]]
 allow_cache = false
 inputs = ["src/**/*", "include/**/*", "tests/**/*", "CMakeLists.txt", "prj.conf"]
 depends_on = ["hygiene", "vacuity"]
