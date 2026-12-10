@@ -92,9 +92,9 @@ JS_REQUIRE = re.compile(
     r"(?<![\w$.])(?:const|let|var)\s*(?:(?P<ns>[\w$]+)|\{(?P<named>[^{}]*)\})\s*=\s*"
     r"(?:require|await\s+import)\s*\("
 )
-JS_MODULE_SPECIFIER = re.compile(
-    r"""(?:\s|//[^\r\n]*(?:\r?\n|\Z)|/\*(?:[^*]|\*(?!/))*\*/)*(?P<quote>['"])(?P<name>[^'"\n]+)(?P=quote)"""
-)
+JS_TRIVIA = r"(?:\s|//[^\r\n]*(?:\r?\n|\Z)|/\*(?:[^*]|\*(?!/))*\*/)*"
+JS_MODULE_SPECIFIER = re.compile(rf"{JS_TRIVIA}(?P<quote>['\"])(?P<name>[^'\"\n]+)(?P=quote)")
+JS_CALL_CLOSE = re.compile(rf"{JS_TRIVIA}\)")
 JS_IMPORT_BINDING = re.compile(r"^(?P<name>[\w$]+)(?:\s+as\s+|\s*:\s*)(?P<alias>[\w$]+)$")
 
 
@@ -140,6 +140,8 @@ def _focus_pattern_for(text: str, code: str) -> re.Pattern[str]:
                 continue
             module = JS_MODULE_SPECIFIER.match(text, match.end())
             if module is None or not _is_test_module(module["name"]):
+                continue
+            if pattern is JS_REQUIRE and JS_CALL_CLOSE.match(text, module.end()) is None:
                 continue
             # A default or whole-module binding is both the test function and a namespace.
             for whole in (groups.get("default"), groups.get("ns")):
