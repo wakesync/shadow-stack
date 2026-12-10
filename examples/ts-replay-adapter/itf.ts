@@ -55,7 +55,10 @@ export function decodeItfBigInt(value: unknown): bigint {
   if (typeof value === "bigint") {
     return value;
   }
-  if (typeof value === "number" && Number.isInteger(value)) {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new Error('Expected a safe integer; use {"#bigint": "..."} for larger integers');
+    }
     return BigInt(value);
   }
   if (

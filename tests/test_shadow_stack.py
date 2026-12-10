@@ -1473,3 +1473,24 @@ suite.it.only(); suite . it.only(); // it.only()
 const label = 'it.only()'; /* it.only() */
 it.only('case');"""
     assert [f.line for f in check_test_file_vacuity("widget.test.tsx", source)] == [5]
+
+
+@pytest.mark.skipif(not shutil.which("bun"), reason="requires a TypeScript runtime")
+@pytest.mark.parametrize("generated", [False, True])
+def test_replay_bigint_precision(tmp_path: Path, generated: bool) -> None:
+    from shadow_stack.scaffold import TS_ITF_HELPER_TEMPLATE
+
+    helper = tmp_path / "itf.ts"
+    if generated:
+        helper.write_text(TS_ITF_HELPER_TEMPLATE, encoding="utf-8")
+    else:
+        shutil.copy(
+            Path(__file__).resolve().parents[1] / "examples/ts-replay-adapter/itf.ts", helper
+        )
+    script = """import assert from "node:assert/strict";
+import {decodeItfBigInt as decode} from "./itf.ts";
+assert.throws(() => decode(Number.MAX_SAFE_INTEGER + 1), /#bigint/);
+assert.equal(decode(Number.MAX_SAFE_INTEGER), 9007199254740991n);
+assert.equal(decode({"#bigint": "9007199254740993"}), 9007199254740993n);
+"""
+    subprocess.run(["bun", "-e", script], cwd=tmp_path, check=True)
