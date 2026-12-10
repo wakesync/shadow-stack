@@ -446,6 +446,7 @@ timeout_seconds = 60
     core_gates = f"""
 [gates.hygiene]
 commands = [["shadow-stack", "hygiene"]]
+allow_cache = false
 inputs = ["src/**/*", "test/**/*", "tests/**/*", "specs/**/*", "playbooks/**/*", "shadow-stack.toml", "*.md"]
 timeout_seconds = 60
 
@@ -467,6 +468,7 @@ timeout_seconds = 60
         "python": """
 [gates.test]
 commands = [["pytest"]]
+allow_cache = false
 inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 300
@@ -474,6 +476,7 @@ timeout_seconds = 300
         "node-ts": """
 [gates.test]
 commands = [["npm", "test"]]
+allow_cache = false
 inputs = ["src/**/*", "test/**/*", "tests/**/*", "package.json"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 300
@@ -481,6 +484,7 @@ timeout_seconds = 300
         "bun": """
 [gates.test]
 commands = [["bun", "test"]]
+allow_cache = false
 inputs = ["src/**/*", "test/**/*", "tests/**/*", "packages/**/*", "package.json", "bunfig.toml"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 300
@@ -488,6 +492,7 @@ timeout_seconds = 300
         "ts": """
 [gates.test]
 commands = [["npm", "test"]]
+allow_cache = false
 inputs = ["src/**/*", "test/**/*", "tests/**/*", "package.json", "tsconfig.json"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 300
@@ -495,6 +500,7 @@ timeout_seconds = 300
         "go": """
 [gates.test]
 commands = [["go", "test", "./..."]]
+allow_cache = false
 inputs = ["**/*.go", "go.mod", "go.sum"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 300
@@ -502,6 +508,7 @@ timeout_seconds = 300
         "rust": """
 [gates.test]
 commands = [["cargo", "test"]]
+allow_cache = false
 inputs = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "Cargo.lock"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 300
@@ -509,6 +516,7 @@ timeout_seconds = 300
         "solidity": """
 [gates.test]
 commands = [["forge", "test"]]
+allow_cache = false
 inputs = ["src/**/*.sol", "test/**/*.sol", "foundry.toml"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 300
@@ -526,6 +534,7 @@ timeout_seconds = 300
         "c": """
 [gates.test]
 commands = [["make", "test"]]
+allow_cache = false
 inputs = ["src/**/*", "include/**/*", "tests/**/*", "Makefile", "CMakeLists.txt"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 300
@@ -544,6 +553,7 @@ timeout_seconds = 300
         replay_gate = """
 [gates.replay]
 commands = [["shadow-stack", "replay"]]
+allow_cache = false
 inputs = ["src/**/*", "specs/traces/*.itf.json", "tests/replay_adapter.*", "tests/itf.ts", "shadow-stack.toml"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 120

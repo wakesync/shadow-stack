@@ -1409,3 +1409,13 @@ def test_workspace_focus(tmp_path: Path, workspace: str, folder: str, call: str)
         f.path == target.relative_to(tmp_path).as_posix() and f.rule == "js-test-only"
         for f in run_vacuity_check(tmp_path, VacuityConfig())
     )
+
+
+@pytest.mark.parametrize(
+    "lang", ["python", "node-ts", "ts", "bun", "rust", "c", "zephyr", "go", "solidity", "generic"]
+)
+def test_generated_commands_with_unknown_dependencies_are_uncached(
+    tmp_path: Path, lang: str
+) -> None:
+    init_repo(tmp_path, lang=lang, with_replay="python")
+    assert all(not gate.allow_cache for gate in load_config(tmp_path).gates.values())
