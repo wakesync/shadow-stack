@@ -1377,3 +1377,22 @@ def test_write_rechecks_directory_after_validation(
     with pytest.raises(ScaffoldError):
         write_scaffold_file(repo, "nested/deep/output", "body")
     assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("name", "force"), [("AGENTS.md", False), ("AGENTS.md", True), ("shadow-stack.toml", False)]
+)
+def test_init_preserves_late_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, force: bool
+) -> None:
+    from shadow_stack import scaffold
+
+    def late(root: Path, relative: str, body: str, *, replace: bool) -> Path:
+        if relative == name:
+            (root / name).write_bytes(b"original\xff")
+        return write_scaffold_file(root, relative, body, replace=replace)
+
+    monkeypatch.setattr(scaffold, "write_scaffold_file", late)
+    _, created = init_repo(tmp_path, force=force)
+    assert (tmp_path / name).read_bytes() == b"original\xff"
+    assert tmp_path / name not in created

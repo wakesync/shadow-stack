@@ -611,9 +611,9 @@ def resolve_scaffold_target(root: Path, relative: str, *, overwrite: bool = Fals
     return target
 
 
-def write_scaffold_file(root: Path, relative: str, body: str) -> Path:
+def write_scaffold_file(root: Path, relative: str, body: str, *, replace: bool = True) -> Path:
     """Write one scaffold output inside `root`, refusing symlinks and path escapes."""
-    target = resolve_scaffold_target(root, relative, overwrite=True)
+    target = resolve_scaffold_target(root, relative, overwrite=replace)
     resolved_root = root.resolve()
     parts = target.relative_to(resolved_root).parts
 
@@ -634,6 +634,8 @@ def write_scaffold_file(root: Path, relative: str, body: str) -> Path:
                 parent = os.open(part, directory, dir_fd=parent)
                 stack.callback(os.close, parent)
             flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            if not replace:
+                flags |= os.O_EXCL
             fd = os.open(parts[-1], flags, 0o666, dir_fd=parent)
             stack.callback(os.close, fd)
             info = os.fstat(fd)
@@ -704,7 +706,12 @@ def init_repo(
         if force or not target.exists():
             pending.append((name, body))
     for name, body in pending:
-        created.append(write_scaffold_file(resolved, name, body))
+        try:
+            created.append(
+                write_scaffold_file(resolved, name, body, replace=force and name != "AGENTS.md")
+            )
+        except FileExistsError:
+            print(f"Preserved existing file: {name}")
 
     return detected, created
 
