@@ -65,8 +65,11 @@ ALL_SKIPPED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+JS_NONCODE = re.compile(
+    r'//[^\n]*|/\\*[\\s\\S]*?(?:\\*/|\\Z)|"(?:\\\\[\\s\\S]|[^"\\\\])*"|\'(?:\\\\[\\s\\S]|[^\'\\\\])*\'|`(?:\\\\[\\s\\S]|[^`\\\\])*`'
+)
 JS_TEST_ONLY_PATTERN = re.compile(
-    r"^\s*(?:(?:(?:test\s*\.\s*)?describe|it|test|suite)\s*\.\s*only|f(?:it|describe))\s*\("
+    r"(?<![\w$.])(?:(?:(?:test\s*\.\s*)?describe|it|test|suite)\s*\.\s*only|f(?:it|describe))\s*\("
 )
 CARGO_RUNNING_ZERO = re.compile(r"\brunning 0 tests\b")
 CARGO_RUNNING_NONZERO = re.compile(r"\brunning [1-9]\d* tests?\b")
@@ -253,9 +256,9 @@ def check_command_file(rel_path: str, text: str) -> list[VacuityFinding]:
 def check_test_file_vacuity(rel_path: str, text: str) -> list[VacuityFinding]:
     """Detect focused `.only(...)` test calls that silently skip sibling tests."""
     findings: list[VacuityFinding] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        stripped = line.split("//", 1)[0]
-        if JS_TEST_ONLY_PATTERN.match(stripped):
+    code = JS_NONCODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
+    for lineno, line in enumerate(code.splitlines(), start=1):
+        if JS_TEST_ONLY_PATTERN.search(line):
             findings.append(
                 VacuityFinding(
                     path=rel_path,

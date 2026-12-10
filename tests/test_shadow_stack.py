@@ -1419,3 +1419,12 @@ def test_generated_commands_with_unknown_dependencies_are_uncached(
 ) -> None:
     init_repo(tmp_path, lang=lang, with_replay="python")
     assert all(not gate.allow_cache for gate in load_config(tmp_path).gates.values())
+
+
+def test_nested_focus_ignores_quoted_and_commented_calls(tmp_path: Path) -> None:
+    target = tmp_path / "tests/widget.test.ts"
+    target.parent.mkdir()
+    target.write_text(
+        'const label = "it.only("; // test.only(\n/*\ndescribe.only(\n*/\ndescribe("x", () => { it.only("y", () => {}) });'
+    )
+    assert [f.line for f in run_vacuity_check(tmp_path, VacuityConfig())] == [5]
