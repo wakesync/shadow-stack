@@ -61,7 +61,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_doctor(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     cfg_path = Path(args.config).resolve() if args.config else None
-    report = run_doctor(root, cfg_path)
+    report = run_doctor(root, cfg_path, fix=bool(getattr(args, "fix", False)))
     if args.json:
         print(
             json.dumps(
@@ -71,6 +71,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                     "config_message": report.config_message,
                     "tree_clean": report.tree_clean,
                     "artifact_violations": list(report.artifact_violations),
+                    "cleaned_artifacts": list(report.cleaned_artifacts),
                     "gate_count": report.gate_count,
                     "tools": report.tools,
                 },
@@ -83,8 +84,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"shadow-stack doctor: {status}")
     print(f"  config: {'OK' if report.config_ok else 'FAIL'} ({report.config_message})")
     print(f"  watched_tree: {'CLEAN' if report.tree_clean else 'DIRTY'}")
+    if report.cleaned_artifacts:
+        print(f"  cleaned: {len(report.cleaned_artifacts)} artifact(s)")
     if report.artifact_violations:
         print(f"  violations: {list(report.artifact_violations[:5])}")
+        print(
+            "  hint: run 'shadow-stack doctor --fix' to remove forbidden cache artifacts "
+            "(or export PYTHONDONTWRITEBYTECODE=1 for direct Python invocations)"
+        )
     available = [k for k, v in sorted(report.tools.items()) if v]
     missing = [k for k, v in sorted(report.tools.items()) if not v]
     print(f"  tools present: {', '.join(available) or 'none'}")
@@ -289,6 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="Check environment, config validity, and tree hygiene.")
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_doc.add_argument(
+        "--fix",
+        action="store_true",
+        help="Remove forbidden cache artifacts from watched trees",
+    )
     p_doc.set_defaults(func=_cmd_doctor)
 
     p_gate = sub.add_parser("gate", help="Run configured DAG gates with step cache and receipts.")

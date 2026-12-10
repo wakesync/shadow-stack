@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 from shadow_stack.config import DEFAULT_CONFIG_FILENAME, ConfigError, load_config
-from shadow_stack.runner import compute_watched_tree_digest
+from shadow_stack.runner import (
+    compute_watched_tree_digest,
+    is_bytecode_forbidden,
+    is_forbidden_artifact,
+    resolve_safe_watched_path,
+)
 
 PLAYBOOK_TEMPLATES: dict[str, str] = {
     "PRINCIPLES.md": """# Principles
@@ -214,6 +220,60 @@ def init_repo(
     return detected, created
 
 
+def clean_forbidden_artifacts(
+    root: Path,
+    watched_paths: tuple[str, ...],
+    forbidden_artifacts: tuple[str, ...],
+) -> list[str]:
+    """Safely remove forbidden cache artifacts inside watched paths without following symlinks."""
+    resolved_root = root.resolve()
+    forbidden_set = set(forbidden_artifacts)
+    forbid_pyc = is_bytecode_forbidden(forbidden_artifacts)
+    removed: set[str] = set()
+
+    for entry in watched_paths:
+        target = resolve_safe_watched_path(resolved_root, entry)
+        if target is None:
+            continue
+        target_rel = target.relative_to(resolved_root)
+        if target.is_dir() and any(part in forbidden_set for part in target_rel.parts):
+            shutil.rmtree(target)
+            removed.add(target_rel.as_posix())
+            continue
+        if target.is_file():
+            if any(part in forbidden_set for part in target_rel.parts) or is_forbidden_artifact(
+                target.name, target.suffix, forbidden_set, forbid_pyc=forbid_pyc
+            ):
+                target.unlink(missing_ok=True)
+                removed.add(target_rel.as_posix())
+            continue
+        if not target.is_dir():
+            continue
+        for dirpath_str, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+            dirpath = Path(dirpath_str)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                dpath = dirpath / dname
+                if dpath.is_symlink():
+                    continue
+                if dname in forbidden_set:
+                    shutil.rmtree(dpath)
+                    removed.add(dpath.relative_to(resolved_root).as_posix())
+                else:
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                fpath = dirpath / fname
+                if fpath.is_symlink():
+                    continue
+                if is_forbidden_artifact(fname, fpath.suffix, forbidden_set, forbid_pyc=forbid_pyc):
+                    fpath.unlink(missing_ok=True)
+                    removed.add(fpath.relative_to(resolved_root).as_posix())
+
+    return sorted(removed)
+
+
 @dataclass(frozen=True)
 class DoctorReport:
     """Structured environment and repository readiness report."""
@@ -225,9 +285,15 @@ class DoctorReport:
     artifact_violations: tuple[str, ...]
     tools: dict[str, bool]
     gate_count: int
+    cleaned_artifacts: tuple[str, ...] = ()
 
 
-def run_doctor(root: Path, config_path: Path | None = None) -> DoctorReport:
+def run_doctor(
+    root: Path,
+    config_path: Path | None = None,
+    *,
+    fix: bool = False,
+) -> DoctorReport:
     """Inspect config validity, watched tree hygiene, and available tools."""
     resolved = root.resolve()
     tools = {
@@ -258,6 +324,12 @@ def run_doctor(root: Path, config_path: Path | None = None) -> DoctorReport:
             gate_count=0,
         )
 
+    cleaned: tuple[str, ...] = ()
+    if fix:
+        cleaned = tuple(
+            clean_forbidden_artifacts(cfg.root, cfg.watched_paths, cfg.forbidden_artifacts)
+        )
+
     _digest, violations = compute_watched_tree_digest(
         cfg.root, cfg.watched_paths, cfg.forbidden_artifacts
     )
@@ -270,4 +342,5 @@ def run_doctor(root: Path, config_path: Path | None = None) -> DoctorReport:
         artifact_violations=tuple(violations),
         tools=tools,
         gate_count=len(cfg.gates),
+        cleaned_artifacts=cleaned,
     )

@@ -46,7 +46,11 @@ ZERO_TEST_OUTPUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 ALL_SKIPPED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "pytest-all-skipped",
-        re.compile(r"^(?=.*\b\d+\s+skipped\b)(?!.*\b[1-9]\d*\s+passed\b).*$", re.IGNORECASE),
+        re.compile(
+            r"^(?=.*(?<![A-Za-z0-9_=])\d+\s+skipped(?![A-Za-z0-9_=]))"
+            r"(?=.*\bin\s+\d+(?:\.\d+)?s\b)(?!.*\b[1-9]\d*\s+passed\b).*$",
+            re.IGNORECASE,
+        ),
     ),
 )
 

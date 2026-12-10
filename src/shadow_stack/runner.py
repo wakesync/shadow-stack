@@ -55,36 +55,100 @@ def _truncate(text: str, limit: int = MAX_STREAM_CHARS) -> str:
     return f"{text[:limit]}\n...[truncated]"
 
 
+def is_bytecode_forbidden(forbidden_artifacts: tuple[str, ...]) -> bool:
+    """Return True when Python bytecode artifacts are configured as forbidden."""
+    return any(a in ("__pycache__", ".pyc", "*.pyc") for a in forbidden_artifacts)
+
+
+def is_forbidden_artifact(
+    name: str,
+    suffix: str,
+    forbidden_set: set[str],
+    *,
+    forbid_pyc: bool,
+) -> bool:
+    """Shared predicate for reporting and cleaning forbidden cache artifacts."""
+    return name in forbidden_set or (forbid_pyc and suffix == ".pyc")
+
+
+def resolve_safe_watched_path(root: Path, entry: str) -> Path | None:
+    """Validate a watched path stays inside root with no symlink traversal."""
+    resolved_root = root.resolve()
+    entry_path = Path(entry)
+    if entry_path.is_absolute():
+        return None
+    current = resolved_root
+    for part in entry_path.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        current = current / part
+        if current.is_symlink() or not current.exists():
+            return None
+    try:
+        current.resolve().relative_to(resolved_root)
+    except ValueError:
+        return None
+    return current
+
+
 def compute_watched_tree_digest(
     root: Path,
     watched_paths: tuple[str, ...],
     forbidden_artifacts: tuple[str, ...],
 ) -> tuple[str, list[str]]:
     """Hash watched source trees and detect forbidden artifacts left inside them."""
+    resolved_root = root.resolve()
     forbidden_set = set(forbidden_artifacts)
+    forbid_pyc = is_bytecode_forbidden(forbidden_artifacts)
     violations: set[str] = set()
     entries: list[Path] = []
 
     for entry in watched_paths:
-        target = root / entry
-        if not target.exists() or target.is_symlink():
+        target = resolve_safe_watched_path(resolved_root, entry)
+        if target is None:
+            continue
+        target_rel = target.relative_to(resolved_root)
+        if any(part in forbidden_set for part in target_rel.parts):
+            violations.add(target_rel.as_posix())
             continue
         if target.is_file():
-            entries.append(target)
+            if is_forbidden_artifact(
+                target.name, target.suffix, forbidden_set, forbid_pyc=forbid_pyc
+            ):
+                violations.add(target_rel.as_posix())
+            else:
+                entries.append(target)
             continue
-        for candidate in sorted(target.rglob("*")):
-            if candidate.is_symlink():
-                continue
-            rel = candidate.relative_to(root)
-            if any(part in forbidden_set for part in rel.parts) or candidate.suffix == ".pyc":
-                violations.add(rel.as_posix())
-                continue
-            if candidate.is_file():
-                entries.append(candidate)
+        for dirpath_str, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+            dirpath = Path(dirpath_str)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                dpath = dirpath / dname
+                if dpath.is_symlink():
+                    continue
+                rel = dpath.relative_to(resolved_root)
+                if dname in forbidden_set:
+                    violations.add(rel.as_posix())
+                else:
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                fpath = dirpath / fname
+                if fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(resolved_root)
+                if is_forbidden_artifact(fname, fpath.suffix, forbidden_set, forbid_pyc=forbid_pyc):
+                    violations.add(rel.as_posix())
+                    continue
+                if fpath.is_file():
+                    entries.append(fpath)
 
     hasher = hashlib.sha256()
-    for fpath in sorted(set(entries), key=lambda p: p.relative_to(root).as_posix()):
-        rel_str = fpath.relative_to(root).as_posix()
+    for fpath in sorted(set(entries), key=lambda p: p.relative_to(resolved_root).as_posix()):
+        rel_str = fpath.relative_to(resolved_root).as_posix()
         hasher.update(rel_str.encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(fpath.read_bytes())
@@ -94,6 +158,18 @@ def compute_watched_tree_digest(
 
 def _toolchain_fingerprint() -> str:
     return f"py:{platform.python_version()}|os:{platform.system()}"
+
+
+def _build_gate_env(cfg: ShadowStackConfig, spec: GateSpec) -> dict[str, str]:
+    """Build subprocess environment for a gate, enforcing bytecode suppression when configured."""
+    env = os.environ.copy()
+    env["RUFF_CACHE_DIR"] = str(cfg.root / ".build" / "ruff")
+    env["UV_CACHE_DIR"] = str(cfg.root / ".build" / "uv")
+    env.update(spec.env)
+    # Enforce bytecode suppression after spec.env so gate overrides cannot silently defeat it.
+    if is_bytecode_forbidden(cfg.forbidden_artifacts):
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
 
 
 def _execute_single_gate(
@@ -116,7 +192,10 @@ def _execute_single_gate(
             "cache_hit": False,
             "input_digest": "",
             "read_set_file_count": 0,
-            "error": f"Forbidden cache artifacts present before run: {before_violations[:5]}",
+            "error": (
+                f"Forbidden cache artifacts present before run: {before_violations[:5]} "
+                "(run 'shadow-stack doctor --fix' to clean)"
+            ),
             "duration_seconds": 0.0,
             "before_sha256": before_sha,
             "after_sha256": before_sha,
@@ -157,11 +236,7 @@ def _execute_single_gate(
             hit["timestamp_utc"] = now_iso
             return hit
 
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["RUFF_CACHE_DIR"] = str(cfg.root / ".build" / "ruff")
-    env["UV_CACHE_DIR"] = str(cfg.root / ".build" / "uv")
-    env.update(spec.env)
+    env = _build_gate_env(cfg, spec)
 
     t0 = time.monotonic()
     deadline = t0 + spec.timeout_seconds
