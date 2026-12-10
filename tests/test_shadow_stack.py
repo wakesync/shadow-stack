@@ -1488,6 +1488,8 @@ it.only('case');"""
         ("import { test as base } from '@playwright/test';", "base.only"),
         ("import { test as base } from '@playwright/test';", "base.describe.only"),
         ("import { test as base } from '@playwright/test';", "base.describe.serial.only"),
+        ("import { test as base } from 'playwright/test';", "base.only"),
+        ("import { it as spec } from /* runner */ 'vitest';", "spec.only"),
         ("import{test as $t}from'vitest';", "$t.only"),
         ("import * as vt from 'vitest';", "vt.test.only"),
         ("import * as vt from 'vitest';", "vt.describe.only"),

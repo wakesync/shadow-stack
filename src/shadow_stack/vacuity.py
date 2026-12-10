@@ -78,7 +78,9 @@ JS_TEST_CHAIN = r"(?:\s*\.\s*describe(?:\s*\.\s*(?:serial|parallel))?)?"
 JS_TEST_NAMES = frozenset({"test"})
 JS_RUNNER_NAMES = frozenset({"it", "describe", "suite", "context", "specify"})
 JS_FOCUSED_NAMES = frozenset({"fit", "fdescribe"})
-JS_TEST_MODULES = frozenset({"vitest", "node:test", "bun:test", "@jest/globals", "mocha"})
+JS_TEST_MODULES = frozenset(
+    {"vitest", "node:test", "bun:test", "@jest/globals", "mocha", "playwright/test"}
+)
 JS_TEST_MODULE_PREFIXES = ("@playwright/",)
 JS_IMPORT = re.compile(
     r"(?<![\w$.])import\b\s*(?P<type>type\b\s*(?!from\b|,))?"
@@ -90,7 +92,9 @@ JS_REQUIRE = re.compile(
     r"(?<![\w$.])(?:const|let|var)\s*(?:(?P<ns>[\w$]+)|\{(?P<named>[^{}]*)\})\s*=\s*"
     r"(?:require|await\s+import)\s*\("
 )
-JS_MODULE_SPECIFIER = re.compile(r"""\s*(?P<quote>['"])(?P<name>[^'"\n]+)(?P=quote)""")
+JS_MODULE_SPECIFIER = re.compile(
+    r"""(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*(?P<quote>['"])(?P<name>[^'"\n]+)(?P=quote)"""
+)
 JS_IMPORT_BINDING = re.compile(r"^(?P<name>[\w$]+)(?:\s+as\s+|\s*:\s*)(?P<alias>[\w$]+)$")
 
 
