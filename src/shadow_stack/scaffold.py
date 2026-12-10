@@ -446,7 +446,8 @@ timeout_seconds = 60
 
 [gates.vacuity]
 commands = [["shadow-stack", "vacuity"]]
-inputs = ["specs/**/*", "test/**/*", "tests/**/*", "shadow-stack.toml", "package.json", "Makefile", "justfile", ".github/workflows/*.yml"]
+allow_cache = false
+inputs = ["src/**/*", "packages/**/*", "specs/**/*", "test/**/*", "tests/**/*", "shadow-stack.toml", "package.json", "Makefile", "justfile", ".github/workflows/*.yml"]
 timeout_seconds = 60
 
 [gates.drift]
@@ -508,7 +509,9 @@ timeout_seconds = 300
 """,
         "zephyr": """
 [gates.test]
-commands = [["ctest", "--output-on-failure"]]
+# Configure and build the test tree in build/ before running this gate.
+commands = [["ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"]]
+allow_cache = false
 inputs = ["src/**/*", "include/**/*", "tests/**/*", "CMakeLists.txt", "prj.conf"]
 depends_on = ["hygiene", "vacuity"]
 timeout_seconds = 300
@@ -548,6 +551,21 @@ timeout_seconds = 120
     )
 
 
+def _scaffold_target(root: Path, relative: str) -> Path:
+    """Check each component, including dangling links, before using the target."""
+    rel = Path(relative)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise ValueError(f"Invalid scaffold path: {relative}")
+    target = root
+    for part in rel.parts:
+        target = target / part
+        if target.is_symlink():
+            raise ValueError(f"Refusing symlink in scaffold path: {target.relative_to(root)}")
+    if not target.resolve().is_relative_to(root):
+        raise ValueError(f"Scaffold path escapes repository: {relative}")
+    return target
+
+
 def init_repo(
     root: Path,
     *,
@@ -561,57 +579,36 @@ def init_repo(
     detected = detect_language(resolved) if lang == "auto" else lang
     created: list[Path] = []
 
-    cfg_path = resolved / DEFAULT_CONFIG_FILENAME
-    if force or not cfg_path.exists():
-        cfg_path.write_text(
-            render_default_config(resolved.name, detected, with_replay=with_replay),
-            encoding="utf-8",
-        )
-        created.append(cfg_path)
-
-    agents_path = resolved / "AGENTS.md"
-    if not agents_path.exists():
-        agents_path.write_text(render_agents_md(resolved.name, detected), encoding="utf-8")
-        created.append(agents_path)
-    else:
-        # Never overwrite an existing hand-written AGENTS.md even under --force.
-        sidecar_agents = resolved / "AGENTS.shadow-stack.md"
-        if force or not sidecar_agents.exists():
-            sidecar_agents.write_text(render_agents_md(resolved.name, detected), encoding="utf-8")
-            created.append(sidecar_agents)
-
-    playbooks_dir = resolved / "playbooks"
-    playbooks_dir.mkdir(parents=True, exist_ok=True)
-    for fname, body in PLAYBOOK_TEMPLATES.items():
-        target = playbooks_dir / fname
-        if force or not target.exists():
-            target.write_text(body, encoding="utf-8")
-            created.append(target)
-
+    agents_path = _scaffold_target(resolved, "AGENTS.md")
+    agents_name = "AGENTS.shadow-stack.md" if agents_path.exists() else "AGENTS.md"
+    files = {
+        DEFAULT_CONFIG_FILENAME: render_default_config(
+            resolved.name, detected, with_replay=with_replay
+        ),
+        agents_name: render_agents_md(resolved.name, detected),
+        **{f"playbooks/{name}": body for name, body in PLAYBOOK_TEMPLATES.items()},
+    }
     if with_replay in ("ts", "bun", "python"):
-        traces_dir = resolved / "specs" / "traces"
-        traces_dir.mkdir(parents=True, exist_ok=True)
-        trace_file = traces_dir / "example.itf.json"
-        if force or not trace_file.exists():
-            trace_file.write_text(EXAMPLE_ITF_TRACE_TEMPLATE, encoding="utf-8")
-            created.append(trace_file)
-
-        tests_dir = resolved / "tests"
-        tests_dir.mkdir(parents=True, exist_ok=True)
+        files["specs/traces/example.itf.json"] = EXAMPLE_ITF_TRACE_TEMPLATE
         if with_replay in ("ts", "bun"):
-            itf_file = tests_dir / "itf.ts"
-            adapter_file = tests_dir / "replay_adapter.ts"
-            if force or not itf_file.exists():
-                itf_file.write_text(TS_ITF_HELPER_TEMPLATE, encoding="utf-8")
-                created.append(itf_file)
-            if force or not adapter_file.exists():
-                adapter_file.write_text(TS_REPLAY_ADAPTER_TEMPLATE, encoding="utf-8")
-                created.append(adapter_file)
+            files["tests/itf.ts"] = TS_ITF_HELPER_TEMPLATE
+            files["tests/replay_adapter.ts"] = TS_REPLAY_ADAPTER_TEMPLATE
         else:
-            adapter_file = tests_dir / "replay_adapter.py"
-            if force or not adapter_file.exists():
-                adapter_file.write_text(PY_REPLAY_ADAPTER_TEMPLATE, encoding="utf-8")
-                created.append(adapter_file)
+            files["tests/replay_adapter.py"] = PY_REPLAY_ADAPTER_TEMPLATE
+
+    # Validate every destination before creating any part of the scaffold.
+    targets = [(_scaffold_target(resolved, name), body) for name, body in files.items()]
+    for target, body in targets:
+        if target.exists():
+            if not force or target == agents_path:
+                continue
+            if target.stat().st_nlink > 1:
+                raise ValueError(
+                    f"Refusing to overwrite linked file: {target.relative_to(resolved)}"
+                )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+        created.append(target)
 
     return detected, created
 

@@ -41,6 +41,7 @@ ZERO_TEST_OUTPUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("node-zero-tests", re.compile(r"(?m)^\s*(?:#|\u2139)\s*tests\s+0\s*$")),
     ("bun-zero-tests", re.compile(r"\bRan\s+0\s+tests\b", re.IGNORECASE)),
     ("vitest-zero-tests", re.compile(r"\bNo test files found\b", re.IGNORECASE)),
+    ("ctest-zero-tests", re.compile(r"(?m)^\s*No tests were found!!!\s*$")),
     ("go-no-tests", re.compile(r"\[no test files\]")),
 )
 JS_ZERO_TESTS = re.compile(r"\b0\s+pass(?:ed)?\b.*\b0\s+fail", re.IGNORECASE)

@@ -47,12 +47,16 @@ def _git_diff_text(root: Path) -> str:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
-    lang, created = init_repo(
-        root,
-        lang=args.lang,
-        force=args.force,
-        with_replay=args.with_replay,
-    )
+    try:
+        lang, created = init_repo(
+            root,
+            lang=args.lang,
+            force=args.force,
+            with_replay=args.with_replay,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"init error: {exc}", file=sys.stderr)
+        return 1
     print(f"shadow-stack init: language={lang}, files_written={len(created)}")
     for path in created:
         try:

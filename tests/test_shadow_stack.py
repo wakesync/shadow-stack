@@ -1006,3 +1006,52 @@ def test_vacuity_node_bun_cargo_pytest_and_test_only_edges(tmp_path: Path) -> No
         ("tests/focus.test.ts", 3),
         ("tests/focus.test.ts", 4),
     ]
+
+
+@pytest.mark.parametrize("directory", ["playbooks", "specs", "specs/traces", "tests"])
+def test_init_rejects_linked_directory(tmp_path: Path, directory: str) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = repo / directory
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        init_repo(repo, force=True, with_replay="ts")
+    assert not list(outside.iterdir())
+    assert not (repo / "shadow-stack.toml").exists()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_init_preserves_agents_with_linked_sidecar(tmp_path: Path, force: bool) -> None:
+    agents = tmp_path / "AGENTS.md"
+    agents.write_text("handwritten\n", encoding="utf-8")
+    (tmp_path / "AGENTS.shadow-stack.md").symlink_to(agents)
+    with pytest.raises(ValueError, match="symlink"):
+        init_repo(tmp_path, force=force)
+    assert agents.read_text(encoding="utf-8") == "handwritten\n"
+
+
+def test_init_cli_refuses_dangling_agents_link(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "missing"
+    (tmp_path / "AGENTS.md").symlink_to(missing)
+    assert cli_main(["init", "--dir", str(tmp_path), "--force"]) != 0
+    err = capsys.readouterr().err
+    assert "symlink" in err and "AGENTS.md" in err and "Traceback" not in err
+    assert not missing.exists()
+
+
+def test_generated_zephyr_and_vacuity_gates(tmp_path: Path) -> None:
+    init_repo(tmp_path, lang="zephyr")
+    gates = load_config(tmp_path).gates
+    assert not gates["vacuity"].allow_cache
+    assert {"src/**/*", "packages/**/*"} <= set(gates["vacuity"].inputs)
+    assert gates["test"].commands == (
+        ("ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"),
+    )
+    assert not gates["test"].allow_cache
+    findings = check_test_output_vacuity("test", "Test project build\nNo tests were found!!!\n")
+    assert [f.rule for f in findings] == ["ctest-zero-tests"]
+    assert not check_test_output_vacuity("test", "100% tests passed, 0 tests failed out of 1")
