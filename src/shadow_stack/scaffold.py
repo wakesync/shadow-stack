@@ -446,8 +446,9 @@ timeout_seconds = 60
 
 [gates.vacuity]
 commands = [["shadow-stack", "vacuity"]]
+# Never cached: the checker scans tests and command files across the whole tree.
 allow_cache = false
-inputs = ["src/**/*", "packages/**/*", "specs/**/*", "test/**/*", "tests/**/*", "shadow-stack.toml", "package.json", "Makefile", "justfile", ".github/workflows/*.yml"]
+inputs = ["src/**/*", "packages/**/*", "specs/**/*", "test/**/*", "tests/**/*", "**/__tests__/**/*", "shadow-stack.toml", "package.json", "Makefile", "justfile", ".github/workflows/*.yml", ".github/workflows/*.yaml"]
 timeout_seconds = 60
 
 [gates.drift]

@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from shadow_stack.cache import StepCache, compute_gate_input_digest
+from shadow_stack.cache import StepCache, compute_gate_input_digest, expand_input_globs
 from shadow_stack.cli import main as cli_main
 from shadow_stack.config import (
     ConfigError,
@@ -1055,3 +1055,58 @@ def test_generated_zephyr_and_vacuity_gates(tmp_path: Path) -> None:
     findings = check_test_output_vacuity("test", "Test project build\nNo tests were found!!!\n")
     assert [f.rule for f in findings] == ["ctest-zero-tests"]
     assert not check_test_output_vacuity("test", "100% tests passed, 0 tests failed out of 1")
+
+
+def test_generated_vacuity_gate_is_uncached_and_covers_scanned_files(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+    init_repo(tmp_path, lang="node")
+    scanned_samples = [
+        "src/a.test.ts",
+        "src/deep/b.spec.js",
+        "test/c.test.ts",
+        "tests/d.spec.ts",
+        "packages/core/__tests__/e.ts",
+        "lib/__tests__/f.js",
+        "packages/core/quint/model.qnt",
+        "packages/core/dafny/proof.dfy",
+        "specs/model.qnt",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yaml",
+        "Makefile",
+        "justfile",
+    ]
+    for rel in scanned_samples:
+        sample = tmp_path / rel
+        sample.parent.mkdir(parents=True, exist_ok=True)
+        sample.write_text("placeholder\n", encoding="utf-8")
+
+    cfg = load_config(tmp_path)
+    gate = cfg.gates["vacuity"]
+    assert gate.allow_cache is False
+    assert {
+        "src/**/*",
+        "packages/**/*",
+        "**/__tests__/**/*",
+        ".github/workflows/*.yml",
+        ".github/workflows/*.yaml",
+    } <= set(gate.inputs)
+
+    # Every file the checker reads must also be a declared input of the gate.
+    scanned = set(
+        expand_input_globs(
+            tmp_path,
+            cfg.vacuity.test_globs
+            + cfg.vacuity.command_files
+            + cfg.vacuity.quint_globs
+            + cfg.vacuity.dafny_globs,
+        )
+    )
+    assert set(scanned_samples) | {"package.json", "shadow-stack.toml"} <= scanned
+    assert scanned <= set(expand_input_globs(tmp_path, gate.inputs))
+
+    # A focused test under src/ is reported on every run, never hidden by a cached pass.
+    (tmp_path / "src" / "a.test.ts").write_text(
+        "test.only('focused', () => {});\n", encoding="utf-8"
+    )
+    findings = run_vacuity_check(tmp_path, cfg.vacuity)
+    assert ("src/a.test.ts", "js-test-only") in [(f.path, f.rule) for f in findings]
