@@ -96,6 +96,17 @@ def _toolchain_fingerprint() -> str:
     return f"py:{platform.python_version()}|os:{platform.system()}"
 
 
+def _build_gate_env(cfg: ShadowStackConfig, spec: GateSpec) -> dict[str, str]:
+    """Build subprocess environment for a gate, enforcing bytecode suppression when configured."""
+    env = os.environ.copy()
+    if any(a == "__pycache__" or a.endswith(".pyc") for a in cfg.forbidden_artifacts):
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["RUFF_CACHE_DIR"] = str(cfg.root / ".build" / "ruff")
+    env["UV_CACHE_DIR"] = str(cfg.root / ".build" / "uv")
+    env.update(spec.env)
+    return env
+
+
 def _execute_single_gate(
     cfg: ShadowStackConfig,
     spec: GateSpec,
@@ -116,7 +127,10 @@ def _execute_single_gate(
             "cache_hit": False,
             "input_digest": "",
             "read_set_file_count": 0,
-            "error": f"Forbidden cache artifacts present before run: {before_violations[:5]}",
+            "error": (
+                f"Forbidden cache artifacts present before run: {before_violations[:5]} "
+                "(run 'shadow-stack doctor --fix' to clean)"
+            ),
             "duration_seconds": 0.0,
             "before_sha256": before_sha,
             "after_sha256": before_sha,
@@ -157,11 +171,7 @@ def _execute_single_gate(
             hit["timestamp_utc"] = now_iso
             return hit
 
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["RUFF_CACHE_DIR"] = str(cfg.root / ".build" / "ruff")
-    env["UV_CACHE_DIR"] = str(cfg.root / ".build" / "uv")
-    env.update(spec.env)
+    env = _build_gate_env(cfg, spec)
 
     t0 = time.monotonic()
     deadline = t0 + spec.timeout_seconds

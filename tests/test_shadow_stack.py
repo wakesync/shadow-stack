@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -473,3 +475,121 @@ def test_log_checker_reads_dot_runs_receipts(tmp_path: Path) -> None:
     failed = run_all_replays(tmp_path, cfg, verify_mutant=False)
     assert failed[0].verdict == "FAILED"
     assert failed[0].files_checked == 1
+
+
+def test_doctor_fix_cleans_forbidden_artifacts_without_touching_sources(tmp_path: Path) -> None:
+    (tmp_path / "src" / "pkg" / "__pycache__").mkdir(parents=True)
+    (tmp_path / "src" / "pkg" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "src" / "pkg" / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"pyc")
+    (tmp_path / "tests" / ".pytest_cache").mkdir(parents=True)
+    (tmp_path / "tests" / ".pytest_cache" / "README.md").write_text("cache\n", encoding="utf-8")
+    outside = tmp_path.parent / f"outside-{tmp_path.name}"
+    outside.mkdir(exist_ok=True)
+    outside_file = outside / "keep.txt"
+    outside_file.write_text("keep\n", encoding="utf-8")
+    with contextlib.suppress(OSError):
+        (tmp_path / "src" / "__pycache__").symlink_to(outside, target_is_directory=True)
+
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+name = "clean-demo"
+watched_paths = ["src", "tests", "shadow-stack.toml"]
+forbidden_artifacts = ["__pycache__", ".pytest_cache"]
+
+[gates.ok]
+commands = [["{sys.executable}", "-c", "pass"]]
+inputs = ["src/**/*.py"]
+""",
+    )
+    dirty = run_doctor(tmp_path)
+    assert dirty.ok is False
+    assert dirty.tree_clean is False
+    assert dirty.artifact_violations
+
+    fixed = run_doctor(tmp_path, fix=True)
+    assert fixed.ok is True
+    assert fixed.tree_clean is True
+    assert fixed.artifact_violations == ()
+    assert "src/pkg/__pycache__" in fixed.cleaned_artifacts
+    assert "tests/.pytest_cache" in fixed.cleaned_artifacts
+    assert (tmp_path / "src" / "pkg" / "mod.py").read_text(encoding="utf-8") == "x = 1\n"
+    # Symlink outside root must never be deleted.
+    assert outside_file.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_runner_inherits_pythondontwritebytecode_when_pycache_forbidden(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("v = 1\n", encoding="utf-8")
+    probe = "import os, sys; sys.exit(0 if os.environ.get('PYTHONDONTWRITEBYTECODE') == '1' else 1)"
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+name = "env-demo"
+watched_paths = ["src", "shadow-stack.toml"]
+forbidden_artifacts = ["__pycache__"]
+
+[gates.check_env]
+commands = [["{sys.executable}", "-c", "{probe}"]]
+inputs = ["src/**/*.py"]
+""",
+    )
+    cfg = load_config(tmp_path)
+    orig = os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+    try:
+        summary = run_gates(cfg, ["check_env"], use_cache=False)
+    finally:
+        if orig is not None:
+            os.environ["PYTHONDONTWRITEBYTECODE"] = orig
+    assert summary.ok is True
+    assert summary.verdict == "PASSED"
+
+    # Without __pycache__ in forbidden_artifacts, PYTHONDONTWRITEBYTECODE is not forced.
+    probe_unset = (
+        "import os, sys; sys.exit(0 if 'PYTHONDONTWRITEBYTECODE' not in os.environ else 1)"
+    )
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+name = "env-demo-2"
+watched_paths = ["src", "shadow-stack.toml"]
+forbidden_artifacts = [".ruff_cache"]
+
+[gates.check_unset]
+commands = [["{sys.executable}", "-c", "{probe_unset}"]]
+inputs = ["src/**/*.py"]
+""",
+    )
+    cfg2 = load_config(tmp_path)
+    orig2 = os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+    try:
+        summary2 = run_gates(cfg2, ["check_unset"], use_cache=False)
+    finally:
+        if orig2 is not None:
+            os.environ["PYTHONDONTWRITEBYTECODE"] = orig2
+    assert summary2.ok is True
+
+
+def test_clean_dogfooding_invocation_without_pythondontwritebytecode() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    env = os.environ.copy()
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.pop("SHADOW_STACK_ALLOW_BYTECODE", None)
+
+    # Invoke the CLI module in a fresh Python process without -B or PYTHONDONTWRITEBYTECODE.
+    proc = subprocess.run(
+        [sys.executable, "-m", "shadow_stack.cli", "--root", str(repo_root), "doctor", "--json"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"doctor failed: {proc.stdout}\n{proc.stderr}"
+    report = json.loads(proc.stdout)
+    assert report["ok"] is True
+    assert report["tree_clean"] is True
+    assert not (repo_root / "src" / "shadow_stack" / "__pycache__").exists()

@@ -214,6 +214,47 @@ def init_repo(
     return detected, created
 
 
+def clean_forbidden_artifacts(
+    root: Path,
+    watched_paths: tuple[str, ...],
+    forbidden_artifacts: tuple[str, ...],
+) -> list[str]:
+    """Safely remove forbidden cache artifacts inside watched paths without following symlinks."""
+    resolved_root = root.resolve()
+    forbidden_set = set(forbidden_artifacts)
+    removed: set[str] = set()
+
+    def _within_root(path: Path) -> bool:
+        try:
+            path.parent.resolve().relative_to(resolved_root)
+            return True
+        except ValueError:
+            return False
+
+    for entry in watched_paths:
+        target = resolved_root / entry
+        if not target.exists() or target.is_symlink() or target.is_file():
+            continue
+        # Walk bottom-up or remove forbidden dirs first so we never descend into deleted trees.
+        candidates = sorted(target.rglob("*"), key=lambda p: len(p.parts))
+        for candidate in candidates:
+            if not candidate.exists() or candidate.is_symlink():
+                continue
+            rel = candidate.relative_to(resolved_root)
+            if not _within_root(candidate):
+                continue
+            if candidate.is_dir() and candidate.name in forbidden_set:
+                shutil.rmtree(candidate)
+                removed.add(rel.as_posix())
+            elif candidate.is_file() and (
+                candidate.name in forbidden_set or candidate.suffix == ".pyc"
+            ):
+                candidate.unlink(missing_ok=True)
+                removed.add(rel.as_posix())
+
+    return sorted(removed)
+
+
 @dataclass(frozen=True)
 class DoctorReport:
     """Structured environment and repository readiness report."""
@@ -225,9 +266,15 @@ class DoctorReport:
     artifact_violations: tuple[str, ...]
     tools: dict[str, bool]
     gate_count: int
+    cleaned_artifacts: tuple[str, ...] = ()
 
 
-def run_doctor(root: Path, config_path: Path | None = None) -> DoctorReport:
+def run_doctor(
+    root: Path,
+    config_path: Path | None = None,
+    *,
+    fix: bool = False,
+) -> DoctorReport:
     """Inspect config validity, watched tree hygiene, and available tools."""
     resolved = root.resolve()
     tools = {
@@ -258,6 +305,12 @@ def run_doctor(root: Path, config_path: Path | None = None) -> DoctorReport:
             gate_count=0,
         )
 
+    cleaned: tuple[str, ...] = ()
+    if fix:
+        cleaned = tuple(
+            clean_forbidden_artifacts(cfg.root, cfg.watched_paths, cfg.forbidden_artifacts)
+        )
+
     _digest, violations = compute_watched_tree_digest(
         cfg.root, cfg.watched_paths, cfg.forbidden_artifacts
     )
@@ -270,4 +323,5 @@ def run_doctor(root: Path, config_path: Path | None = None) -> DoctorReport:
         artifact_violations=tuple(violations),
         tools=tools,
         gate_count=len(cfg.gates),
+        cleaned_artifacts=cleaned,
     )
