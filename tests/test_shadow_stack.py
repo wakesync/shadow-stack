@@ -1475,6 +1475,85 @@ it.only('case');"""
     assert [f.line for f in check_test_file_vacuity("widget.test.tsx", source)] == [5]
 
 
+@pytest.mark.parametrize(
+    ("header", "call"),
+    [
+        ("import { test as check } from 'vitest';", "check.only"),
+        ("import { test as check } from 'vitest';", "check\n  .only.each"),
+        ('import { describe as suite2, it as spec } from "node:test";', "spec.only"),
+        ('import { describe as suite2, it as spec } from "node:test";', "suite2.only"),
+        ("import { expect, it as spec } from 'bun:test';", "spec.concurrent.only"),
+        ("import { describe as group, type Mock } from '@jest/globals';", "group.only"),
+        ("import { fit as focus } from '@jest/globals';", "focus"),
+        ("import { test as base } from '@playwright/test';", "base.only"),
+        ("import { test as base } from '@playwright/test';", "base.describe.only"),
+        ("import { test as base } from '@playwright/test';", "base.describe.serial.only"),
+        ("import{test as $t}from'vitest';", "$t.only"),
+        ("import * as vt from 'vitest';", "vt.test.only"),
+        ("import * as vt from 'vitest';", "vt.describe.only"),
+        ("import check from 'node:test';", "check.only"),
+        ("import check, { it as spec } from 'node:test';", "spec.only"),
+        ("import { default as check } from 'node:test';", "check.only"),
+        ("const { test: check } = require('vitest');", "check.only"),
+        ("const { describe: group, it: spec } = require('node:test');", "spec.only"),
+        ("const nt = require('node:test');", "nt.only"),
+        ("const nt = require('node:test');", "nt.it.only"),
+        ("const { it: spec } = await import('bun:test');", "spec.only"),
+    ],
+)
+def test_focus_through_renamed_framework_import(header: str, call: str) -> None:
+    from shadow_stack.vacuity import check_test_file_vacuity
+
+    source = f"{header}\n\n{call}('case', () => {{}});\n"
+    findings = check_test_file_vacuity("widget.test.ts", source)
+    assert [(f.rule, f.line) for f in findings] == [("js-test-only", 3)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "foo.only('case', () => {});",
+        "import { test as check } from './helpers';\ncheck.only('case', () => {});",
+        "import { expect as check } from 'vitest';\ncheck.only('case', () => {});",
+        "import type { test as check } from 'vitest';\ncheck.only('case', () => {});",
+        "// import { test as check } from 'vitest';\ncheck.only('case', () => {});",
+        "const text = \"import { test as check } from 'vitest'\";\ncheck.only('case');",
+        "import { test as check } from 'vitest';\nchecker.only('case');\nmy.check.only('x');",
+        "import { test as check } from 'vitest';\ncheck('case', () => {});\ncheck.skip('x');",
+        "const { test: check } = require('./helpers');\ncheck.only('case', () => {});",
+        "const nt = require('node:fs');\nnt.only('case');\nnt.it.only('case');",
+    ],
+)
+def test_focus_ignores_unrelated_only_calls(source: str) -> None:
+    from shadow_stack.vacuity import check_test_file_vacuity
+
+    assert check_test_file_vacuity("widget.test.ts", source) == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["widget.test.ts", "app.spec.js", "ui.test.tsx", "cli.spec.mjs", "legacy.test.cjs"],
+)
+def test_repository_root_test_files_are_scanned(tmp_path: Path, name: str) -> None:
+    (tmp_path / name).write_text(
+        "import { test as check } from 'vitest';\ntest.only('a', () => {});\ncheck.only('b');\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "notes.test.md").write_text("test.only('prose')\n", encoding="utf-8")
+    findings = run_vacuity_check(tmp_path, VacuityConfig())
+    assert [(f.path, f.line, f.rule) for f in findings] == [
+        (name, 2, "js-test-only"),
+        (name, 3, "js-test-only"),
+    ]
+
+
+def test_generated_vacuity_gate_tracks_root_test_files(tmp_path: Path) -> None:
+    init_repo(tmp_path, lang="node-ts")
+    (tmp_path / "widget.test.ts").write_text("test.only('a', () => {});\n", encoding="utf-8")
+    gate = load_config(tmp_path).gates["vacuity"]
+    assert "widget.test.ts" in expand_input_globs(tmp_path, gate.inputs)
+
+
 @pytest.mark.skipif(not shutil.which("bun"), reason="requires a TypeScript runtime")
 @pytest.mark.parametrize("generated", [False, True])
 def test_replay_bigint_precision(tmp_path: Path, generated: bool) -> None:

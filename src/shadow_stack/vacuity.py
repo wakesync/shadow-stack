@@ -73,10 +73,89 @@ JS_TOKEN = re.compile(
     + r"|(?P<jsx>(?<=\>)[^<>{}\n]+(?=</))|[`{}]"
 )
 JS_TEMPLATE_TOKEN = re.compile(r"\\[\s\S]|\$\{|`|[^\\`$]+|.", re.DOTALL)
-JS_TEST_ONLY_PATTERN = re.compile(
-    r"(?<![\w$.])(?:f(?:it|describe)|(?:test(?:\s*\.\s*describe(?:\s*\.\s*(?:serial|parallel))?)?"
-    r"|it|describe|suite|context|specify)(?:\s*\.\s*concurrent)?\s*\.\s*only(?:\s*\.\s*each)?)\s*\("
+JS_FOCUS_TAIL = r"(?:\s*\.\s*concurrent)?\s*\.\s*only(?:\s*\.\s*each)?"
+JS_TEST_CHAIN = r"(?:\s*\.\s*describe(?:\s*\.\s*(?:serial|parallel))?)?"
+JS_TEST_NAMES = frozenset({"test"})
+JS_RUNNER_NAMES = frozenset({"it", "describe", "suite", "context", "specify"})
+JS_FOCUSED_NAMES = frozenset({"fit", "fdescribe"})
+JS_TEST_MODULES = frozenset({"vitest", "node:test", "bun:test", "@jest/globals", "mocha"})
+JS_TEST_MODULE_PREFIXES = ("@playwright/",)
+JS_IMPORT = re.compile(
+    r"(?<![\w$.])import\b\s*(?P<type>type\b\s*(?!from\b|,))?"
+    r"(?:(?P<default>[\w$]+)\s*(?:,\s*)?)?"
+    r"(?:\*\s*as\s+(?P<ns>[\w$]+)\s*|\{(?P<named>[^{}]*)\}\s*)?"
+    r"from(?![\w$])"
 )
+JS_REQUIRE = re.compile(
+    r"(?<![\w$.])(?:const|let|var)\s*(?:(?P<ns>[\w$]+)|\{(?P<named>[^{}]*)\})\s*=\s*"
+    r"(?:require|await\s+import)\s*\("
+)
+JS_MODULE_SPECIFIER = re.compile(r"""\s*(?P<quote>['"])(?P<name>[^'"\n]+)(?P=quote)""")
+JS_IMPORT_BINDING = re.compile(r"^(?P<name>[\w$]+)(?:\s+as\s+|\s*:\s*)(?P<alias>[\w$]+)$")
+
+
+def _focus_pattern(
+    tests: frozenset[str] = JS_TEST_NAMES,
+    runners: frozenset[str] = JS_RUNNER_NAMES,
+    focused: frozenset[str] = JS_FOCUSED_NAMES,
+    namespaces: frozenset[str] = frozenset(),
+) -> re.Pattern[str]:
+    """Build the focused-call matcher for the given local test framework names."""
+    heads = "|".join(
+        [
+            *(re.escape(name) + JS_TEST_CHAIN for name in sorted(tests)),
+            *(re.escape(name) for name in sorted(runners)),
+        ]
+    )
+    direct = "|".join(re.escape(name) for name in sorted(focused))
+    prefix = ""
+    if namespaces:
+        names = "|".join(re.escape(name) for name in sorted(namespaces))
+        prefix = rf"(?:(?:{names})\s*\.\s*)?"
+    return re.compile(rf"(?<![\w$.]){prefix}(?:{direct}|(?:{heads}){JS_FOCUS_TAIL})\s*\(")
+
+
+def _is_test_module(name: str) -> bool:
+    return name in JS_TEST_MODULES or name.startswith(JS_TEST_MODULE_PREFIXES)
+
+
+def _focus_pattern_for(text: str, code: str) -> re.Pattern[str]:
+    """Extend the focused-call matcher with local aliases of test framework imports.
+
+    `code` is the masked form of `text` with identical offsets, so statements are
+    located in real code while module specifiers are read from the original text.
+    """
+    tests = set(JS_TEST_NAMES)
+    runners = set(JS_RUNNER_NAMES)
+    focused = set(JS_FOCUSED_NAMES)
+    namespaces: set[str] = set()
+    for pattern in (JS_IMPORT, JS_REQUIRE):
+        for match in pattern.finditer(code):
+            groups = match.groupdict()
+            if groups.get("type"):
+                continue
+            module = JS_MODULE_SPECIFIER.match(text, match.end())
+            if module is None or not _is_test_module(module["name"]):
+                continue
+            # A default or whole-module binding is both the test function and a namespace.
+            for whole in (groups.get("default"), groups.get("ns")):
+                if whole:
+                    tests.add(whole)
+                    namespaces.add(whole)
+            for binding in (groups.get("named") or "").split(","):
+                parsed = JS_IMPORT_BINDING.match(binding.strip())
+                if parsed is None:
+                    continue
+                name, alias = parsed["name"], parsed["alias"]
+                if name in JS_TEST_NAMES or name == "default":
+                    tests.add(alias)
+                elif name in JS_RUNNER_NAMES:
+                    runners.add(alias)
+                elif name in JS_FOCUSED_NAMES:
+                    focused.add(alias)
+    return _focus_pattern(
+        frozenset(tests), frozenset(runners), frozenset(focused), frozenset(namespaces)
+    )
 
 
 def _js_code(text: str, jsx: bool) -> str:
@@ -310,7 +389,7 @@ def check_test_file_vacuity(rel_path: str, text: str) -> list[VacuityFinding]:
     code = _js_code(text, rel_path.endswith((".jsx", ".tsx")))
     previous = 0
     lineno = 1
-    for match in JS_TEST_ONLY_PATTERN.finditer(code):
+    for match in _focus_pattern_for(text, code).finditer(code):
         lineno += code.count("\n", previous, match.start())
         previous = match.start()
         if not code[:previous].rstrip().endswith("."):

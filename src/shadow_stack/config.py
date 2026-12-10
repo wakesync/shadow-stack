@@ -82,6 +82,9 @@ class HygieneConfig:
     denylist: tuple[str, ...] = ()
 
 
+JS_TEST_EXTENSIONS = ("ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs")
+
+
 @dataclass(frozen=True)
 class VacuityConfig:
     """Configuration for the formal-verification and test anti-vacuity gate."""
@@ -103,10 +106,8 @@ class VacuityConfig:
         "test/**/*.spec.*",
         "tests/**/*.test.*",
         "tests/**/*.spec.*",
-        *(
-            f"**/__tests__/**/*.{ext}"
-            for ext in ("ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs")
-        ),
+        *(f"*.{kind}.{ext}" for kind in ("test", "spec") for ext in JS_TEST_EXTENSIONS),
+        *(f"**/__tests__/**/*.{ext}" for ext in JS_TEST_EXTENSIONS),
         *(
             f"{workspace}/**/*.{kind}.*"
             for workspace in ("packages", "apps")
