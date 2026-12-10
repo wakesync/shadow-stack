@@ -13,14 +13,37 @@ __version__ = "0.1.0"
 
 def _is_cli_invocation() -> bool:
     """Return True only when the current process is launching the shadow-stack CLI."""
-    prog = Path(sys.argv[0]).name.lower() if sys.argv else ""
+    if not sys.argv:
+        return False
+    prog = Path(sys.argv[0]).name.lower()
     if prog in {"shadow-stack", "shadow-stack.exe", "shadow-stack-script.pyw"}:
         return True
+    if sys.argv[0] != "-m":
+        return False
     orig = getattr(sys, "orig_argv", ())
-    return any(
-        arg == "-m" and orig[idx + 1] in {"shadow_stack", "shadow_stack.cli"}
-        for idx, arg in enumerate(orig[:-1])
-    )
+    idx = 1
+    while idx < len(orig):
+        arg = orig[idx]
+        if arg in ("-", "--") or not arg.startswith("-"):
+            return False
+        if arg == "--check-hash-based-pycs":
+            idx += 2
+            continue
+        if arg.startswith("--"):
+            idx += 1
+            continue
+        for pos, ch in enumerate(arg[1:], start=1):
+            if ch == "m":
+                target = arg[pos + 1 :] or (orig[idx + 1] if idx + 1 < len(orig) else "")
+                return target in {"shadow_stack", "shadow_stack.cli"}
+            if ch == "c":
+                return False
+            if ch in ("W", "X"):
+                if pos + 1 == len(arg):
+                    idx += 1
+                break
+        idx += 1
+    return False
 
 
 def _suppress_editable_self_bytecode() -> None:

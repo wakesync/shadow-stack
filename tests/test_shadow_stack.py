@@ -256,6 +256,7 @@ def test_vacuity_catches_quint_dafny_and_zero_tests(tmp_path: Path) -> None:
     assert check_test_output_vacuity("test", "collected 0 items\nno tests ran in 0.01s")
     assert check_test_output_vacuity("test", "5 skipped in 0.02s")
     assert not check_test_output_vacuity("test", "12 passed, 1 skipped in 0.10s")
+    assert not check_test_output_vacuity("test", "INFO server listening seats=2 skipped=0")
 
 
 def test_spec_drift_digest_and_git_sha(tmp_path: Path) -> None:
@@ -720,6 +721,8 @@ def test_clean_dogfooding_invocation_without_pythondontwritebytecode(tmp_path: P
             "-c",
             "import json, sys, shadow_stack; "
             "print(json.dumps({'file': shadow_stack.__file__, 'no_pyc': sys.dont_write_bytecode}))",
+            "-m",
+            "shadow_stack.cli",
         ],
         cwd=repo_root,
         env=lib_env,
@@ -736,17 +739,54 @@ def test_clean_dogfooding_invocation_without_pythondontwritebytecode(tmp_path: P
     assert probe_data["no_pyc"] is False
     assert not (repo_root / "src" / "shadow_stack" / "__pycache__").exists()
 
-    # Invoke the CLI module in a fresh Python process without -B or PYTHONDONTWRITEBYTECODE.
-    proc = subprocess.run(
-        [sys.executable, "-m", "shadow_stack.cli", "--root", str(repo_root), "doctor", "--json"],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    # Attached -m<otherpkg> followed by trailing -m shadow_stack.cli must not match.
+    other_pkg = tmp_path / "otherpkg"
+    other_pkg.mkdir()
+    (other_pkg / "__init__.py").write_text(
+        "import json, sys, shadow_stack; print(json.dumps({'no_pyc': sys.dont_write_bytecode}))\n",
+        encoding="utf-8",
     )
-    assert proc.returncode == 0, f"doctor failed: {proc.stdout}\n{proc.stderr}"
-    report = json.loads(proc.stdout)
-    assert report["ok"] is True
-    assert report["tree_clean"] is True
-    assert not (repo_root / "src" / "shadow_stack" / "__pycache__").exists()
+    (other_pkg / "__main__.py").write_text("pass\n", encoding="utf-8")
+    attached_env = lib_env.copy()
+    attached_env["PYTHONPATH"] = (
+        f"{tmp_path}{os.pathsep}{attached_env['PYTHONPATH']}"
+        if attached_env.get("PYTHONPATH")
+        else str(tmp_path)
+    )
+    for flag in ("-motherpkg", "-qmotherpkg"):
+        attached = subprocess.run(
+            [sys.executable, flag, "-m", "shadow_stack.cli"],
+            cwd=repo_root,
+            env=attached_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert attached.returncode == 0, attached.stderr
+        assert json.loads(attached.stdout)["no_pyc"] is False
+
+    # Invoke the CLI module in a fresh Python process without -B or PYTHONDONTWRITEBYTECODE,
+    # including CPython's two-token --check-hash-based-pycs option.
+    for prefix in ([], ["--check-hash-based-pycs", "always"]):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                *prefix,
+                "-m",
+                "shadow_stack.cli",
+                "--root",
+                str(repo_root),
+                "doctor",
+                "--json",
+            ],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"doctor failed ({prefix}): {proc.stdout}\n{proc.stderr}"
+        report = json.loads(proc.stdout)
+        assert report["ok"] is True
+        assert report["tree_clean"] is True
+        assert not (repo_root / "src" / "shadow_stack" / "__pycache__").exists()
