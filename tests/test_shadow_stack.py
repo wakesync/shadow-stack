@@ -35,7 +35,14 @@ from shadow_stack.doom_loop import (
 from shadow_stack.hygiene import run_hygiene_check
 from shadow_stack.replay import run_all_replays
 from shadow_stack.runner import run_gates, verify_receipt
-from shadow_stack.scaffold import detect_language, init_repo, run_doctor
+from shadow_stack.scaffold import (
+    ScaffoldError,
+    detect_language,
+    init_repo,
+    resolve_scaffold_target,
+    run_doctor,
+    write_scaffold_file,
+)
 from shadow_stack.spec_drift import compute_covered_digest, run_spec_drift_check
 from shadow_stack.vacuity import check_test_output_vacuity, run_vacuity_check
 
@@ -1181,3 +1188,169 @@ def test_generated_zephyr_test_gate_fails_closed_without_tests(tmp_path: Path) -
     passing = run_gate_command()
     assert passing.returncode == 0, passing.stdout + passing.stderr
     assert check_test_output_vacuity("test", passing.stdout + passing.stderr) == []
+
+
+def _tree_snapshot(root: Path) -> dict[str, str]:
+    return {
+        p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and not p.is_symlink()
+    }
+
+
+def test_init_normal_run_is_idempotent_and_preserves_agents_under_force(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    lang, created = init_repo(repo, lang="node", with_replay="ts")
+    assert lang == "node"
+    written = {p.relative_to(repo.resolve()).as_posix() for p in created}
+    assert {
+        "shadow-stack.toml",
+        "AGENTS.md",
+        "playbooks/PRINCIPLES.md",
+        "specs/traces/example.itf.json",
+        "tests/itf.ts",
+        "tests/replay_adapter.ts",
+    } <= written
+    assert not (repo / "AGENTS.shadow-stack.md").exists()
+    first = _tree_snapshot(repo)
+
+    # A second run without force writes nothing and changes nothing.
+    _, created_again = init_repo(repo, lang="node", with_replay="ts")
+    assert created_again == []
+    assert _tree_snapshot(repo) == first
+
+    # Force rewrites scaffold files but never the existing AGENTS.md.
+    (repo / "AGENTS.md").write_text("handwritten\n", encoding="utf-8")
+    (repo / "shadow-stack.toml").write_text("stale\n", encoding="utf-8")
+    _, forced = init_repo(repo, lang="node", force=True, with_replay="ts")
+    forced_names = {p.relative_to(repo.resolve()).as_posix() for p in forced}
+    assert "AGENTS.md" not in forced_names
+    assert "AGENTS.shadow-stack.md" in forced_names
+    assert (repo / "AGENTS.md").read_text(encoding="utf-8") == "handwritten\n"
+    assert (repo / "shadow-stack.toml").read_text(encoding="utf-8") == first["shadow-stack.toml"]
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("directory", ["specs", "tests", "playbooks"])
+def test_init_rejects_outside_symlinked_dir_and_writes_nothing(
+    tmp_path: Path, directory: str, force: bool
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (repo / directory).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ScaffoldError, match="symlink"):
+        init_repo(repo, lang="node", force=force, with_replay="ts")
+    # Nothing lands outside the repo, and nothing is written inside it either.
+    assert list(outside.iterdir()) == []
+    assert sorted(p.name for p in repo.iterdir()) == [directory]
+
+
+def test_init_rejects_dangling_agents_symlink(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    missing = tmp_path / "elsewhere" / "AGENTS.md"
+    (repo / "AGENTS.md").symlink_to(missing)
+    for force in (False, True):
+        with pytest.raises(ScaffoldError, match=r"dangling symlink: AGENTS\.md"):
+            init_repo(repo, lang="node", force=force)
+    assert not missing.exists()
+    assert not missing.parent.exists()
+    assert sorted(p.name for p in repo.iterdir()) == ["AGENTS.md"]
+
+
+def test_init_treats_symlinked_agents_as_existing_and_never_writes_through(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    real = tmp_path / "shared-agents.md"
+    real.write_text("shared\n", encoding="utf-8")
+    (repo / "AGENTS.md").symlink_to(real)
+    _, created = init_repo(repo, lang="node", force=True)
+    assert real.read_text(encoding="utf-8") == "shared\n"
+    assert (repo / "AGENTS.md").is_symlink()
+    assert (repo / "AGENTS.shadow-stack.md") in created
+
+
+def test_init_rejects_dangling_and_hard_linked_targets_under_force(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    missing = tmp_path / "missing.toml"
+    (repo / "shadow-stack.toml").symlink_to(missing)
+    with pytest.raises(ScaffoldError, match=r"symlink: shadow-stack\.toml"):
+        init_repo(repo, lang="node", force=True)
+    assert not missing.exists()
+    (repo / "shadow-stack.toml").unlink()
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside\n", encoding="utf-8")
+    (repo / "playbooks").mkdir()
+    os.link(outside, repo / "playbooks" / "PRINCIPLES.md")
+    # Without force the existing file is skipped; with force the hard link is refused.
+    init_repo(repo, lang="node")
+    assert outside.read_text(encoding="utf-8") == "outside\n"
+    with pytest.raises(ScaffoldError, match="hard-linked"):
+        init_repo(repo, lang="node", force=True)
+    assert outside.read_text(encoding="utf-8") == "outside\n"
+
+
+def test_scaffold_write_helper_rejects_unsafe_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for bad in ["", ".", "..", "../x", "a/../x", "a/./x", "a//x", "/abs/x", str(tmp_path / "x")]:
+        with pytest.raises(ScaffoldError, match="Invalid scaffold path"):
+            write_scaffold_file(repo, bad, "body\n")
+        with pytest.raises(ScaffoldError, match="Invalid scaffold path"):
+            resolve_scaffold_target(repo, bad)
+
+    (repo / "blocker").write_text("file\n", encoding="utf-8")
+    with pytest.raises(ScaffoldError, match="non-directory"):
+        write_scaffold_file(repo, "blocker/x.md", "body\n")
+    (repo / "adir").mkdir()
+    with pytest.raises(ScaffoldError, match="non-regular"):
+        write_scaffold_file(repo, "adir", "body\n")
+
+    # A symlink that stays inside the repo is still refused, at any depth.
+    (repo / "real").mkdir()
+    (repo / "alias").symlink_to(repo / "real", target_is_directory=True)
+    with pytest.raises(ScaffoldError, match="symlink"):
+        write_scaffold_file(repo, "alias/deep/x.md", "body\n")
+    assert list((repo / "real").iterdir()) == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["repo"]
+
+    target = write_scaffold_file(repo, "new/nested/x.md", "body\n")
+    assert target == repo.resolve() / "new" / "nested" / "x.md"
+    assert target.read_text(encoding="utf-8") == "body\n"
+    write_scaffold_file(repo, "new/nested/x.md", "shorter")
+    assert target.read_text(encoding="utf-8") == "shorter"
+
+
+def test_init_cli_reports_scaffold_error_without_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    agents = repo / "AGENTS.md"
+    agents.write_text("handwritten\n", encoding="utf-8")
+    (repo / "AGENTS.shadow-stack.md").symlink_to(agents)
+    assert cli_main(["init", "--dir", str(repo), "--force"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip().splitlines() == [
+        "init error: Refusing to write to symlink: AGENTS.shadow-stack.md"
+    ]
+    assert agents.read_text(encoding="utf-8") == "handwritten\n"
+
+    # The installed entry point behaves the same way: non-zero exit, one line, no traceback.
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "shadow_stack.cli", "init", "--dir", str(repo), "--force"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr.strip().splitlines() == [
+        "init error: Refusing to write to symlink: AGENTS.shadow-stack.md"
+    ]
+    assert agents.read_text(encoding="utf-8") == "handwritten\n"

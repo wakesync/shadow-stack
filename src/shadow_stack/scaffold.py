@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import re
 import shutil
+import stat
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
 from shadow_stack.config import DEFAULT_CONFIG_FILENAME, ConfigError, load_config
@@ -553,18 +556,94 @@ timeout_seconds = 120
     )
 
 
-def _scaffold_target(root: Path, relative: str) -> Path:
-    """Check each component, including dangling links, before using the target."""
-    rel = Path(relative)
-    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
-        raise ValueError(f"Invalid scaffold path: {relative}")
-    target = root
-    for part in rel.parts:
-        target = target / part
-        if target.is_symlink():
-            raise ValueError(f"Refusing symlink in scaffold path: {target.relative_to(root)}")
-    if not target.resolve().is_relative_to(root):
-        raise ValueError(f"Scaffold path escapes repository: {relative}")
+class ScaffoldError(ValueError):
+    """Raised when a scaffold output cannot be written safely inside the repository."""
+
+
+def _lstat_or_none(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def resolve_scaffold_target(root: Path, relative: str, *, overwrite: bool = False) -> Path:
+    """Validate a scaffold output path without writing anything.
+
+    Refuses absolute paths, `.` and `..` components, any existing parent that is a
+    symlink or not a directory, and a target that is a symlink (dangling or not) or
+    not a regular file. With `overwrite`, also refuses a target that has other hard
+    links, since writing to it would change a file outside the scaffold set.
+    """
+    resolved_root = root.resolve()
+    parts = relative.replace("\\", "/").split("/")
+    if (
+        PurePosixPath(relative).is_absolute()
+        or PureWindowsPath(relative).is_absolute()
+        or PureWindowsPath(relative).drive
+        or any(part in ("", ".", "..") for part in parts)
+    ):
+        raise ScaffoldError(f"Invalid scaffold path: {relative!r}")
+
+    current = resolved_root
+    for index, part in enumerate(parts[:-1]):
+        current = current / part
+        shown = "/".join(parts[: index + 1])
+        info = _lstat_or_none(current)
+        if info is None:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise ScaffoldError(f"Refusing to write through symlink: {shown}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ScaffoldError(f"Refusing to write under non-directory: {shown}")
+
+    target = current / parts[-1]
+    info = _lstat_or_none(target)
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            raise ScaffoldError(f"Refusing to write to symlink: {relative}")
+        if not stat.S_ISREG(info.st_mode):
+            raise ScaffoldError(f"Refusing to write to non-regular file: {relative}")
+        if overwrite and info.st_nlink > 1:
+            raise ScaffoldError(f"Refusing to overwrite hard-linked file: {relative}")
+    if not target.resolve().is_relative_to(resolved_root):
+        raise ScaffoldError(f"Scaffold path escapes repository: {relative}")
+    return target
+
+
+def write_scaffold_file(root: Path, relative: str, body: str) -> Path:
+    """Write one scaffold output inside `root`, refusing symlinks and path escapes."""
+    target = resolve_scaffold_target(root, relative, overwrite=True)
+    resolved_root = root.resolve()
+    parts = target.relative_to(resolved_root).parts
+
+    # Create missing parents one level at a time so a symlink is never traversed.
+    current = resolved_root
+    for index, part in enumerate(parts[:-1]):
+        current = current / part
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(current)
+        if not stat.S_ISDIR(os.lstat(current).st_mode):
+            shown = "/".join(parts[: index + 1])
+            raise ScaffoldError(f"Refusing to write through non-directory: {shown}")
+
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags, 0o666)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ScaffoldError(f"Refusing to write to symlink: {relative}") from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise ScaffoldError(f"Refusing to write to linked or non-regular file: {relative}")
+        os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(body)
     return target
 
 
@@ -575,21 +654,39 @@ def init_repo(
     force: bool = False,
     with_replay: str = "none",
 ) -> tuple[str, list[Path]]:
-    """Scaffold shadow-stack.toml, AGENTS.md, playbooks/, and optional replay pack."""
+    """Scaffold shadow-stack.toml, AGENTS.md, playbooks/, and optional replay pack.
+
+    Raises ScaffoldError before writing anything if any output would be written
+    through a symlink, onto a non-regular file, or outside the repository.
+    """
     resolved = root.resolve()
     resolved.mkdir(parents=True, exist_ok=True)
     detected = detect_language(resolved) if lang == "auto" else lang
     created: list[Path] = []
 
-    agents_path = _scaffold_target(resolved, "AGENTS.md")
-    agents_name = "AGENTS.shadow-stack.md" if agents_path.exists() else "AGENTS.md"
+    # An existing AGENTS.md is never overwritten, even under force. A symlink to a
+    # real file counts as existing; a dangling one is refused instead of written through.
+    agents_path = resolved / "AGENTS.md"
+    agents_info = _lstat_or_none(agents_path)
+    if agents_info is not None and stat.S_ISLNK(agents_info.st_mode) and not agents_path.exists():
+        raise ScaffoldError("Refusing to write through dangling symlink: AGENTS.md")
+    agents_body = render_agents_md(resolved.name, detected)
+
     files = {
         DEFAULT_CONFIG_FILENAME: render_default_config(
             resolved.name, detected, with_replay=with_replay
         ),
-        agents_name: render_agents_md(resolved.name, detected),
         **{f"playbooks/{name}": body for name, body in PLAYBOOK_TEMPLATES.items()},
     }
+    if agents_info is None:
+        files["AGENTS.md"] = agents_body
+    elif not (
+        stat.S_ISREG(agents_info.st_mode)
+        and agents_path.read_bytes() == agents_body.encode("utf-8")
+    ):
+        # The existing AGENTS.md differs from the generated one: emit a sidecar instead.
+        # An AGENTS.md that already matches needs no sidecar, which keeps reruns idempotent.
+        files["AGENTS.shadow-stack.md"] = agents_body
     if with_replay in ("ts", "bun", "python"):
         files["specs/traces/example.itf.json"] = EXAMPLE_ITF_TRACE_TEMPLATE
         if with_replay in ("ts", "bun"):
@@ -599,18 +696,13 @@ def init_repo(
             files["tests/replay_adapter.py"] = PY_REPLAY_ADAPTER_TEMPLATE
 
     # Validate every destination before creating any part of the scaffold.
-    targets = [(_scaffold_target(resolved, name), body) for name, body in files.items()]
-    for target, body in targets:
-        if target.exists():
-            if not force or target == agents_path:
-                continue
-            if target.stat().st_nlink > 1:
-                raise ValueError(
-                    f"Refusing to overwrite linked file: {target.relative_to(resolved)}"
-                )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(body, encoding="utf-8")
-        created.append(target)
+    pending: list[tuple[str, str]] = []
+    for name, body in files.items():
+        target = resolve_scaffold_target(resolved, name, overwrite=force)
+        if force or not target.exists():
+            pending.append((name, body))
+    for name, body in pending:
+        created.append(write_scaffold_file(resolved, name, body))
 
     return detected, created
 
