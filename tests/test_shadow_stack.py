@@ -1110,3 +1110,74 @@ def test_generated_vacuity_gate_is_uncached_and_covers_scanned_files(tmp_path: P
     )
     findings = run_vacuity_check(tmp_path, cfg.vacuity)
     assert ("src/a.test.ts", "js-test-only") in [(f.path, f.rule) for f in findings]
+
+
+def test_ctest_zero_tests_output_is_flagged() -> None:
+    output = "Test project /work/build\nNo tests were found!!!\n"
+    findings = check_test_output_vacuity("test", output)
+    assert [f.rule for f in findings] == ["ctest-zero-tests"]
+    assert findings[0].path == "gate:test"
+
+
+def test_ctest_passing_output_is_not_flagged() -> None:
+    output = (
+        "Test project /work/build\n"
+        "    Start 1: smoke\n"
+        "1/1 Test #1: smoke ............................   Passed    0.00 sec\n"
+        "\n"
+        "100% tests passed, 0 tests failed out of 1\n"
+        "\n"
+        "Total Test time (real) =   0.01 sec\n"
+    )
+    assert check_test_output_vacuity("test", output) == []
+    # The phrase quoted inside a longer line is not the ctest summary line.
+    quoted = "1 test passed (regression for 'No tests were found!!!' handling)\n"
+    assert check_test_output_vacuity("test", quoted) == []
+
+
+@pytest.mark.skipif(
+    shutil.which("cmake") is None or shutil.which("ctest") is None,
+    reason="cmake and ctest are required for the generated Zephyr gate check",
+)
+def test_generated_zephyr_test_gate_fails_closed_without_tests(tmp_path: Path) -> None:
+    init_repo(tmp_path, lang="zephyr")
+    cfg = load_config(tmp_path)
+    gate = cfg.gates["test"]
+    assert gate.commands == (
+        ("ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"),
+    )
+    command = list(gate.commands[0])
+
+    def run_gate_command() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+
+    def configure(cmake_lists: str) -> None:
+        (tmp_path / "CMakeLists.txt").write_text(cmake_lists, encoding="utf-8")
+        shutil.rmtree(tmp_path / "build", ignore_errors=True)
+        proc = subprocess.run(
+            ["cmake", "-S", ".", "-B", "build"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    header = "cmake_minimum_required(VERSION 3.20)\nproject(demo NONE)\nenable_testing()\n"
+
+    # Missing build tree: the gate command fails instead of passing.
+    assert run_gate_command().returncode != 0
+
+    # Build tree with zero registered tests: fails, and the output is flagged as vacuous.
+    configure(header)
+    empty = run_gate_command()
+    assert empty.returncode != 0
+    assert "ctest-zero-tests" in [
+        f.rule for f in check_test_output_vacuity("test", empty.stdout + empty.stderr)
+    ]
+
+    # One registered passing test: passes and is not flagged.
+    configure(header + "add_test(NAME smoke COMMAND ${CMAKE_COMMAND} -E true)\n")
+    passing = run_gate_command()
+    assert passing.returncode == 0, passing.stdout + passing.stderr
+    assert check_test_output_vacuity("test", passing.stdout + passing.stderr) == []
