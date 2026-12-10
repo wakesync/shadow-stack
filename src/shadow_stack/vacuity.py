@@ -66,7 +66,7 @@ ALL_SKIPPED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 JS_NONCODE = re.compile(
-    r'//[^\n]*|/\\*[\\s\\S]*?(?:\\*/|\\Z)|"(?:\\\\[\\s\\S]|[^"\\\\])*"|\'(?:\\\\[\\s\\S]|[^\'\\\\])*\'|`(?:\\\\[\\s\\S]|[^`\\\\])*`'
+    r'//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:\\[\s\S]|[^"\\])*"|\'(?:\\[\s\S]|[^\'\\])*\'|`(?:\\[\s\S]|[^`\\])*`'
 )
 JS_TEST_ONLY_PATTERN = re.compile(
     r"(?<![\w$.])(?:(?:(?:test\s*\.\s*)?describe|it|test|suite)\s*\.\s*only|f(?:it|describe))\s*\("

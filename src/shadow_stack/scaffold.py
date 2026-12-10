@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import logging
 import os
 import re
 import shutil
@@ -723,7 +724,7 @@ def init_repo(
                 write_scaffold_file(resolved, name, body, replace=force and name != "AGENTS.md")
             )
         except FileExistsError:
-            print(f"Preserved existing file: {name}")
+            logging.getLogger(__name__).warning("Preserved existing file: %s", name)
 
     return detected, created
 
