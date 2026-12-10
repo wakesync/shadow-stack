@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,7 +35,7 @@ from shadow_stack.doom_loop import (
 from shadow_stack.hygiene import run_hygiene_check
 from shadow_stack.replay import run_all_replays
 from shadow_stack.runner import run_gates, verify_receipt
-from shadow_stack.scaffold import init_repo, run_doctor
+from shadow_stack.scaffold import detect_language, init_repo, run_doctor
 from shadow_stack.spec_drift import compute_covered_digest, run_spec_drift_check
 from shadow_stack.vacuity import check_test_output_vacuity, run_vacuity_check
 
@@ -790,3 +791,198 @@ def test_clean_dogfooding_invocation_without_pythondontwritebytecode(tmp_path: P
         assert report["ok"] is True
         assert report["tree_clean"] is True
         assert not (repo_root / "src" / "shadow_stack" / "__pycache__").exists()
+
+
+def test_detect_language_profiles(tmp_path: Path) -> None:
+    # Node 24 native TS (pool-proxy shape).
+    node_ts_dir = tmp_path / "pool_proxy_like"
+    node_ts_dir.mkdir()
+    (node_ts_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "pool-proxy",
+                "type": "module",
+                "engines": {"node": ">=24.5"},
+                "scripts": {
+                    "start": "node src/main.ts",
+                    "test": "node --test --test-concurrency=1 test/*.test.ts",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert detect_language(node_ts_dir) == "node-ts"
+
+    # Bun monorepo via bun.lock.
+    bun_dir = tmp_path / "bun_repo"
+    bun_dir.mkdir()
+    (bun_dir / "package.json").write_text(json.dumps({"name": "bun-app"}), encoding="utf-8")
+    (bun_dir / "bun.lock").write_text("", encoding="utf-8")
+    assert detect_language(bun_dir) == "bun"
+
+    # Generic TS repo (pnpm + vitest + build).
+    ts_dir = tmp_path / "ts_repo"
+    ts_dir.mkdir()
+    (ts_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "web-app",
+                "packageManager": "pnpm@10.0.0",
+                "scripts": {"build": "tsc", "test": "vitest run"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert detect_language(ts_dir) == "ts"
+
+    # Zephyr RTOS via CMakeLists.txt.
+    zephyr_dir = tmp_path / "zephyr_repo"
+    zephyr_dir.mkdir()
+    (zephyr_dir / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\nfind_package(Zephyr REQUIRED)\n",
+        encoding="utf-8",
+    )
+    assert detect_language(zephyr_dir) == "zephyr"
+
+    # Plain C repo via CMakeLists.txt.
+    c_dir = tmp_path / "c_repo"
+    c_dir.mkdir()
+    (c_dir / "CMakeLists.txt").write_text("project(demo C)\n", encoding="utf-8")
+    assert detect_language(c_dir) == "c"
+
+    # Rust, Python, and generic.
+    rust_dir = tmp_path / "rust_repo"
+    rust_dir.mkdir()
+    (rust_dir / "Cargo.toml").write_text("[package]\nname = 'r'\n", encoding="utf-8")
+    assert detect_language(rust_dir) == "rust"
+
+    py_dir = tmp_path / "py_repo"
+    py_dir.mkdir()
+    (py_dir / "pyproject.toml").write_text("[project]\nname = 'p'\n", encoding="utf-8")
+    assert detect_language(py_dir) == "python"
+
+    empty_dir = tmp_path / "empty_repo"
+    empty_dir.mkdir()
+    assert detect_language(empty_dir) == "generic"
+
+
+def test_init_with_replay_ts_pack_runs_on_node(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "demo-proxy",
+                "type": "module",
+                "engines": {"node": ">=24.5"},
+                "scripts": {"test": "node --test test/*.test.ts"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    lang, created = init_repo(tmp_path, with_replay="ts")
+    assert lang == "node-ts"
+    assert (tmp_path / "AGENTS.md").is_file()
+    assert (tmp_path / "tests" / "itf.ts").is_file()
+    assert (tmp_path / "tests" / "replay_adapter.ts").is_file()
+    assert (tmp_path / "specs" / "traces" / "example.itf.json").is_file()
+    assert len(created) >= 10
+
+    cfg = load_config(tmp_path)
+    assert len(cfg.replay.adapters) == 1
+    assert cfg.replay.adapters[0].command == ("node", "tests/replay_adapter.ts")
+
+    if shutil.which("node"):
+        outcomes = run_all_replays(tmp_path, cfg.replay, verify_mutant=True)
+        assert len(outcomes) == 1
+        assert outcomes[0].verdict == "PASSED"
+        assert outcomes[0].mutant_killed is True
+
+
+def test_examples_ts_replay_adapter_on_node_and_bun() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    adapters: list[ReplayAdapterConfig] = []
+    if shutil.which("node"):
+        adapters.append(
+            ReplayAdapterConfig(
+                name="example-ts-node",
+                trace_glob="examples/ts-replay-adapter/*.itf.json",
+                command=("node", "examples/ts-replay-adapter/example_adapter.ts"),
+            )
+        )
+    if shutil.which("bun"):
+        adapters.append(
+            ReplayAdapterConfig(
+                name="example-ts-bun",
+                trace_glob="examples/ts-replay-adapter/*.itf.json",
+                command=("bun", "run", "examples/ts-replay-adapter/example_adapter.ts"),
+            )
+        )
+    assert adapters, "Expected at least node or bun to be available for TS replay test"
+    outcomes = run_all_replays(
+        repo_root, ReplayConfig(adapters=tuple(adapters)), verify_mutant=True
+    )
+    for outcome in outcomes:
+        assert outcome.verdict == "PASSED", outcome.message
+        assert outcome.mutant_killed is True
+
+
+def test_vacuity_node_bun_cargo_pytest_and_test_only_edges(tmp_path: Path) -> None:
+    # Node --test zero tests & all skipped vs passing.
+    assert any(
+        f.rule == "node-zero-tests"
+        for f in check_test_output_vacuity("test", "# tests 0\n# pass 0\n# fail 0\n")
+    )
+    assert any(
+        f.rule == "node-zero-tests"
+        for f in check_test_output_vacuity("test", "\u2139 tests 0\n\u2139 pass 0\n\u2139 fail 0\n")
+    )
+    assert any(
+        f.rule == "node-all-skipped"
+        for f in check_test_output_vacuity("test", "# tests 3\n# pass 0\n# fail 0\n# skipped 3\n")
+    )
+    assert not check_test_output_vacuity("test", "# tests 3\n# pass 2\n# fail 0\n# skipped 1\n")
+
+    # Bun test multi-line zero tests & all skipped vs passing.
+    assert any(
+        f.rule == "bun-zero-tests"
+        for f in check_test_output_vacuity(
+            "test", " 0 pass\n 0 fail\nRan 0 tests across 0 files.\n"
+        )
+    )
+    assert any(
+        f.rule == "bun-all-skipped"
+        for f in check_test_output_vacuity("test", " 0 pass\n 2 skip\n 0 fail\n")
+    )
+    assert not check_test_output_vacuity("test", " 2 pass\n 1 skip\n 0 fail\n")
+
+    # Cargo workspace: doc-test 0 alongside passing unit tests must NOT false-positive.
+    cargo_ok = (
+        "running 4 tests\ntest result: ok. 4 passed; 0 failed; 0 ignored;\n"
+        "Doc-tests demo\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored;\n"
+    )
+    assert not check_test_output_vacuity("test", cargo_ok)
+    assert any(
+        f.rule == "cargo-zero-tests"
+        for f in check_test_output_vacuity("test", "running 0 tests\ntest result: ok. 0 passed;\n")
+    )
+    assert any(
+        f.rule == "cargo-all-ignored"
+        for f in check_test_output_vacuity(
+            "test", "running 3 tests\ntest result: ok. 0 passed; 0 failed; 3 ignored;\n"
+        )
+    )
+
+    # Pytest log line mentioning '0 skipped' must not false-positive.
+    assert not check_test_output_vacuity("test", "processed 10 items, 0 skipped\n1 passed in 0.1s")
+
+    # Static .only() detection in JS/TS test files.
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "focus.test.ts").write_text(
+        "// test.only('commented out is fine', () => {});\n"
+        "test.only('focused test hides siblings', () => {});\n",
+        encoding="utf-8",
+    )
+    findings = run_vacuity_check(tmp_path, VacuityConfig())
+    only_hits = [f for f in findings if f.rule == "js-test-only"]
+    assert len(only_hits) == 1
+    assert only_hits[0].path == "tests/focus.test.ts"
+    assert only_hits[0].line == 2

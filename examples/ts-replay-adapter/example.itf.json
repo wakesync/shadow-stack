@@ -1,0 +1,163 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "format-description": "https://apalache.informal.systems/docs/adr/015adr-trace.html",
+    "source": "examples/ts-replay-adapter/example_adapter.ts"
+  },
+  "vars": [
+    "active",
+    "owners",
+    "rejected"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0,
+        "action": "init"
+      },
+      "active": {
+        "#set": []
+      },
+      "owners": {
+        "#map": []
+      },
+      "rejected": {
+        "#bigint": "0"
+      }
+    },
+    {
+      "#meta": {
+        "index": 1,
+        "action": "acquire",
+        "seat": "seat-a",
+        "owner": "req-1"
+      },
+      "active": {
+        "#set": [
+          "seat-a"
+        ]
+      },
+      "owners": {
+        "#map": [
+          [
+            "seat-a",
+            "req-1"
+          ]
+        ]
+      },
+      "rejected": {
+        "#bigint": "0"
+      }
+    },
+    {
+      "#meta": {
+        "index": 2,
+        "action": "acquire",
+        "seat": "seat-b",
+        "owner": "req-2"
+      },
+      "active": {
+        "#set": [
+          "seat-a",
+          "seat-b"
+        ]
+      },
+      "owners": {
+        "#map": [
+          [
+            "seat-a",
+            "req-1"
+          ],
+          [
+            "seat-b",
+            "req-2"
+          ]
+        ]
+      },
+      "rejected": {
+        "#bigint": "0"
+      }
+    },
+    {
+      "#meta": {
+        "index": 3,
+        "action": "acquire",
+        "seat": "seat-c",
+        "owner": "req-3"
+      },
+      "active": {
+        "#set": [
+          "seat-a",
+          "seat-b"
+        ]
+      },
+      "owners": {
+        "#map": [
+          [
+            "seat-a",
+            "req-1"
+          ],
+          [
+            "seat-b",
+            "req-2"
+          ]
+        ]
+      },
+      "rejected": {
+        "#bigint": "1"
+      }
+    },
+    {
+      "#meta": {
+        "index": 4,
+        "action": "release",
+        "seat": "seat-a"
+      },
+      "active": {
+        "#set": [
+          "seat-b"
+        ]
+      },
+      "owners": {
+        "#map": [
+          [
+            "seat-b",
+            "req-2"
+          ]
+        ]
+      },
+      "rejected": {
+        "#bigint": "1"
+      }
+    },
+    {
+      "#meta": {
+        "index": 5,
+        "action": "acquire",
+        "seat": "seat-c",
+        "owner": "req-4"
+      },
+      "active": {
+        "#set": [
+          "seat-b",
+          "seat-c"
+        ]
+      },
+      "owners": {
+        "#map": [
+          [
+            "seat-b",
+            "req-2"
+          ],
+          [
+            "seat-c",
+            "req-4"
+          ]
+        ]
+      },
+      "rejected": {
+        "#bigint": "1"
+      }
+    }
+  ]
+}

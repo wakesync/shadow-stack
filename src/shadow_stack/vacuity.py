@@ -38,21 +38,46 @@ DAFNY_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 ZERO_TEST_OUTPUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pytest-zero-tests", re.compile(r"\b(?:collected 0 items|no tests ran)\b", re.IGNORECASE)),
-    ("js-zero-tests", re.compile(r"\b0\s+pass(?:ed)?\b.*\b0\s+fail", re.IGNORECASE)),
+    ("node-zero-tests", re.compile(r"(?m)^\s*(?:#|\u2139)\s*tests\s+0\s*$")),
+    ("bun-zero-tests", re.compile(r"\bRan\s+0\s+tests\b", re.IGNORECASE)),
+    ("vitest-zero-tests", re.compile(r"\bNo test files found\b", re.IGNORECASE)),
     ("go-no-tests", re.compile(r"\[no test files\]")),
-    ("cargo-zero-tests", re.compile(r"running 0 tests")),
 )
+JS_ZERO_TESTS = re.compile(r"\b0\s+pass(?:ed)?\b.*\b0\s+fail", re.IGNORECASE)
+ANY_NONZERO_PASS = re.compile(r"\b[1-9]\d*\s+pass(?:ed)?\b", re.IGNORECASE)
 
 ALL_SKIPPED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "pytest-all-skipped",
         re.compile(
-            r"^(?=.*(?<![A-Za-z0-9_=])\d+\s+skipped(?![A-Za-z0-9_=]))"
+            r"^(?=.*(?<![A-Za-z0-9_=])[1-9]\d*\s+skipped(?![A-Za-z0-9_=]))"
             r"(?=.*\bin\s+\d+(?:\.\d+)?s\b)(?!.*\b[1-9]\d*\s+passed\b).*$",
             re.IGNORECASE,
         ),
     ),
+    (
+        "vitest-all-skipped",
+        re.compile(
+            r"^\s*Tests\s+(?=.*\b[1-9]\d*\s+skipped\b)(?!.*\b[1-9]\d*\s+passed\b).*$",
+            re.IGNORECASE,
+        ),
+    ),
 )
+
+JS_TEST_ONLY_PATTERN = re.compile(r"^\s*(?:describe|it|test|suite)\s*\.\s*only\s*\(")
+CARGO_RUNNING_ZERO = re.compile(r"\brunning 0 tests\b")
+CARGO_RUNNING_NONZERO = re.compile(r"\brunning [1-9]\d* tests?\b")
+CARGO_ALL_IGNORED = re.compile(
+    r"test result:\s*ok\.\s*0\s+passed;\s*0\s+failed;\s*[1-9]\d*\s+ignored;"
+)
+CARGO_SOME_PASSED = re.compile(r"test result:\s*ok\.\s*[1-9]\d*\s+passed;")
+NODE_PASS_ZERO = re.compile(r"(?m)^\s*(?:#|\u2139)\s*pass\s+0\s*$")
+NODE_PASS_NONZERO = re.compile(r"(?m)^\s*(?:#|\u2139)\s*pass\s+[1-9]\d*\s*$")
+NODE_SKIPPED_NONZERO = re.compile(r"(?m)^\s*(?:#|\u2139)\s*skipped\s+[1-9]\d*\s*$")
+BUN_PASS_ZERO = re.compile(r"(?m)^\s*0\s+pass\s*$")
+BUN_PASS_NONZERO = re.compile(r"(?m)^\s*[1-9]\d*\s+pass\s*$")
+BUN_FAIL_ZERO = re.compile(r"(?m)^\s*0\s+fail\s*$")
+BUN_SKIP_NONZERO = re.compile(r"(?m)^\s*[1-9]\d*\s+skip\s*$")
 
 
 @dataclass(frozen=True)
@@ -222,6 +247,23 @@ def check_command_file(rel_path: str, text: str) -> list[VacuityFinding]:
     return findings
 
 
+def check_test_file_vacuity(rel_path: str, text: str) -> list[VacuityFinding]:
+    """Detect focused `.only(...)` test calls that silently skip sibling tests."""
+    findings: list[VacuityFinding] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.split("//", 1)[0]
+        if JS_TEST_ONLY_PATTERN.match(stripped):
+            findings.append(
+                VacuityFinding(
+                    path=rel_path,
+                    line=lineno,
+                    rule="js-test-only",
+                    message="Focused `.only(...)` test call silently skips sibling tests",
+                )
+            )
+    return findings
+
+
 def check_test_output_vacuity(gate_name: str, combined_output: str) -> list[VacuityFinding]:
     """Inspect test command output for zero-test or skipped-everything runs."""
     findings: list[VacuityFinding] = []
@@ -235,6 +277,77 @@ def check_test_output_vacuity(gate_name: str, combined_output: str) -> list[Vacu
                     message=f"Test suite executed zero tests ({rule})",
                 )
             )
+
+    if JS_ZERO_TESTS.search(combined_output) and not ANY_NONZERO_PASS.search(combined_output):
+        findings.append(
+            VacuityFinding(
+                path=f"gate:{gate_name}",
+                line=1,
+                rule="js-zero-tests",
+                message="Test suite executed zero tests (js-zero-tests)",
+            )
+        )
+
+    # Cargo workspaces often emit `running 0 tests` for empty doc-tests alongside passing unit tests.
+    if CARGO_RUNNING_ZERO.search(combined_output) and not CARGO_RUNNING_NONZERO.search(
+        combined_output
+    ):
+        findings.append(
+            VacuityFinding(
+                path=f"gate:{gate_name}",
+                line=1,
+                rule="cargo-zero-tests",
+                message="Test suite executed zero tests (cargo-zero-tests)",
+            )
+        )
+    if CARGO_ALL_IGNORED.search(combined_output) and not CARGO_SOME_PASSED.search(combined_output):
+        findings.append(
+            VacuityFinding(
+                path=f"gate:{gate_name}",
+                line=1,
+                rule="cargo-all-ignored",
+                message="Test suite ignored every test (cargo-all-ignored)",
+            )
+        )
+
+    # Node --test multi-line TAP/spec summary all-skipped detection.
+    if (
+        NODE_PASS_ZERO.search(combined_output)
+        and NODE_SKIPPED_NONZERO.search(combined_output)
+        and not NODE_PASS_NONZERO.search(combined_output)
+    ):
+        findings.append(
+            VacuityFinding(
+                path=f"gate:{gate_name}",
+                line=1,
+                rule="node-all-skipped",
+                message="Test suite skipped every test (node-all-skipped)",
+            )
+        )
+
+    # Bun test multi-line summary zero-test and all-skipped detection.
+    if BUN_PASS_ZERO.search(combined_output) and not BUN_PASS_NONZERO.search(combined_output):
+        if BUN_SKIP_NONZERO.search(combined_output):
+            findings.append(
+                VacuityFinding(
+                    path=f"gate:{gate_name}",
+                    line=1,
+                    rule="bun-all-skipped",
+                    message="Test suite skipped every test (bun-all-skipped)",
+                )
+            )
+        elif BUN_FAIL_ZERO.search(combined_output) and not any(
+            f.rule == "bun-zero-tests" for f in findings
+        ):
+            findings.append(
+                VacuityFinding(
+                    path=f"gate:{gate_name}",
+                    line=1,
+                    rule="bun-zero-tests",
+                    message="Test suite executed zero tests (bun-zero-tests)",
+                )
+            )
+
     for line in combined_output.splitlines():
         for rule, pattern in ALL_SKIPPED_PATTERNS:
             if pattern.match(line.strip()):
@@ -265,5 +378,10 @@ def run_vacuity_check(root: Path, cfg: VacuityConfig) -> list[VacuityFinding]:
     for rel in expand_input_globs(resolved_root, cfg.command_files):
         text = (resolved_root / rel).read_text(encoding="utf-8", errors="replace")
         findings.extend(check_command_file(rel, text))
+
+    if cfg.forbid_test_only:
+        for rel in expand_input_globs(resolved_root, cfg.test_globs):
+            text = (resolved_root / rel).read_text(encoding="utf-8", errors="replace")
+            findings.extend(check_test_file_vacuity(rel, text))
 
     return findings

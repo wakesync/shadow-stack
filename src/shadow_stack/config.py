@@ -96,8 +96,15 @@ class VacuityConfig:
         ".github/workflows/*.yml",
         ".github/workflows/*.yaml",
     )
+    test_globs: tuple[str, ...] = (
+        "test/**/*.test.*",
+        "test/**/*.spec.*",
+        "tests/**/*.test.*",
+        "tests/**/*.spec.*",
+    )
     require_spec_headers: bool = True
     forbid_zero_tests: bool = True
+    forbid_test_only: bool = True
 
 
 @dataclass(frozen=True)
@@ -385,8 +392,13 @@ def load_config(root: Path, config_path: Path | None = None) -> ShadowStackConfi
             raw_vacuity.get("command_files", list(VacuityConfig.command_files)),
             "vacuity.command_files",
         ),
+        test_globs=_as_str_tuple(
+            raw_vacuity.get("test_globs", list(VacuityConfig.test_globs)),
+            "vacuity.test_globs",
+        ),
         require_spec_headers=bool(raw_vacuity.get("require_spec_headers", True)),
         forbid_zero_tests=bool(raw_vacuity.get("forbid_zero_tests", True)),
+        forbid_test_only=bool(raw_vacuity.get("forbid_test_only", True)),
     )
 
     raw_drift = _as_table(raw.get("spec_drift", {}), "[spec_drift]")
