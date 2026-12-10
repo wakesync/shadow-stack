@@ -105,6 +105,12 @@ class VacuityConfig:
         "tests/**/*.spec.*",
         "**/__tests__/**/*.ts",
         "**/__tests__/**/*.js",
+        *(
+            f"{workspace}/*/{folder}/**/*.{kind}.*"
+            for workspace in ("packages", "apps")
+            for folder in ("src", "test", "tests", "__tests__")
+            for kind in ("test", "spec")
+        ),
     )
     require_spec_headers: bool = True
     forbid_zero_tests: bool = True

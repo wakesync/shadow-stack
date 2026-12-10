@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
-from shadow_stack.config import DEFAULT_CONFIG_FILENAME, ConfigError, load_config
+from shadow_stack.config import DEFAULT_CONFIG_FILENAME, ConfigError, VacuityConfig, load_config
 from shadow_stack.runner import (
     compute_watched_tree_digest,
     is_bytecode_forbidden,
@@ -380,16 +380,9 @@ forbid_em_dash = true
 denylist = []
 
 [vacuity]
-quint_globs = ["specs/**/*.qnt", "packages/**/quint/**/*.qnt"]
-dafny_globs = ["specs/**/*.dfy", "packages/**/dafny/**/*.dfy"]
-command_files = [
-  "shadow-stack.toml",
-  "package.json",
-  "Makefile",
-  "justfile",
-  ".github/workflows/*.yml",
-  ".github/workflows/*.yaml",
-]
+quint_globs = {json.dumps(VacuityConfig.quint_globs)}
+dafny_globs = {json.dumps(VacuityConfig.dafny_globs)}
+command_files = {json.dumps(VacuityConfig.command_files)}
 require_spec_headers = true
 forbid_zero_tests = true
 forbid_test_only = true
@@ -441,7 +434,16 @@ require_mutant_fail = true
 timeout_seconds = 60
 """
 
-    core_gates = """
+    vacuity_inputs = (
+        "src/**/*",
+        "packages/**/*",
+        "**/__tests__/**/*",
+        *VacuityConfig.test_globs,
+        *VacuityConfig.command_files,
+        *VacuityConfig.quint_globs,
+        *VacuityConfig.dafny_globs,
+    )
+    core_gates = f"""
 [gates.hygiene]
 commands = [["shadow-stack", "hygiene"]]
 inputs = ["src/**/*", "test/**/*", "tests/**/*", "specs/**/*", "playbooks/**/*", "shadow-stack.toml", "*.md"]
@@ -451,7 +453,7 @@ timeout_seconds = 60
 commands = [["shadow-stack", "vacuity"]]
 # Never cached: the checker scans tests and command files across the whole tree.
 allow_cache = false
-inputs = ["src/**/*", "packages/**/*", "specs/**/*", "test/**/*", "tests/**/*", "**/__tests__/**/*", "shadow-stack.toml", "package.json", "Makefile", "justfile", ".github/workflows/*.yml", ".github/workflows/*.yaml"]
+inputs = {json.dumps(vacuity_inputs)}
 timeout_seconds = 60
 
 [gates.drift]

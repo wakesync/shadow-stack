@@ -1396,3 +1396,16 @@ def test_init_preserves_late_file(
     _, created = init_repo(tmp_path, force=force)
     assert (tmp_path / name).read_bytes() == b"original\xff"
     assert tmp_path / name not in created
+
+
+@pytest.mark.parametrize("workspace", ["packages", "apps"])
+@pytest.mark.parametrize("folder", ["src", "test", "tests", "__tests__"])
+@pytest.mark.parametrize("call", ["it.only", "test.only", "describe.only"])
+def test_workspace_focus(tmp_path: Path, workspace: str, folder: str, call: str) -> None:
+    target = tmp_path / workspace / "core" / folder / "widget.spec.ts"
+    target.parent.mkdir(parents=True)
+    target.write_text(f'{call}("widget", () => {{}})')
+    assert any(
+        f.path == target.relative_to(tmp_path).as_posix() and f.rule == "js-test-only"
+        for f in run_vacuity_check(tmp_path, VacuityConfig())
+    )
