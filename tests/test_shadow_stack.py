@@ -1524,6 +1524,7 @@ def test_focus_through_renamed_framework_import(header: str, call: str) -> None:
         "import { test as check } from 'vitest';\ncheck('case', () => {});\ncheck.skip('x');",
         "const { test: check } = require('./helpers');\ncheck.only('case', () => {});",
         "const nt = require('node:fs');\nnt.only('case');\nnt.it.only('case');",
+        "import { it as spec } from /*a*/ './helpers'; /*b*/ 'vitest';\nspec.only('x');",
     ],
 )
 def test_focus_ignores_unrelated_only_calls(source: str) -> None:

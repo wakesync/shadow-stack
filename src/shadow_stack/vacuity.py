@@ -93,7 +93,7 @@ JS_REQUIRE = re.compile(
     r"(?:require|await\s+import)\s*\("
 )
 JS_MODULE_SPECIFIER = re.compile(
-    r"""(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*(?P<quote>['"])(?P<name>[^'"\n]+)(?P=quote)"""
+    r"""(?:\s|//[^\n]*|/\*(?:[^*]|\*(?!/))*\*/)*(?P<quote>['"])(?P<name>[^'"\n]+)(?P=quote)"""
 )
 JS_IMPORT_BINDING = re.compile(r"^(?P<name>[\w$]+)(?:\s+as\s+|\s*:\s*)(?P<alias>[\w$]+)$")
 
