@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import subprocess
@@ -487,15 +486,15 @@ def test_doctor_fix_cleans_forbidden_artifacts_without_touching_sources(tmp_path
     outside.mkdir(exist_ok=True)
     outside_file = outside / "keep.txt"
     outside_file.write_text("keep\n", encoding="utf-8")
-    with contextlib.suppress(OSError):
-        (tmp_path / "src" / "__pycache__").symlink_to(outside, target_is_directory=True)
+    symlink_cache = tmp_path / "src" / "__pycache__"
+    symlink_cache.symlink_to(outside, target_is_directory=True)
 
     _write_toml(
         tmp_path,
         f"""
 [project]
 name = "clean-demo"
-watched_paths = ["src", "tests", "shadow-stack.toml"]
+watched_paths = ["src", "tests", "../outside", "shadow-stack.toml"]
 forbidden_artifacts = ["__pycache__", ".pytest_cache"]
 
 [gates.ok]
@@ -515,8 +514,29 @@ inputs = ["src/**/*.py"]
     assert "src/pkg/__pycache__" in fixed.cleaned_artifacts
     assert "tests/.pytest_cache" in fixed.cleaned_artifacts
     assert (tmp_path / "src" / "pkg" / "mod.py").read_text(encoding="utf-8") == "x = 1\n"
-    # Symlink outside root must never be deleted.
+    # Symlink and outside target must both survive untouched.
+    assert symlink_cache.is_symlink()
     assert outside_file.read_text(encoding="utf-8") == "keep\n"
+
+    # When only .ruff_cache is forbidden, standalone .pyc files must not be deleted.
+    loose_pyc = tmp_path / "src" / "pkg" / "loose.pyc"
+    loose_pyc.write_bytes(b"pyc")
+    _write_toml(
+        tmp_path,
+        f"""
+[project]
+name = "clean-demo-ruff-only"
+watched_paths = ["src", "shadow-stack.toml"]
+forbidden_artifacts = [".ruff_cache"]
+
+[gates.ok]
+commands = [["{sys.executable}", "-c", "pass"]]
+inputs = ["src/**/*.py"]
+""",
+    )
+    ruff_only = run_doctor(tmp_path, fix=True)
+    assert ruff_only.ok is True
+    assert loose_pyc.is_file()
 
 
 def test_runner_inherits_pythondontwritebytecode_when_pycache_forbidden(tmp_path: Path) -> None:
@@ -534,6 +554,7 @@ forbidden_artifacts = ["__pycache__"]
 [gates.check_env]
 commands = [["{sys.executable}", "-c", "{probe}"]]
 inputs = ["src/**/*.py"]
+env = {{ PYTHONDONTWRITEBYTECODE = "" }}
 """,
     )
     cfg = load_config(tmp_path)
@@ -577,7 +598,31 @@ def test_clean_dogfooding_invocation_without_pythondontwritebytecode() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     env = os.environ.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.pop("PYTHONPYCACHEPREFIX", None)
     env.pop("SHADOW_STACK_ALLOW_BYTECODE", None)
+
+    # Verify editable checkout import sets sys.dont_write_bytecode and leaves no __pycache__.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, sys, shadow_stack; "
+            "print(json.dumps({'file': shadow_stack.__file__, 'no_pyc': sys.dont_write_bytecode}))",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    probe_data = json.loads(probe.stdout)
+    assert (
+        Path(probe_data["file"]).resolve()
+        == (repo_root / "src" / "shadow_stack" / "__init__.py").resolve()
+    )
+    assert probe_data["no_pyc"] is True
+    assert not (repo_root / "src" / "shadow_stack" / "__pycache__").exists()
 
     # Invoke the CLI module in a fresh Python process without -B or PYTHONDONTWRITEBYTECODE.
     proc = subprocess.run(

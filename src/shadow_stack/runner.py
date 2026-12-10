@@ -55,6 +55,22 @@ def _truncate(text: str, limit: int = MAX_STREAM_CHARS) -> str:
     return f"{text[:limit]}\n...[truncated]"
 
 
+def is_bytecode_forbidden(forbidden_artifacts: tuple[str, ...]) -> bool:
+    """Return True when Python bytecode artifacts are configured as forbidden."""
+    return any(a == "__pycache__" or a.endswith(".pyc") for a in forbidden_artifacts)
+
+
+def is_forbidden_artifact(
+    name: str,
+    suffix: str,
+    forbidden_set: set[str],
+    *,
+    forbid_pyc: bool,
+) -> bool:
+    """Shared predicate for reporting and cleaning forbidden cache artifacts."""
+    return name in forbidden_set or (forbid_pyc and suffix == ".pyc")
+
+
 def compute_watched_tree_digest(
     root: Path,
     watched_paths: tuple[str, ...],
@@ -62,6 +78,7 @@ def compute_watched_tree_digest(
 ) -> tuple[str, list[str]]:
     """Hash watched source trees and detect forbidden artifacts left inside them."""
     forbidden_set = set(forbidden_artifacts)
+    forbid_pyc = is_bytecode_forbidden(forbidden_artifacts)
     violations: set[str] = set()
     entries: list[Path] = []
 
@@ -76,7 +93,9 @@ def compute_watched_tree_digest(
             if candidate.is_symlink():
                 continue
             rel = candidate.relative_to(root)
-            if any(part in forbidden_set for part in rel.parts) or candidate.suffix == ".pyc":
+            if any(part in forbidden_set for part in rel.parts) or (
+                forbid_pyc and candidate.suffix == ".pyc"
+            ):
                 violations.add(rel.as_posix())
                 continue
             if candidate.is_file():
@@ -99,11 +118,12 @@ def _toolchain_fingerprint() -> str:
 def _build_gate_env(cfg: ShadowStackConfig, spec: GateSpec) -> dict[str, str]:
     """Build subprocess environment for a gate, enforcing bytecode suppression when configured."""
     env = os.environ.copy()
-    if any(a == "__pycache__" or a.endswith(".pyc") for a in cfg.forbidden_artifacts):
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["RUFF_CACHE_DIR"] = str(cfg.root / ".build" / "ruff")
     env["UV_CACHE_DIR"] = str(cfg.root / ".build" / "uv")
     env.update(spec.env)
+    # Enforce bytecode suppression after spec.env so gate overrides cannot silently defeat it.
+    if is_bytecode_forbidden(cfg.forbidden_artifacts):
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 

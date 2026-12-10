@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 from shadow_stack.config import DEFAULT_CONFIG_FILENAME, ConfigError, load_config
-from shadow_stack.runner import compute_watched_tree_digest
+from shadow_stack.runner import (
+    compute_watched_tree_digest,
+    is_bytecode_forbidden,
+    is_forbidden_artifact,
+)
 
 PLAYBOOK_TEMPLATES: dict[str, str] = {
     "PRINCIPLES.md": """# Principles
@@ -214,6 +219,29 @@ def init_repo(
     return detected, created
 
 
+def _is_safe_watched_dir(resolved_root: Path, entry: str) -> Path | None:
+    """Validate a watched directory entry stays inside root with no symlink traversal."""
+    entry_path = Path(entry)
+    if entry_path.is_absolute():
+        return None
+    current = resolved_root
+    for part in entry_path.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        current = current / part
+        if current.is_symlink() or not current.exists():
+            return None
+    if not current.is_dir():
+        return None
+    try:
+        current.resolve().relative_to(resolved_root)
+    except ValueError:
+        return None
+    return current
+
+
 def clean_forbidden_artifacts(
     root: Path,
     watched_paths: tuple[str, ...],
@@ -222,35 +250,34 @@ def clean_forbidden_artifacts(
     """Safely remove forbidden cache artifacts inside watched paths without following symlinks."""
     resolved_root = root.resolve()
     forbidden_set = set(forbidden_artifacts)
+    forbid_pyc = is_bytecode_forbidden(forbidden_artifacts)
     removed: set[str] = set()
 
-    def _within_root(path: Path) -> bool:
-        try:
-            path.parent.resolve().relative_to(resolved_root)
-            return True
-        except ValueError:
-            return False
-
     for entry in watched_paths:
-        target = resolved_root / entry
-        if not target.exists() or target.is_symlink() or target.is_file():
+        target = _is_safe_watched_dir(resolved_root, entry)
+        if target is None:
             continue
-        # Walk bottom-up or remove forbidden dirs first so we never descend into deleted trees.
-        candidates = sorted(target.rglob("*"), key=lambda p: len(p.parts))
-        for candidate in candidates:
-            if not candidate.exists() or candidate.is_symlink():
-                continue
-            rel = candidate.relative_to(resolved_root)
-            if not _within_root(candidate):
-                continue
-            if candidate.is_dir() and candidate.name in forbidden_set:
-                shutil.rmtree(candidate)
-                removed.add(rel.as_posix())
-            elif candidate.is_file() and (
-                candidate.name in forbidden_set or candidate.suffix == ".pyc"
-            ):
-                candidate.unlink(missing_ok=True)
-                removed.add(rel.as_posix())
+        for dirpath_str, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+            dirpath = Path(dirpath_str)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                dpath = dirpath / dname
+                if dpath.is_symlink():
+                    continue
+                if dname in forbidden_set:
+                    shutil.rmtree(dpath)
+                    removed.add(dpath.relative_to(resolved_root).as_posix())
+                else:
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                fpath = dirpath / fname
+                if fpath.is_symlink():
+                    continue
+                if is_forbidden_artifact(fname, fpath.suffix, forbidden_set, forbid_pyc=forbid_pyc):
+                    fpath.unlink(missing_ok=True)
+                    removed.add(fpath.relative_to(resolved_root).as_posix())
 
     return sorted(removed)
 

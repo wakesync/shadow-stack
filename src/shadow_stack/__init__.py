@@ -23,23 +23,27 @@ def _suppress_editable_self_bytecode() -> None:
     """
     if os.environ.get("SHADOW_STACK_ALLOW_BYTECODE") == "1":
         return
+    src_path = Path(__file__).resolve()
+    if "site-packages" in src_path.parts or "dist-packages" in src_path.parts:
+        return
     was_writing = not sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     if not was_writing:
         return
-    src_path = Path(__file__).resolve()
-    if "site-packages" in src_path.parts or "dist-packages" in src_path.parts:
-        return
     with contextlib.suppress(OSError):
         pyc_path = Path(importlib.util.cache_from_source(str(src_path)))
+        cache_dir = pyc_path.parent
+        expected_dir = src_path.parent / "__pycache__"
         if (
-            pyc_path.is_file()
+            cache_dir.name == "__pycache__"
+            and not cache_dir.is_symlink()
+            and cache_dir.resolve() == expected_dir
+            and pyc_path.is_file()
             and not pyc_path.is_symlink()
-            and pyc_path.parent.name == "__pycache__"
         ):
             pyc_path.unlink(missing_ok=True)
             with contextlib.suppress(OSError):
-                pyc_path.parent.rmdir()
+                cache_dir.rmdir()
 
 
 _suppress_editable_self_bytecode()
