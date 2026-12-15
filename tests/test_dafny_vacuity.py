@@ -413,6 +413,23 @@ TAILS = [
     "ensures var a, b := {}, {1}; a < b",
     "ensures c.field == {}",
     "ensures field > 0 || s > {}",
+    "requires if 1 == 1 then K(); true else false",
+    "requires (assert true; true)",
+    "requires (K(); true)",
+    "requires K(); true",
+    "requires K(); s == {}",
+    "requires K(); var t := {}; K(); t == {}",
+    "requires reveal F(); F() == {}",
+    "decreases K(); |{}|, (K(); 1)",
+    "reads (K(); {})",
+    "ensures if b then K(); s == {} else s > {}",
+    "ensures if b then assert s == {}; true else if c then K(); false else s > {}",
+    "ensures (assert s == {}; s <= {})",
+    "ensures (K(); calc { 1; } s == {})",
+    "ensures assert s == {}; s <= {}",
+    "ensures expect s == {}; reveal F(); true",
+    "ensures K(); true",
+    "ensures K(); !(s > {})",
 ]
 ENSURES_TAILS = [tail for tail in TAILS if tail.startswith("ensures")]
 LOOP_TAILS = [tail.replace("ensures", "invariant") for tail in ENSURES_TAILS]
@@ -789,3 +806,240 @@ def test_declaration_keywords_as_member_names_never_hide_a_missing_body(word: st
         assert findings(source) == [("dafny-bodyless-proof", 1)]
         source = f"method M(c: C) {{\n  while c.{name} > 0 invariant false\n}}\n"
         assert findings(source) == [("dafny-bodyless-loop", 2)]
+
+
+# Statement expressions `S; e`, whose `;` continues the enclosing expression.
+STATEMENT_EXPRESSIONS = [
+    "K(); true",
+    "K(); K(); true",
+    "assert 1 == 1; true",
+    "assert 1 == 1 by { K(); } true",
+    "expect 1 == 1; true",
+    "reveal F(); true",
+    "reveal F(), G(); K(); true",
+    "calc { 1; } true",
+    "calc == { 1; 1; } K(); true",
+    "var x := 1; K(); true",
+    "K(); var x := 1; assert x == 1; true",
+]
+WRAPPERS = [
+    "@",
+    "(@)",
+    "((@))",
+    "if 1 == 1 then @ else false",
+    "if 1 == 1 then true else @",
+    "(if 1 == 1 then @ else false)",
+    "if 1 == 1 then (if 2 == 2 then @ else false) else false",
+    "if 1 == 1 then if 2 == 2 then @ else false else @",
+    "if 1 == 1 then true else if 2 == 2 then @ else @",
+    "match 1 { case _ => @ }",
+    "var y := (@); y",
+    "1 == 1 && (@)",
+    "forall j: int :: (@)",
+]
+# Wrappers with nothing open where the expression ends, so that the next
+# statement cannot be mistaken for a continuation without a parenthesis.
+CLOSED_WRAPPERS = [w for w in WRAPPERS if not w.endswith("@")]
+EXPRESSIONS = [
+    *(wrapper.replace("@", e) for e in STATEMENT_EXPRESSIONS for wrapper in WRAPPERS),
+    *(wrapper.replace("@", "assume 1 == 1; true") for wrapper in WRAPPERS),
+]
+CLOSED_EXPRESSIONS = [
+    *(wrapper.replace("@", e) for e in STATEMENT_EXPRESSIONS for wrapper in CLOSED_WRAPPERS),
+    *(wrapper.replace("@", "assume 1 == 1; true") for wrapper in CLOSED_WRAPPERS),
+]
+HELPERS = "lemma K() {}\n"
+
+
+def _assumes(expression: str, line: int) -> list[tuple[str, int]]:
+    return [("dafny-assume", line)] * expression.count("assume")
+
+
+def test_statement_expression_regressions() -> None:
+    source = HELPERS + (
+        "lemma L() {\n  forall i: int | if i == 0 then K(); true else false\n    ensures false\n}\n"
+    )
+    assert findings(source) == [("dafny-bodyless-forall", 3)]
+    source = HELPERS + "lemma L() requires if 1 == 1 then K(); true else false ensures 1 == 1 {}"
+    assert findings(source) == []
+
+
+@pytest.mark.parametrize("expression", EXPRESSIONS)
+@pytest.mark.parametrize("clause", ["requires", "ensures", "decreases"])
+@pytest.mark.parametrize("header", ["lemma L()", "method M()", "function F(): int"])
+def test_statement_expressions_in_declaration_clauses(
+    header: str, clause: str, expression: str
+) -> None:
+    assumes = _assumes(expression, 3)
+    source = f"{HELPERS}{header}\n  {clause} {expression}\n"
+    assert findings(source + "{ }\n") == assumes
+    assert findings(source + "  ensures 1 == 1\n{ }\nlemma N() { }\n") == assumes
+    for end in ["", ";\n", "\nlemma N() { }\n", "\nconst C := 1\n"]:
+        expected = sorted([("dafny-bodyless-proof", 2), *assumes], key=lambda hit: hit[1])
+        assert findings(source + "  ensures false" + end) == expected
+    # The same clause after the obligation never hides it either.
+    source = f"{HELPERS}{header}\n  ensures false\n  {clause} {expression}\n"
+    assert findings(source) == [("dafny-bodyless-proof", 2), *_assumes(expression, 4)]
+    assert findings(source + "{ }\n") == _assumes(expression, 4)
+
+
+@pytest.mark.parametrize("expression", EXPRESSIONS)
+def test_statement_expressions_in_forall_ranges(expression: str) -> None:
+    assumes = _assumes(expression, 3)
+    source = f"{HELPERS}lemma L() {{\n  forall i: int | {expression}\n    ensures false"
+    for end in ["\n}\n", ";\n}\n", ";\n  assert 1 == 2;\n}\n"]:
+        assert findings(source + end) == [("dafny-bodyless-forall", 3), *assumes]
+    assert findings(source + " { }\n}\n") == assumes
+    assert findings(source + "\n  {\n    K();\n  }\n  K();\n}\n") == assumes
+
+
+@pytest.mark.parametrize("expression", CLOSED_EXPRESSIONS)
+def test_statement_expressions_in_forall_clauses(expression: str) -> None:
+    assumes = _assumes(expression, 4)
+    source = f"{HELPERS}lemma L() {{\n  forall i: int | i > 0\n    ensures {expression}"
+    for end in ["\n}\n", ";\n}\n", ";\n  assert 1 == 2;\n}\n", "\n  K();\n}\n"]:
+        assert findings(source + end) == [("dafny-bodyless-forall", 3), *assumes]
+    assert findings(source + " { }\n}\n") == assumes
+    assert findings(source + "\n  {\n    K();\n  }\n  K();\n}\n") == assumes
+
+
+@pytest.mark.parametrize("expression", EXPRESSIONS)
+@pytest.mark.parametrize("header", ["while @", "for i := 0 to @", "for i := @ downto 0"])
+def test_statement_expressions_in_loop_guards(header: str, expression: str) -> None:
+    if header.startswith("for"):
+        expression = f"(if {expression} then 1 else 0)"
+    assumes = _assumes(expression, 3)
+    source = f"{HELPERS}method M() {{\n  {header.replace('@', expression)}\n    invariant 1 == 1"
+    for end in ["\n}\n", "\n  assert 1 == 2;\n}\n", "\n  K();\n}\n"]:
+        assert findings(source + end) == [("dafny-bodyless-loop", 3), *assumes]
+    assert findings(source + " { }\n}\n") == assumes
+    assert findings(source + "\n  {\n    K();\n  }\n  K();\n}\n") == assumes
+
+
+@pytest.mark.parametrize("expression", CLOSED_EXPRESSIONS)
+@pytest.mark.parametrize("clause", ["invariant", "decreases"])
+def test_statement_expressions_in_loop_clauses(clause: str, expression: str) -> None:
+    assumes = _assumes(expression, 4)
+    source = f"{HELPERS}method M() {{\n  while 1 == 1\n    {clause} {expression}"
+    for end in ["\n}\n", "\n  assert 1 == 2;\n}\n", "\n  K();\n}\n"]:
+        assert findings(source + end) == [("dafny-bodyless-loop", 3), *assumes]
+    assert findings(source + " { }\n}\n") == assumes
+    assert findings(source + "\n  {\n    K();\n  }\n  K();\n}\n") == assumes
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # An unparenthesized statement expression that ends a loop or forall
+        # clause is not followed: the next statement could supply a false body.
+        (
+            "method M() {\n  while 1 == 1\n    invariant K(); P()\n  { }\n}\n",
+            [("dafny-bodyless-loop", 2)],
+        ),
+        (
+            "method M() {\n  while 1 == 1\n    invariant K();\n  { assert 1 == 2; }\n}\n",
+            [("dafny-bodyless-loop", 2)],
+        ),
+        (
+            "lemma L() {\n  forall i: int | i > 0\n    ensures false;\n  { K(); }\n}\n",
+            [("dafny-bodyless-forall", 2)],
+        ),
+        (
+            "lemma L() {\n  forall i: int | P(i)\n    ensures false;\n  K();\n}\n",
+            [("dafny-bodyless-forall", 2)],
+        ),
+        # An `if` without its `else` means the scan lost track.
+        (
+            "lemma L()\n  ensures false\n  requires if 1 == 1 then K(); true\n",
+            [("dafny-bodyless-proof", 1)],
+        ),
+        (
+            "lemma L()\n  requires if 1 == 1 then K(); true\n  ensures false\n{ }\n",
+            [("dafny-bodyless-proof", 1)],
+        ),
+        ("method M()\n  requires if 1 == 1 then K(); true\n{ }\n", []),
+    ],
+)
+def test_statement_expression_limits(source: str, expected: list[tuple[str, int]]) -> None:
+    assert findings(source) == expected
+
+
+REFINED = "abstract module A {\n  lemma L() ensures 1 == 1\n  method M()\n  function F(): int\n}\n"
+
+
+def refinement(text: str) -> list[tuple[str, int]]:
+    return [(str(rule), line) for rule, line in dafny_vacuity.scan(REFINED + text, ("A",))]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "module B refines A { lemma L ... {} }",
+        "module B refines A { lemma L ... { } method M ... { } function F ... { 1 } }",
+        "module B refines A {\n  lemma L ...\n  {\n  }\n  lemma N() { }\n}",
+        "module B refines A { lemma L ... ensures 2 == 2 { } }",
+        "module B refines A { ghost method G<T> ... { } twostate lemma T ... { } }",
+        "module B refines A { method M ... { ...; assert 1 == 1; ...; } }",
+        "module B refines A { method M ... { while ... invariant 1 == 1 { ...; } } }",
+        "module B refines A { method M ... { while ... { } if ... { } else { } } }",
+        "module B refines A { method M ... { var x := 1; ...; forall i | i > x ensures 1 == 1 { } } }",
+        "module B refines A { method M ... { assert ...; } }",
+        "module B refines A { function F ... }\nmodule C refines A { method M ... }",
+    ],
+)
+def test_refinement_ellipsis_clean(source: str) -> None:
+    assert refinement(source) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("module B refines A { lemma L ... ensures false }", [("dafny-bodyless-proof", 6)]),
+        ("module B refines A { lemma L ... }", [("dafny-bodyless-proof", 6)]),
+        ("module B refines A { lemma L ...\n}\nlemma N() { }", [("dafny-bodyless-proof", 6)]),
+        ("module B refines A { method M ... ensures false }", [("dafny-bodyless-proof", 6)]),
+        ("module B refines A { function F ... ensures false }", [("dafny-bodyless-proof", 6)]),
+        ("module B refines A { ghost method M ... }", [("dafny-bodyless-proof", 6)]),
+        (
+            "module B refines A {\n  lemma L ...\n    ensures false\n  lemma N() { }\n}",
+            [("dafny-bodyless-proof", 7)],
+        ),
+        # The placeholder is a signature only directly after the declaration name.
+        ("module B refines A { lemma L() ensures false ... { } }", [("dafny-bodyless-proof", 6)]),
+        (
+            "module B refines A { lemma L() ensures false requires ... { } }",
+            [("dafny-bodyless-proof", 6)],
+        ),
+        ("module B refines A { lemma L ... ensures ... { } }", [("dafny-bodyless-proof", 6)]),
+        # Placeholders inside a body hide nothing in it or after it.
+        (
+            "module B refines A { method M ... {\n  ...;\n  assume false;\n  ...;\n"
+            "  while ...\n    invariant false\n  assert ...;\n"
+            "  forall i: int | i > 0\n    ensures false;\n  ...;\n} }",
+            [("dafny-assume-false", 8), ("dafny-bodyless-loop", 10), ("dafny-bodyless-forall", 13)],
+        ),
+        (
+            "module B refines A { method M ... {\n  while ... invariant 1 == 1\n  ...;\n} }",
+            [("dafny-bodyless-loop", 7)],
+        ),
+        (
+            "module B refines A { method M ... { ...; }\n  lemma N()\n    ensures false\n}",
+            [("dafny-bodyless-proof", 7)],
+        ),
+        (
+            "module B refines A { method M ... { ...; } }\nlemma N() ensures false",
+            [("dafny-bodyless-proof", 7)],
+        ),
+    ],
+)
+def test_refinement_ellipsis_never_hides_a_missing_body(
+    source: str, expected: list[tuple[str, int]]
+) -> None:
+    assert refinement(source) == expected
+
+
+def test_refinement_ellipsis_regression() -> None:
+    source = "abstract module A { lemma L() ensures 1 == 1 }\nmodule B refines A { lemma L ... {} }"
+    assert dafny_vacuity.scan(source, ("A",)) == []
+    source = source.replace("... {}", "... ensures false")
+    assert dafny_vacuity.scan(source, ("A",)) == [(dafny_vacuity.Rule.BODYLESS, 2)]

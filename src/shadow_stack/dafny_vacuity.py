@@ -35,6 +35,21 @@ Intentional fail-closed choices where token-level analysis is ambiguous:
   same header still makes the declaration or ``forall`` statement reported, even
   if a body follows. Losing track never hides an obligation.
 * A ``;`` after a clause (deprecated syntax) does not end a declaration header.
+* A ``;`` ends a statement or header only where the expression before it is
+  complete. It continues a statement expression (``K(); e``, ``assert p; e``,
+  ``var x := a; e``) while a ``var``, ``assert``, ``assume``, ``expect`` or
+  ``reveal`` is open and while an ``if`` still awaits its ``else``. Otherwise:
+  in a declaration clause it continues unless a clause, a body or the next
+  declaration follows. In a loop guard or the range of a ``forall`` statement
+  it continues after a call. In a clause of a loop or ``forall`` statement it
+  continues only before a token that cannot start a statement (a literal,
+  ``!``, ``-``, ``|``, ...), because the next statement could otherwise supply
+  a body. Parenthesize other statement expressions there: ``(K(); P(x))``.
+* An ``if`` that still awaits its ``else`` when a clause or a body brace is met
+  means the scan lost track, which is handled as above.
+* ``...`` stands for an inherited signature after a declaration name and for an
+  inherited guard directly after ``while``. Anywhere else it is an operator, so
+  a brace after it is never a body.
 
 Only reserved words end a header scan, and only where a declaration can start:
 after a complete operand, outside any bracket and not as a member name after
@@ -271,6 +286,12 @@ _ARROWS = {"->", "-->", "~>"}
 _LIST_CLAUSES = {"decreases", "reads", "modifies"}
 # The operator that may sit between `calc` and its block.
 _CALC_OPERATORS = {"==", "!=", "<", ">", "<=", ">=", "<==>", "==>", "<=="}
+# Tokens that start an expression and never a statement.
+_EXPRESSION_ONLY = {"true", "false", "null", "fresh", "unchanged", "allocated", "exists"} | {
+    "!",
+    "-",
+    "|",
+}
 # Every word that can end or redirect a header scan. All must be reserved words,
 # because an identifier with one of these names would otherwise hide a clause.
 TERMINATING_KEYWORDS = frozenset(
@@ -284,6 +305,7 @@ _STATEMENT_START = {"{", "}", ";", ":", "=>"}
 # Longest first. Operators are joined only when their characters are adjacent.
 _OPERATORS = (
     "<==>",
+    "...",
     "==>",
     "<==",
     "-->",
@@ -411,6 +433,35 @@ def _ends_body(tokens: list[Token], i: int) -> bool:
     return _at(tokens, i) in {"", "}", ";", "by"} or _starts_declaration(tokens, i)
 
 
+def _is_let(tokens: list[Token], pairs: dict[int, int], i: int) -> bool:
+    """Whether the `var` or `ghost var` at `i` binds a value, unlike a field."""
+    i += 2 if tokens[i].text == "ghost" else 1
+    while i < len(tokens):
+        word = tokens[i].text
+        if word in {":=", ":|", ":-"}:
+            return True
+        if word in {";", "{", "}"} or word in _CLAUSES or _starts_declaration(tokens, i):
+            return False
+        i = pairs.get(i, i) + 1 if word in _CLOSE else i + 1
+    return False
+
+
+def _ends_clause(tokens: list[Token], pairs: dict[int, int], i: int) -> bool:
+    """Whether the token at `i`, after a `;`, shows that the `;` ended a clause."""
+    word = _at(tokens, i)
+    if word == "var" or (word == "ghost" and _at(tokens, i + 1) == "var"):
+        return not _is_let(tokens, pairs, i)
+    return word in _CLAUSES | {"", "{", "}", ";", "by"} or _starts_declaration(tokens, i)
+
+
+def _only_expression(tokens: list[Token], i: int) -> bool:
+    """Whether the token at `i` starts an expression but can never start a statement."""
+    if not 0 <= i < len(tokens):
+        return False
+    t = tokens[i]
+    return t.kind == "literal" or t.text[0].isdigit() or t.text in _EXPRESSION_ONLY
+
+
 def _modifiers(tokens: list[Token], start: int) -> set[str]:
     i = start - 1
     # Legacy `function method` and `predicate method` are one declaration.
@@ -446,7 +497,9 @@ def _body(
     # Open constructs: "own" (this forall), "binder", their "-range" forms once
     # the range bar was read, "card" and "match".
     context: list[str] = []
-    lets = 0
+    # Open expressions that a `;` does not end, innermost last: a "let" until
+    # its own `;`, an "if" until its `else`.
+    pending: list[str] = []
     clause = ""
     if declaration:
         if _is_name(tokens, i):
@@ -464,14 +517,32 @@ def _body(
         if t.kind == "word" and _at(tokens, i - 1) == ".":
             # A member name, whatever its spelling.
             operand = True
+        elif word in _CLAUSES and "if" in pending:
+            # An `if` without its `else`: the scan lost track.
+            break
         elif word in _CLAUSES:
             clause = word
             required |= word == "ensures"
             operand = False
             context.clear()
-            lets = 0
-        elif word == ";" and lets:
-            lets -= 1
+            pending.clear()
+        elif word == "..." and (i == start + 1 if kind == "while" else declaration and not clause):
+            # The signature or guard inherited by a refinement.
+            operand = True
+        elif word == ";" and pending and pending[-1] == "let":
+            pending.pop()
+            operand = False
+        elif word == ";" and (
+            pending
+            or (declaration and clause and not _ends_clause(tokens, pairs, i + 1))
+            or (
+                _at(tokens, i - 1) == ")"
+                and not clause
+                and (kind == "while" or "own-range" in context)
+            )
+            or (not declaration and _only_expression(tokens, i + 1))
+        ):
+            # A statement expression `S; e`, whose value is what follows.
             operand = False
         elif word == ";" and (declaration or _at(tokens, i + 1) in _CLAUSES):
             # Deprecated clause terminator: the header continues with another
@@ -485,13 +556,19 @@ def _body(
             # `ghost var x := e; rest` is the same let expression as `var`.
             pass
         elif word == "var" and not operand and (clause or not declaration):
-            lets += 1
+            pending.append("let")
         elif operand and _starts_declaration(tokens, i):
             break
-        elif word == "by" and lets and _at(tokens, i + 1) == "{" and i + 1 in pairs:
+        elif (
+            word == "by"
+            and pending
+            and pending[-1] == "let"
+            and _at(tokens, i + 1) == "{"
+            and i + 1 in pairs
+        ):
             # The proof block of an assert-by statement expression.
             i = pairs[i + 1]
-            lets -= 1
+            pending.pop()
             operand = False
         elif word in {"(", "["}:
             if i not in pairs:
@@ -499,7 +576,7 @@ def _body(
             i = pairs[i]
             operand = True
         elif word == "{":
-            if i not in pairs:
+            if i not in pairs or (operand and "if" in pending):
                 break
             end = pairs[i]
             expression = not operand
@@ -550,6 +627,9 @@ def _body(
         elif word in _INFIX:
             if word == "case" and context and context[-1] == "match":
                 context.pop()
+            elif word == "else" and "if" in pending:
+                while pending.pop() != "if":
+                    pass
             operand = False
         elif word in _FOR_RANGE and kind == "for" and operand:
             operand = False
@@ -561,8 +641,10 @@ def _body(
                 context.append("binder")
             elif word == "match":
                 context.append("match")
+            elif word == "if":
+                pending.append("if")
             elif word in _STATEMENT_EXPRESSIONS:
-                lets += 1
+                pending.append("let")
             elif word == "calc":
                 # `calc [op] { steps }` is a statement: its value is what follows.
                 if _at(tokens, following) in _CALC_OPERATORS:
@@ -574,7 +656,7 @@ def _body(
         elif word == ":-":
             # `:- e; rest` is a statement expression unless it completes a binding.
             if not operand:
-                lets += 1
+                pending.append("let")
             operand = False
         elif t.kind == "symbol":
             operand = False
@@ -596,21 +678,41 @@ def _lost_tail(
     """Look for an `ensures` and a body after a header scan stopped at `i`.
 
     Stops at once where the header really ends, so this only reads further when
-    the scan stopped inside an expression it could not follow.
+    the scan stopped inside an expression it could not follow. A `;` that the
+    scan itself stopped at is final. Any later `;` that may continue a statement
+    expression is not an end. Reading too far can only report more, never less.
     """
     ensures = False
     body = None
+    if not declaration and _at(tokens, i) == ";":
+        return ensures, body
+    # Open `var`/`assert`-like statement expressions and `then` arms.
+    lets = thens = 0
     while i < len(tokens):
         word = tokens[i].text
+        member = _at(tokens, i - 1) == "."
         # A let expression is not the field declaration it resembles.
         let = word == "var" or (word == "ghost" and _at(tokens, i + 1) == "var")
         if word in {"}", ")", "]"} or (_starts_declaration(tokens, i) and not let):
             break
-        if not declaration and (
-            word == ";" or word in _TERMINATORS or (word == "::" and not statement)
-        ):
+        if not declaration and (word in _TERMINATORS or (word == "::" and not statement)):
             break
-        if word == "ensures" and _at(tokens, i - 1) != ".":
+        if word == ";":
+            if lets:
+                lets -= 1
+            elif not (
+                declaration or thens or _at(tokens, i - 1) == ")" or _only_expression(tokens, i + 1)
+            ):
+                break
+        elif member:
+            pass
+        elif word == "var" or word in _STATEMENT_EXPRESSIONS:
+            lets += 1
+        elif word == "then":
+            thens += 1
+        elif word == "else":
+            thens = max(thens - 1, 0)
+        elif word == "ensures":
             ensures = True
         elif word in _CLOSE:
             if i not in pairs:
