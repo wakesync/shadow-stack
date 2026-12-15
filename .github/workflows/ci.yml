@@ -61,7 +61,8 @@ jobs:
           checker="$RUNNER_TEMP/guard-checker"
           if git cat-file -e "$base:src/shadow_stack/patch_guard.py"; then
             git worktree add --detach "$checker" "$base"
-          elif [ "$PR_NUMBER" = 3 ]; then
+          elif { [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$PR_NUMBER" = 3 ]; } ||
+               { [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; }; then
             git worktree add --detach "$checker" HEAD
           else
             echo '::error::No trusted patch guard available'
