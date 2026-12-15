@@ -440,7 +440,9 @@ def load_config(
             raw_vacuity.get("test_globs", list(VacuityConfig.test_globs)),
             "vacuity.test_globs",
         ),
-        forbid_test_only=_as_bool(raw_vacuity.get("forbid_test_only"), "vacuity.forbid_test_only", True),
+        forbid_test_only=_as_bool(
+            raw_vacuity.get("forbid_test_only"), "vacuity.forbid_test_only", True
+        ),
         require_spec_headers=_as_bool(
             raw_vacuity.get("require_spec_headers"), "vacuity.require_spec_headers", True
         ),

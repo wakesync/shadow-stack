@@ -65,7 +65,17 @@ def test_version_help_and_missing_command(capsys: Capture) -> None:
 
     # Every documented command is registered.
     help_text = build_parser().format_help()
-    for command in ("init", "doctor", "gate", "hygiene", "vacuity", "drift", "replay", "loop"):
+    for command in (
+        "init",
+        "doctor",
+        "gate",
+        "hygiene",
+        "vacuity",
+        "drift",
+        "replay",
+        "loop",
+        "patch-guard",
+    ):
         assert command in help_text
 
 
@@ -135,6 +145,8 @@ def test_init_writes_once_and_respects_force(tmp_path: Path, capsys: Capture) ->
     # Re-running never clobbers local edits.
     (target / "shadow-stack.toml").write_text("# edited\n", encoding="utf-8")
     assert cli_main(["init", "--dir", str(target), "--lang", "go"]) == 0
+    assert "files_written=1\n  + AGENTS.shadow-stack.md" in capsys.readouterr().out
+    assert cli_main(["init", "--dir", str(target), "--lang", "go"]) == 0
     assert "files_written=0" in capsys.readouterr().out
     assert (target / "shadow-stack.toml").read_text(encoding="utf-8") == "# edited\n"
 
@@ -167,7 +179,7 @@ def test_doctor_text_and_json_report_dirty_tree(tmp_path: Path, capsys: Capture)
     assert _run(root, "doctor", "--json") == 1
     report: Any = json.loads(capsys.readouterr().out)
     assert report["config_ok"] is True and report["tree_clean"] is False
-    assert "src/__pycache__/x.pyc" in report["artifact_violations"]
+    assert report["artifact_violations"] == ["src/__pycache__"]
     assert report["gate_count"] == 2
     assert isinstance(report["tools"], dict)
 
@@ -404,6 +416,7 @@ def _receipt(path: Path, *, passed: bool) -> Path:
         "gate": "test",
         "verdict": "PASSED" if passed else "FAILED",
         "ok": passed,
+        "tree_clean": True,
         "commands": [],
     }
     if not passed:

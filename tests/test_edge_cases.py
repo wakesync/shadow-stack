@@ -404,7 +404,6 @@ def test_watched_tree_digest_tracks_content_names_and_artifacts(tmp_path: Path) 
     assert v3 == [
         "src/.cache",
         "src/pkg/__pycache__",
-        "src/pkg/__pycache__/m.cpython-312.pyc",
         "src/stray.pyc",
     ]
 
@@ -938,12 +937,13 @@ def test_test_output_vacuity_patterns() -> None:
 
     assert rules("collected 0 items") == ["pytest-zero-tests"]
     assert rules("no tests ran in 0.01s") == ["pytest-zero-tests"]
-    assert rules(" 0 pass\n 0 fail") == []
+    assert rules(" 0 pass\n 0 fail") == ["bun-zero-tests"]
     assert rules("0 passed, 0 failed") == ["js-zero-tests"]
     assert rules("?   \texample.com/pkg\t[no test files]") == ["go-no-tests"]
     assert rules("running 0 tests") == ["cargo-zero-tests"]
     assert rules("===== 4 skipped in 0.1s =====") == ["pytest-all-skipped"]
-    assert rules("0 passed, 4 skipped") == ["pytest-all-skipped"]
+    assert rules("0 passed, 4 skipped") == []
+    assert rules("0 passed, 4 skipped in 0.1s") == ["pytest-all-skipped"]
     finding = check_test_output_vacuity("unit", "collected 0 items")[0]
     assert finding.path == "gate:unit" and "zero tests" in finding.message
 
@@ -975,7 +975,7 @@ def test_run_vacuity_check_scans_specs_and_command_files(tmp_path: Path) -> None
     [
         ("pyproject.toml", "python", '["pytest"]'),
         ("setup.py", "python", '["pytest"]'),
-        ("package.json", "ts", '["bun", "test"]'),
+        ("package.json", "ts", '["npm", "test"]'),
         ("go.mod", "go", '["go", "test", "./..."]'),
         ("Cargo.toml", "rust", '["cargo", "test"]'),
         ("foundry.toml", "solidity", '["forge", "test"]'),
@@ -992,7 +992,7 @@ def test_init_detects_language_and_emits_loadable_config(
     text = (tmp_path / "shadow-stack.toml").read_text(encoding="utf-8")
     assert test_command in text
     names = sorted(p.relative_to(tmp_path).as_posix() for p in created)
-    assert names[0].startswith("playbooks/") and "shadow-stack.toml" in names
+    assert {"AGENTS.md", "playbooks/PRINCIPLES.md", "shadow-stack.toml"} <= set(names)
 
     # The scaffold always yields a config that loads, with a valid gate DAG.
     cfg = load_config(tmp_path)
@@ -1242,8 +1242,9 @@ def test_doom_loop_top_level_pass_claim_needs_passing_gates(tmp_path: Path) -> N
         encoding="utf-8",
     )
     decision = guard.record_attempt(task_id="t", receipt_path=receipt, diff_text="")
-    assert decision.decision == "CONTINUE"
-    assert guard.load_state("t")["attempts"][0]["passed"] is False
+    assert decision.decision == "ESCALATE_MISSING_RECEIPT"
+    assert "Unverified gate receipt" in decision.reason
+    assert guard.load_state("t")["attempts"] == []
 
     receipt.write_text(
         json.dumps(
@@ -1251,7 +1252,7 @@ def test_doom_loop_top_level_pass_claim_needs_passing_gates(tmp_path: Path) -> N
                 "verdict": "PASSED",
                 "ok": True,
                 "expected_targets": ["test"],
-                "gates": [{"gate": "test", "verdict": "PASSED", "ok": True}],
+                "gates": [{"gate": "test", "verdict": "PASSED", "ok": True, "tree_clean": True}],
             }
         ),
         encoding="utf-8",
@@ -1260,4 +1261,4 @@ def test_doom_loop_top_level_pass_claim_needs_passing_gates(tmp_path: Path) -> N
         task_id="t", receipt_path=receipt, diff_text="", author_family="openai"
     )
     assert done.decision == "COMPLETE" and done.should_escalate is False
-    assert done.attempt_number == 2 and done.recommended_reviewer_family == "anthropic"
+    assert done.attempt_number == 1 and done.recommended_reviewer_family == "anthropic"

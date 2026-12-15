@@ -5,11 +5,46 @@ build-backend = "hatchling.build"
 [project]
 name = "shadow-stack"
 version = "0.1.0"
-description = "Language-agnostic deterministic dev stack: fail-closed gates, content-addressed receipts, formal verification anti-vacuity, trace replay, and anti-doom-loop circuit breakers."
+description = "Deterministic development stack for coding agents: fail-closed gates, tamper-evident receipts, anti-vacuity checks, trace replay, and doom-loop circuit breakers."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"
+authors = [{ name = "wakesync and Shadow Stack contributors" }]
+keywords = [
+    "coding-agents",
+    "deterministic-builds",
+    "quality-gates",
+    "formal-verification",
+    "quint",
+    "dafny",
+    "trace-replay",
+    "mutation-testing",
+    "step-cache",
+    "ci",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/wakesync/shadow-stack"
+Repository = "https://github.com/wakesync/shadow-stack"
+Documentation = "https://github.com/wakesync/shadow-stack#readme"
+Issues = "https://github.com/wakesync/shadow-stack/issues"
+Changelog = "https://github.com/wakesync/shadow-stack/commits/main"
+"Security Policy" = "https://github.com/wakesync/shadow-stack/security/policy"
 
 [project.scripts]
 shadow-stack = "shadow_stack.cli:main"
@@ -23,6 +58,21 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/shadow_stack"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/specs",
+    "/playbooks",
+    "/shadow-stack.toml",
+    "/AGENTS.md",
+    "/CONTRIBUTING.md",
+    "/SECURITY.md",
+    "/NOTICE.md",
+    "/LICENSE",
+    "/README.md",
+]
 
 [tool.ruff]
 target-version = "py312"
