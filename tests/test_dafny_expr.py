@@ -210,6 +210,9 @@ def test_expression_ends_before_the_rest_of_a_header(source: str, tail: str) -> 
         ("z requires => z", "requires => z"),
         ("z reads * z", "reads * z"),
         ("z requires z > 0 ensures z", "requires z > 0 ensures z"),
+        # A reserved word is never a lambda parameter or a bound variable.
+        ("false reads z => z", "reads z => z"),
+        ("this requires z => z", "requires z => z"),
         # A range under a `var` leaves the `;` of the let alone.
         ("var s := set i | P(i); s ensures b", "ensures b"),
     ],

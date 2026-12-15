@@ -1196,3 +1196,132 @@ def test_braced_expressions_in_loop_clauses(clause: str, expression: str) -> Non
 )
 def test_lost_scans_keep_open_constructs(source: str, expected: list[tuple[str, int]]) -> None:
     assert findings(source) == expected
+
+
+# A modifier inside a signature is never the start of the next declaration.
+GHOST_SIGNATURES = [
+    ("method M(ghost g: int, x: int)", 1, ""),
+    ("method M(x: int, ghost g: int)", 1, ""),
+    ("method M() returns (ghost r: int)", 1, ""),
+    ("method M(x: int) returns (s: int, ghost r: int)", 1, ""),
+    ("function F(ghost g: int): int", 1, ""),
+    ("predicate P(ghost x: int)", 1, ""),
+    ("least predicate P(ghost x: int)", 1, ""),
+    ("twostate function F(ghost x: int): int", 1, ""),
+    ("iterator I(ghost x: int) yields (y: int)", 1, ""),
+    ("iterator I(x: int) yields (ghost y: int)", 1, ""),
+    ("class C {\n  constructor (ghost g: int)", 2, "\n}"),
+    ("class C {\n  static method M(a: array<int>, ghost g: int)", 2, "\n}"),
+]
+# Clauses that no continuation can complete: not a brace, a clause or a declaration.
+UNREADABLE = [
+    "requires if 1 == 1 then true",
+    "requires var x := 1",
+    "requires x .. y",
+    "decreases 1 2",
+    "requires x as",
+]
+
+
+@pytest.mark.parametrize(("signature", "line", "close"), GHOST_SIGNATURES)
+@pytest.mark.parametrize("clause", UNREADABLE)
+@pytest.mark.parametrize("body", ["", " { }", " { 1 }"])
+@pytest.mark.parametrize("ensures", ["ensures false", ""])
+def test_unreadable_header_is_reported_for_every_kind(
+    signature: str, line: int, close: str, clause: str, body: str, ensures: str
+) -> None:
+    expected = [("dafny-bodyless-proof", line)]
+    for order in [f"{clause} {ensures}", f"{ensures} {clause}"]:
+        source = f"{signature}\n  {order}{body}{close}\n"
+        assert findings(source) == expected, source
+        assert findings(source + "lemma G() { }\n") == expected, source
+
+
+@pytest.mark.parametrize(("signature", "line", "close"), GHOST_SIGNATURES)
+def test_ghost_in_a_signature_is_not_a_declaration(signature: str, line: int, close: str) -> None:
+    expected = [("dafny-bodyless-proof", line)]
+    assert findings(f"{signature}\n  requires 1 == 1\n  ensures false{close}\n") == expected
+    assert findings(f"{signature}\n  ensures false;{close}\n") == expected
+    assert findings(f"{signature}\n  ensures 1 == 1\n{{ }}{close}\n") == []
+    assert findings(f"{signature}\n  ensures 1 == 1;\n{{ }}{close}\n") == []
+    # A tuple or an argument list after a clause `;` is not a declaration either.
+    display = f"{signature}\n  ensures false\n  decreases 1; (ghost 1, 2){close}\n"
+    assert findings(display) == expected
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "lemma L()",
+        "method M()",
+        "function F(): set<int>",
+        "predicate P()",
+        "iterator I()",
+    ],
+)
+@pytest.mark.parametrize("lead", ["K();", "K(); K();", "a.K(1);", "K<int>();"])
+@pytest.mark.parametrize("display", ["{1}", "{}", "{1} + {2}"])
+@pytest.mark.parametrize("clause", ["decreases", "requires", "ensures"])
+def test_display_after_a_final_statement_expression_is_not_a_body(
+    header: str, lead: str, display: str, clause: str
+) -> None:
+    source = f"{HELPERS}{header}\n  ensures false\n  {clause} {lead} {display}\n"
+    line = HELPERS.count("\n") + 1
+    assert findings(source) == [("dafny-bodyless-proof", line)]
+    assert findings(source + "lemma G() { }\n") == [("dafny-bodyless-proof", line)]
+    # With a body after the display the declaration is complete.
+    assert findings(source + "{ }\n") == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "lemma L()\n  ensures var s := set i: int | 0 <= i < 3; s == {0,1,2}\n{}\n",
+        "lemma L()\n  ensures var s := iset i | i > 0; var t := set j | j in s; t == {}\n{}\n",
+        "lemma L()\n  ensures assert {} == set i | 0 < i < 0; true\n{}\n",
+        "lemma L() {\n  forall i, j ensures i + j == j + i {}\n}\n",
+        "lemma L() {\n  forall i, j\n    ensures i + j == j + i\n  { }\n}\n",
+        "lemma L() {\n  forall i: int, j {}\n}\n",
+        "lemma L() {\n  forall (i, j) ensures i + j == j + i {}\n}\n",
+        "lemma L()\n  ensures forall i, j :: i + j == j + i\n{}\n",
+        "lemma L()\n  ensures exists i, j :: i + j == j + i\n{}\n",
+        "lemma L()\n  ensures if y :| y > 0 then true else true\n{ }\n",
+        "lemma L()\n  ensures if y: int, z :| y > z then true else true\n{ }\n",
+        "function F(x: int): int\n  requires if z :| z > 0 then true else true\n"
+        "  ensures F(x) == 1\n{ 1 }\n",
+        "lemma L()\n  ensures var f := z requires z > 0 => z; f(1) == 1\n{ }\n",
+        "lemma L()\n  ensures var f := z reads {} => z; f(1) == 1\n{ }\n",
+        "lemma L()\n  ensures var f := z requires z > 0 reads {} => {z}; f(1) == {1}\n{ }\n",
+        "lemma L(a: bv8, b: bv8)\n  ensures if a | b == 0 then a == 0 else true\n{ }\n",
+        # Found by the grammar fuzz test: a literal is not a lambda parameter.
+        "predicate P(c: C)\n  ensures false\n  reads z => c, c\n{ true }\n",
+        "predicate P(c: C)\n  requires this\n  reads (z) => c\n{ true }\n",
+        "function F(c: C): int\n  requires true\n  reads z reads c => {c}\n{ 1 }\n",
+        "lemma L(a: bv8)\n  ensures forall b: bv8 | if a | b == 0 then true else false :: true\n{ }\n",
+    ],
+)
+def test_round_seven_forms_are_clean(source: str) -> None:
+    assert findings(source) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("lemma L() {\n  forall i, j\n    ensures false\n}\n", [("dafny-bodyless-forall", 2)]),
+        ("lemma L() {\n  forall i, j ensures false;\n}\n", [("dafny-bodyless-forall", 2)]),
+        (
+            "lemma L()\n  ensures false\n  requires var s := set i: int | 0 <= i < 3; s == {}\n",
+            [("dafny-bodyless-proof", 1)],
+        ),
+        (
+            "lemma L()\n  ensures false\n  requires if y :| y > 0 then true else true\n",
+            [("dafny-bodyless-proof", 1)],
+        ),
+        (
+            "lemma L()\n  ensures false\n  requires var f := z requires z > 0 => z; f(1) == 1\n",
+            [("dafny-bodyless-proof", 1)],
+        ),
+    ],
+)
+def test_round_seven_forms_without_a_body(source: str, expected: list[tuple[str, int]]) -> None:
+    assert findings(source) == expected

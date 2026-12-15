@@ -49,8 +49,10 @@ Intentional fail-closed choices where token-level analysis is ambiguous:
   expressions there: ``(K(); P(x))``. Inside brackets, after ``var``,
   ``assert``, ``assume``, ``expect``, ``reveal`` and ``calc``, and before the
   ``else`` of an ``if`` the grammar itself decides.
-* ``requires`` and ``reads`` directly after a parenthesized operand are lambda
-  specifications if an ``=>`` follows them, and header clauses otherwise.
+* ``requires`` and ``reads`` directly after a parenthesized operand or a single
+  name are lambda specifications if an ``=>`` follows them, and header clauses
+  otherwise. A reserved word (``true``, ``false``, ``null``, ``this``, ...) is
+  never such a lambda parameter.
 * ``...`` stands for an inherited signature after a declaration name and for an
   inherited guard directly after ``while``. Anywhere else it is an operand, and
   a brace directly after it is never accepted as a body.
@@ -92,6 +94,8 @@ class Token:
     text: str
     line: int
     offset: int = -1
+    # Inside a balanced `(...)` or `[...]`, where no declaration can start.
+    nested: bool = False
 
 
 # A prime belongs to an identifier only after its first character. Consume exactly
@@ -189,6 +193,19 @@ def _pairs(tokens: list[Token]) -> dict[int, int]:
         elif stack and token.text == _CLOSE[tokens[stack[-1]].text]:
             pairs[stack.pop()] = i
     return pairs
+
+
+def _nest(tokens: list[Token], pairs: dict[int, int]) -> list[Token]:
+    """Mark every token that lies inside a balanced `(...)` or `[...]`."""
+    marked: list[Token] = []
+    closers: list[int] = []
+    for i, t in enumerate(tokens):
+        while closers and i >= closers[-1]:
+            closers.pop()
+        marked.append(Token(t.kind, t.text, t.line, t.offset, True) if closers else t)
+        if t.text in {"(", "["} and i in pairs:
+            closers.append(pairs[i])
+    return marked
 
 
 _ATTRIBUTES = {
@@ -424,10 +441,11 @@ def _type_parameters_end(tokens: list[Token], pairs: dict[int, int], i: int) -> 
 def _starts_declaration(tokens: list[Token], i: int) -> bool:
     """Whether the token at `i` can begin a declaration.
 
-    A member name cannot, and neither can a word directly after `(` or `,`:
-    a modifier inside a parameter list (`(ghost g: int)`) is not a declaration.
+    A member name cannot, and neither can any word inside parentheses or
+    square brackets: the `ghost` of a parameter (`(ghost g: int)`) or of a
+    result (`returns (ghost r: int)`) is not a declaration.
     """
-    if _at(tokens, i - 1) in {".", "(", ","}:
+    if not 0 <= i < len(tokens) or tokens[i].nested or _at(tokens, i - 1) == ".":
         return False
     word = _at(tokens, i)
     return word in _DECLARATION_START or _at(tokens, i + 1) in _CONTEXTUAL.get(word, ())
@@ -736,6 +754,7 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
         hits.append((raw.pop().line, Rule.MALFORMED))
     tokens = _operators(_attributes(raw, hits))
     pairs = _pairs(tokens)
+    tokens = _nest(tokens, pairs)
     parser = _expr.Parser(tokens, pairs)
     modules: list[tuple[int, str, bool]] = []
     trait_bodies: set[int] = set()

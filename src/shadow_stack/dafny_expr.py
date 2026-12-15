@@ -17,7 +17,8 @@ Three context flags mirror the flags of the reference grammar:
   ``var`` and the condition of an ``assert``. A range that ends such an
   expression (``var s := set i | P(i); s``) therefore stops at the ``;``.
 * ``bar``: ``|`` is a bitwise operator. It is cleared inside a cardinality and
-  in the range of a quantifier or comprehension, and set again inside brackets.
+  in the range of a quantifier or comprehension, and set again inside brackets
+  and in the condition and the ``then`` arm of an ``if``.
 * ``lam``: a lambda may start here. It is cleared in the ``requires`` and
   ``reads`` specifications of a lambda, and set again inside brackets.
 
@@ -95,6 +96,8 @@ _SEPARATORS = {"(": {",", ":="}, "[": {",", ":=", "..", ":"}, "{": {",", ":="}}
 # Reserved words that never start an operand. The words that do are handled
 # before this set is consulted.
 _NOT_OPERANDS = TERMINATING_KEYWORDS | {"new", "then", "else"}
+# Reserved words that are operands but can never be bound as a variable.
+_NOT_VARIABLES = {"true", "false", "null", "this", "old", "fresh", "unchanged", "allocated"}
 
 
 class Parser:
@@ -188,7 +191,8 @@ class Parser:
             return i + 1
         if word == "if":
             guard = self.binding_guard(i + 1)
-            arm = ctx._replace(semi=True, lam=True, terminated=False)
+            # `then` and `else` delimit the condition and the first arm.
+            arm = ctx._replace(semi=True, bar=True, lam=True, terminated=False)
             j = self.expression(guard or i + 1, arm)
             j = self.expect(j, "then")
             j = self.expression(j, arm)
@@ -225,7 +229,7 @@ class Parser:
             self.fail(i, "expected an operand")
         if ctx.lam and self.at(i + 1) == "=>":
             return self.expression(i + 2, ctx)
-        if ctx.lam and self.at(i + 1) in _LAMBDA_AFTER_PARAMETERS:
+        if ctx.lam and word not in _NOT_VARIABLES and self.at(i + 1) in _LAMBDA_AFTER_PARAMETERS:
             try:
                 return self.lambda_tail(i + 1, ctx)
             except ParseError:
@@ -235,7 +239,7 @@ class Parser:
     def binding_guard(self, i: int) -> int | None:
         """Return the index after the `x, y: T :|` of a binding guard at `i`, if any."""
         while True:
-            if not self.is_identifier(i):
+            if not self.is_identifier(i) or self.at(i) in _NOT_VARIABLES:
                 return None
             i += 1
             if self.at(i) == ":":
