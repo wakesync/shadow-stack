@@ -1,5 +1,5 @@
 // covered_files: src/shadow_stack/doom_loop.py
-// last_checked_digest: 0e122d59ebb8c300a6565b2e3e0f1c99a575fbd161b2fc95920da20304c9e849
+// last_checked_digest: f8531fee4a185badaba67f47688e723383ff60bc8d1cf5262cff03e62d36e99b
 //
 // Formal model of the anti-doom-loop circuit breakers in DoomLoopGuard.record_attempt
 // and of cross-family reviewer rotation in select_next_reviewer_family.
@@ -7,7 +7,7 @@
 // Verify with:
 //   quint run --invariant=inv --max-samples=300 --max-steps=20 specs/doom_loop.qnt
 // Regenerate the replayed trace with:
-//   quint run --invariant=inv --max-samples=300 --max-steps=20 --seed=54 --mbt --out-itf=specs/traces/doom_loop.itf.json specs/doom_loop.qnt
+//   quint run --invariant=inv --max-samples=300 --max-steps=20 --seed=562 --mbt --out-itf=specs/traces/doom_loop.itf.json specs/doom_loop.qnt
 //
 // The transition relation mirrors the implementation (counters, breaker order,
 // least-recently-used reviewer choice). The invariants are stated over separate
@@ -15,15 +15,15 @@
 // restatements of the transition guards.
 
 //
-// KNOWN GAP (found while writing this model, reproduced by the replay adapter):
-// a non-passing receipt whose `gates` list names no failing gate yields no
-// failure signatures and an empty failing set, so neither the retry budget nor
-// the stagnation breaker can ever fire for it. Combined with an empty diff (or
-// a fresh diff each time) record_attempt returns CONTINUE without bound. The
-// gate runner emits exactly this shape for a run-level INFRA_FAIL. The model
-// keeps that behaviour (see `gates` in `step`) and the stagnation invariant is
-// stated only for non-empty failing sets, so the gap stays visible here rather
-// than being hidden by the model. `emptyFailureNeverEscalates` below pins it.
+// Run-level failures: a non-passing receipt whose `gates` list blames no gate
+// (the gate runner emits `gates: []` for a run-level INFRA_FAIL) is charged to
+// a synthetic failing target `__run__:<verdict>` with a signature built from
+// the run verdict and the receipt `error`. Every non-passing receipt therefore
+// has a non-empty failing set and at least one signature, so the retry-budget
+// and stagnation invariants below hold for ALL failures with no exemption.
+// An earlier revision of this model pinned the opposite behaviour as a known
+// gap; the implementation was hardened and the pinning invariant was removed
+// together with the non-empty guards on the stagnation invariant.
 
 module doom_loop {
   type Sig = (str, str)
@@ -35,6 +35,12 @@ module doom_loop {
 
   pure val GATES = Set("lint", "test")
   pure val ERRORS = Set("e1", "e2", "e3")
+  // Synthetic failing targets for receipts that fail as a whole run, one per
+  // run verdict. PASSED_NOT_OK is a receipt whose verdict claims a pass while
+  // `ok` is not true. NO_ERR models a run-level receipt that carries no `error`.
+  pure val RUN_MARKERS = Set("__run__:INFRA_FAIL", "__run__:FAILED", "__run__:PASSED_NOT_OK")
+  pure val NO_ERR = ""
+  pure val RUN_ERRORS = Set("e1", NO_ERR)
   pure val NO_DIFF = ""
   pure val DIFF_IDS = Set("d1", "d2", "d3", "d4")
   pure val NO_FAMILY = ""
@@ -45,7 +51,7 @@ module doom_loop {
     ["anthropic"]
   )
   pure val MISSING_KINDS = Set("absent", "not-json", "not-object", "no-targets")
-  pure val ALL_SIGS = tuples(GATES, ERRORS)
+  pure val ALL_SIGS = tuples(GATES, ERRORS).union(tuples(RUN_MARKERS, RUN_ERRORS))
   pure val ESCALATIONS = Set(
     "ESCALATE_RETRY_BUDGET",
     "ESCALATE_IDENTICAL_DIFF",
@@ -77,6 +83,7 @@ module doom_loop {
   var continuesPerDiff: str -> int
   var stagnantRun: int
   var recorded: int
+  var totalContinues: int
 
   pure def lastIndexOf(h: List[str], f: str): int =
     h.indices().fold(-1, (acc, i) => if (h[i] == f and i > acc) i else acc)
@@ -98,7 +105,7 @@ module doom_loop {
     if (h.length() == 0) NO_FAMILY else h[h.length() - 1]
 
   pure def isStagnant(atts: List[Attempt], failing: Set[str]): bool =
-    if (atts.length() < MAX_STAGNANT or failing.size() == 0) false
+    if (atts.length() < MAX_STAGNANT) false
     else atts.slice(atts.length() - MAX_STAGNANT, atts.length())
       .select(a => a.passed or a.failing != failing).length() == 0
 
@@ -140,10 +147,14 @@ module doom_loop {
       continuesPerDiff' = DIFF_IDS.mapBy(_ => 0),
       stagnantRun' = 0,
       recorded' = 0,
+      totalContinues' = 0,
     }
   }
 
   // A readable receipt was supplied: the attempt is recorded and breakers evaluated.
+  // `gates` is the failing target set the implementation must derive from the
+  // receipt: the failing gate entries, or one RUN_MARKERS member when the
+  // receipt blames no gate.
   action record(
     passed: bool,
     gates: Set[str],
@@ -193,6 +204,7 @@ module doom_loop {
         else continuesPerDiff,
       stagnantRun' = nextRun,
       recorded' = recorded + 1,
+      totalContinues' = if (continued) totalContinues + 1 else totalContinues,
     }
   }
 
@@ -221,21 +233,39 @@ module doom_loop {
       continuesPerDiff' = continuesPerDiff,
       stagnantRun' = stagnantRun,
       recorded' = recorded,
+      totalContinues' = totalContinues,
     }
   }
 
   action step: bool = {
     nondet roll = 0.to(11).oneOf()
     // The empty set is included on purpose: a non-passing receipt can carry no
-    // failing gate entries at all (see KNOWN GAP above).
-    nondet gates = GATES.powerset().oneOf()
+    // failing gate entries at all. It is then charged to a run-level marker.
+    // It is drawn through its own branch of `roll` so that simulation visits
+    // run-level failures often enough to reach their breakers.
+    nondet gates = GATES.powerset().exclude(Set(Set())).oneOf()
     nondet err = ERRORS.oneOf()
-    nondet diff = DIFF_IDS.union(Set(NO_DIFF)).oneOf()
+    nondet runMarker = RUN_MARKERS.oneOf()
+    nondet runErr = RUN_ERRORS.oneOf()
+    // Half of the attempts carry no diff, otherwise the identical-diff breaker
+    // masks the retry-budget and stagnation breakers in most sampled runs.
+    nondet someDiff = DIFF_IDS.oneOf()
+    nondet hasDiff = Set(true, false).oneOf()
+    val diff = if (hasDiff) someDiff else NO_DIFF
     nondet author = ALL_FAMILIES.union(Set(NO_FAMILY)).oneOf()
     nondet reviewer = ALL_FAMILIES.union(Set(NO_FAMILY)).oneOf()
     nondet kind = MISSING_KINDS.oneOf()
+    // An agent stuck in a loop tends to hit the same failing targets again.
+    // Half of the failures after a failure repeat its failing set (with a
+    // freely chosen error), so consecutive-failure runs are actually sampled.
+    nondet sticky = Set(true, false).oneOf()
+    val repeatRun = sticky and lastKind == "fail" and lastGates.subseteq(RUN_MARKERS)
+    val repeatGates = sticky and lastKind == "fail" and lastGates.subseteq(GATES)
     if (roll == 0) record(true, gates, err, diff, author, reviewer)
     else if (roll == 1) recordMissing(kind, diff, author, reviewer)
+    else if (repeatRun) record(false, lastGates, runErr, diff, author, reviewer)
+    else if (repeatGates) record(false, lastGates, err, diff, author, reviewer)
+    else if (roll <= 5) record(false, Set(runMarker), runErr, diff, author, reviewer)
     else record(false, gates, err, diff, author, reviewer)
   }
 
@@ -247,13 +277,21 @@ module doom_loop {
   // Identical-diff escalation: a failing diff continues fewer than MAX_IDENTICAL_DIFF times.
   val identicalDiffInv = DIFF_IDS.forall(d => continuesPerDiff.get(d) < MAX_IDENTICAL_DIFF)
 
-  // Stagnation: MAX_STAGNANT consecutive failures on one non-empty gate set never
-  // continue. The non-empty guard is the KNOWN GAP documented above, not a
-  // convenience: dropping it makes this invariant fail against the real code.
+  // Stagnation: MAX_STAGNANT consecutive failures on one failing target set
+  // never continue. Stated for every failure, run-level ones included.
   val stagnationInv = and {
-    (lastDecision == "CONTINUE" and lastGates.size() > 0) implies stagnantRun < MAX_STAGNANT,
-    (lastKind == "fail" and lastGates.size() > 0 and stagnantRun >= MAX_STAGNANT)
-      implies ESCALATIONS.contains(lastDecision),
+    lastDecision == "CONTINUE" implies stagnantRun < MAX_STAGNANT,
+    (lastKind == "fail" and stagnantRun >= MAX_STAGNANT) implies ESCALATIONS.contains(lastDecision),
+  }
+
+  // No failure escapes the breakers: every recorded failure names at least one
+  // failing target, and every CONTINUE is charged to at least one signature
+  // budget. With retryCapInv this bounds the total number of CONTINUE
+  // decisions over any finite signature alphabet (ALL_SIGS in the model).
+  val noFreeContinueInv = and {
+    lastKind == "fail" implies lastGates.size() > 0,
+    totalContinues <= ALL_SIGS.fold(0, (acc, s) => acc + continuesPerSig.get(s)),
+    totalContinues <= MAX_RETRIES * ALL_SIGS.size(),
   }
 
   // Decisions are consistent with the observed outcome and fail closed.
@@ -288,13 +326,6 @@ module doom_loop {
     }
   }
 
-  // Pins the KNOWN GAP: a failure with no failing gates is only ever stopped by
-  // the identical-diff breaker. If the implementation is hardened this fails
-  // during replay and the model must be updated with it.
-  val emptyFailureNeverEscalates =
-    (lastKind == "fail" and lastGates.size() == 0)
-      implies (lastDecision == "CONTINUE" or lastDecision == "ESCALATE_IDENTICAL_DIFF")
-
   val inv = and {
     retryCapInv,
     identicalDiffInv,
@@ -302,6 +333,6 @@ module doom_loop {
     decisionInv,
     ledgerInv,
     reviewerInv,
-    emptyFailureNeverEscalates,
+    noFreeContinueInv,
   }
 }

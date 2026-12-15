@@ -28,8 +28,11 @@ from shadow_stack.config import (
 )
 from shadow_stack.doom_loop import (
     DoomLoopGuard,
+    LoopDecision,
     compute_diff_hash,
+    extract_failure_signatures,
     normalize_failure_signature,
+    run_level_failure_marker,
     select_next_reviewer_family,
 )
 from shadow_stack.hygiene import run_hygiene_check
@@ -383,6 +386,203 @@ def test_doom_loop_breakers_and_reviewer_rotation(tmp_path: Path) -> None:
         )
         == "openai"
     )
+
+
+def _run_level_receipt(tmp_path: Path, name: str, **fields: Any) -> Path:
+    payload: dict[str, Any] = {"verdict": "INFRA_FAIL", "ok": False, "expected_targets": []}
+    payload.update(fields)
+    path = tmp_path / name
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _loop_guard(tmp_path: Path) -> DoomLoopGuard:
+    cfg = DoomLoopConfig(
+        max_retries_per_signature=2,
+        max_identical_diff_count=2,
+        max_consecutive_same_test_fail=3,
+        reviewer_families=("anthropic", "openai", "google"),
+    )
+    return DoomLoopGuard(tmp_path / "loop", cfg)
+
+
+def test_doom_loop_run_level_failure_extraction_is_deterministic() -> None:
+    empty: dict[str, Any] = {
+        "verdict": "INFRA_FAIL",
+        "ok": False,
+        "error": "No gate targets configured or requested (fail-closed)",
+        "expected_targets": [],
+        "gates": [],
+    }
+    failing, sigs = extract_failure_signatures(empty)
+    assert failing == ("__run__:INFRA_FAIL",)
+    assert sigs == (
+        normalize_failure_signature(
+            "__run__:INFRA_FAIL", "No gate targets configured or requested (fail-closed)"
+        ),
+    )
+    assert extract_failure_signatures(dict(empty)) == (failing, sigs)
+
+    # No error text falls back to a fixed placeholder, never to an empty signature set.
+    for no_error in ({}, {"error": ""}, {"error": None}, {"error": "   "}):
+        bare: dict[str, Any] = {"verdict": "INFRA_FAIL", "ok": False, "gates": [], **no_error}
+        assert extract_failure_signatures(bare) == (
+            ("__run__:INFRA_FAIL",),
+            (normalize_failure_signature("__run__:INFRA_FAIL", "empty-gates"),),
+        )
+
+    # Volatile noise in the run-level error is normalized like any gate error.
+    noisy_a: dict[str, Any] = {
+        **empty,
+        "error": "self-check failed at /tmp/a1/r.json:12 2026-12-08T10:00:00Z",
+    }
+    noisy_b: dict[str, Any] = {
+        **empty,
+        "error": "self-check failed at /tmp/b2/r.json:99 2026-12-09T11:22:33Z",
+    }
+    assert extract_failure_signatures(noisy_a) == extract_failure_signatures(noisy_b)
+    # Distinct errors and distinct verdicts get distinct budgets.
+    assert extract_failure_signatures(noisy_a)[1] != sigs
+    failed_run: dict[str, Any] = {**empty, "verdict": "FAILED"}
+    assert extract_failure_signatures(failed_run)[0] == ("__run__:FAILED",)
+    assert extract_failure_signatures(failed_run)[1] != sigs
+
+    # Every shape of "nobody is blamed" is covered, not only `gates: []`.
+    all_passed: list[dict[str, Any]] = [
+        {"gate": "lint", "verdict": "PASSED", "ok": True, "commands": []}
+    ]
+    for gates_value in ("not-a-list", None, {"lint": "FAILED"}, ["junk", 3], all_passed):
+        shaped: dict[str, Any] = {**empty, "gates": gates_value}
+        assert extract_failure_signatures(shaped) == (failing, sigs), gates_value
+    no_gates_key = {k: v for k, v in empty.items() if k != "gates"}
+    assert extract_failure_signatures(no_gates_key) == (failing, sigs)
+
+    # Verdict and ok disagree: still non-passing, still attributed.
+    assert extract_failure_signatures({"verdict": "PASSED", "ok": False, "gates": []})[0] == (
+        "__run__:PASSED_NOT_OK",
+    )
+    assert extract_failure_signatures({"verdict": "PASSED", "ok": "true", "gates": []})[0] == (
+        "__run__:PASSED_NOT_OK",
+    )
+    assert extract_failure_signatures({"verdict": "INFRA_FAIL", "ok": True, "gates": []})[0] == (
+        "__run__:INFRA_FAIL",
+    )
+    # Missing, non-string, or hostile verdicts yield a bounded, safe marker.
+    assert run_level_failure_marker({}) == "__run__:UNKNOWN"
+    assert run_level_failure_marker({"verdict": 7}) == "__run__:UNKNOWN"
+    assert run_level_failure_marker({"verdict": "  "}) == "__run__:UNKNOWN"
+    hostile = run_level_failure_marker({"verdict": "A B/../c\n" + "x" * 200})
+    assert hostile.startswith("__run__:A_B_.._c_") and len(hostile) <= len("__run__:") + 40
+
+    # A genuinely passing receipt and a receipt with a real failing gate are unchanged.
+    assert extract_failure_signatures(
+        {"verdict": "PASSED", "ok": True, "expected_targets": ["lint"], "gates": all_passed}
+    ) == ((), ())
+    assert extract_failure_signatures({"verdict": "PASSED", "ok": True, "gates": []}) == ((), ())
+    real: dict[str, Any] = {
+        "verdict": "FAILED",
+        "ok": False,
+        "error": "run-level text must not add a second signature",
+        "gates": [{"gate": "test", "verdict": "FAILED", "error": "boom", "commands": []}],
+    }
+    assert extract_failure_signatures(real) == (
+        ("test",),
+        (normalize_failure_signature("test", "boom"),),
+    )
+
+
+def test_doom_loop_run_level_infra_fail_hits_retry_budget(tmp_path: Path) -> None:
+    guard = _loop_guard(tmp_path)
+    receipt = _run_level_receipt(
+        tmp_path, "empty.json", error="No gate targets configured or requested", gates=[]
+    )
+    decisions = [
+        guard.record_attempt(task_id="budget", receipt_path=receipt, diff_text=f"+try = {i}")
+        for i in range(1, 5)
+    ]
+    assert [d.decision for d in decisions] == [
+        "CONTINUE",
+        "CONTINUE",
+        "ESCALATE_RETRY_BUDGET",
+        "ESCALATE_RETRY_BUDGET",
+    ]
+    assert all(len(d.failure_signatures) == 1 for d in decisions)
+    assert decisions[2].should_escalate is True
+    assert decisions[2].failure_signatures[0].startswith("__run__:INFRA_FAIL:")
+    state = guard.load_state("budget")
+    assert state["signature_counts"] == {decisions[0].failure_signatures[0]: 4}
+    assert [a["failing_gates"] for a in state["attempts"]] == [["__run__:INFRA_FAIL"]] * 4
+
+    # Same behaviour with no diff at all (the shape that used to loop forever).
+    no_diff = [
+        guard.record_attempt(task_id="no-diff", receipt_path=receipt, diff_text="")
+        for _ in range(3)
+    ]
+    assert [d.decision for d in no_diff] == ["CONTINUE", "CONTINUE", "ESCALATE_RETRY_BUDGET"]
+
+
+def test_doom_loop_run_level_infra_fail_hits_stagnation(tmp_path: Path) -> None:
+    guard = _loop_guard(tmp_path)
+    # A different run-level error every time never exhausts one signature
+    # budget, so only the stagnation breaker can stop this loop.
+    decisions: list[LoopDecision] = []
+    for i in range(1, 4):
+        receipt = _run_level_receipt(tmp_path, f"r{i}.json", error=f"distinct cause {i}", gates=[])
+        decisions.append(guard.record_attempt(task_id="stag", receipt_path=receipt, diff_text=""))
+    assert [d.decision for d in decisions] == ["CONTINUE", "CONTINUE", "ESCALATE_STAGNANT_FAILURE"]
+    assert len({d.failure_signatures for d in decisions}) == 3
+    assert "__run__:INFRA_FAIL" in decisions[2].reason
+
+    # A change of run verdict is a change of failing set and restarts the run.
+    guard.reset("stag")
+    kinds = ["INFRA_FAIL", "INFRA_FAIL", "FAILED", "FAILED", "FAILED"]
+    mixed: list[LoopDecision] = []
+    for i, verdict in enumerate(kinds):
+        receipt = _run_level_receipt(
+            tmp_path, f"m{i}.json", verdict=verdict, error=f"cause {i}", gates=[]
+        )
+        mixed.append(guard.record_attempt(task_id="stag", receipt_path=receipt, diff_text=""))
+    assert [d.decision for d in mixed] == [
+        "CONTINUE",
+        "CONTINUE",
+        "CONTINUE",
+        "CONTINUE",
+        "ESCALATE_STAGNANT_FAILURE",
+    ]
+
+    # Passing receipts are unaffected and still complete.
+    ok = tmp_path / "ok.json"
+    ok.write_text(
+        json.dumps(
+            {
+                "verdict": "PASSED",
+                "ok": True,
+                "expected_targets": ["lint"],
+                "gates": [{"gate": "lint", "verdict": "PASSED", "ok": True, "commands": []}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    done = guard.record_attempt(task_id="stag", receipt_path=ok, diff_text="")
+    assert done.decision == "COMPLETE" and done.failure_signatures == ()
+
+
+def test_doom_loop_never_continues_forever_on_real_empty_run_receipt(tmp_path: Path) -> None:
+    # End to end: the gate runner's own run-level INFRA_FAIL receipt (no gates
+    # configured) must be stopped by the loop guard within the retry budget.
+    _write_toml(tmp_path, '[project]\nname = "empty"\n')
+    cfg = load_config(tmp_path)
+    guard = DoomLoopGuard(tmp_path / cfg.doom_loop.state_dir, cfg.doom_loop)
+    seen: list[str] = []
+    for _ in range(cfg.doom_loop.max_retries_per_signature + 1):
+        summary = run_gates(cfg, ["all"], use_cache=False)
+        assert summary.verdict == "INFRA_FAIL" and summary.gates == ()
+        decision = guard.record_attempt(
+            task_id="e2e", receipt_path=summary.receipt_path, diff_text=""
+        )
+        seen.append(decision.decision)
+    assert seen[-1] == "ESCALATE_RETRY_BUDGET"
+    assert set(seen[:-1]) == {"CONTINUE"}
 
 
 def test_replay_kills_mutant_and_catches_surviving_mutant(tmp_path: Path) -> None:
@@ -1587,7 +1787,7 @@ assert.equal(decode({"#bigint": "9007199254740993"}), 9007199254740993n);
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SPEC_ADAPTERS = (
-    ("tests/replay_doom_loop_adapter.py", "specs/traces/doom_loop.itf.json", 8),
+    ("tests/replay_doom_loop_adapter.py", "specs/traces/doom_loop.itf.json", 12),
     ("tests/replay_step_cache_adapter.py", "specs/traces/step_cache.itf.json", 8),
 )
 

@@ -2,6 +2,8 @@
 
 Stops autonomous software factories from burning tokens in ship/fix doom loops:
 1. Retry budget per normalized failure signature (ESCALATE_RETRY_BUDGET).
+   Every non-passing receipt has a signature, including run-level failures
+   that name no failing gate.
 2. Same-diff-twice detection across attempts (ESCALATE_IDENTICAL_DIFF).
 3. Stagnant failing target set across consecutive attempts (ESCALATE_STAGNANT_FAILURE).
 4. Cross-family reviewer rotation (never self-approve with the same family).
@@ -32,6 +34,10 @@ TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?")
 HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{6,}")
 LINE_NUM_RE = re.compile(r":\d+(?::\d+)?")
 TMP_PATH_RE = re.compile(r"/tmp/[A-Za-z0-9._/-]+")
+
+# Synthetic failing-target prefix for a non-passing receipt that blames no gate.
+RUN_LEVEL_GATE_PREFIX = "__run__"
+RUN_LEVEL_DEFAULT_ERROR = "empty-gates"
 
 
 @dataclass(frozen=True)
@@ -69,13 +75,32 @@ def compute_diff_hash(diff_text: str) -> str:
     return sha256_hex("\n".join(normalized_lines))
 
 
+def run_level_failure_marker(receipt: dict[str, Any]) -> str:
+    """Name the synthetic failing target for a receipt that fails as a whole run."""
+    raw_verdict = receipt.get("verdict")
+    label = raw_verdict.strip() if isinstance(raw_verdict, str) else ""
+    label = re.sub(r"[^A-Za-z0-9_.-]", "_", label)[:40] or "UNKNOWN"
+    if label == "PASSED":
+        # Verdict claims a pass but `ok` is not True: still a non-passing receipt.
+        label = "PASSED_NOT_OK"
+    return f"{RUN_LEVEL_GATE_PREFIX}:{label}"
+
+
 def extract_failure_signatures(receipt: dict[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Extract (failing_gate_names, normalized_failure_signatures) from a gate receipt."""
+    """Extract (failing_gate_names, normalized_failure_signatures) from a gate receipt.
+
+    A non-passing receipt always yields at least one failing name and one
+    signature. When no gate entry carries the blame (run-level INFRA_FAIL with
+    `gates: []`, a non-list `gates`, or a failed receipt self-check over passing
+    gates) a synthetic `__run__:<verdict>` target and a signature built from the
+    run verdict and the receipt `error` stand in, so the retry-budget and
+    stagnation breakers still apply.
+    """
     failing_gates: list[str] = []
     signatures: list[str] = []
     raw_gates = receipt.get("gates", [])
     if not isinstance(raw_gates, list):
-        return (), ()
+        raw_gates = []
 
     for raw_entry in cast(list[Any], raw_gates):
         if not isinstance(raw_entry, dict):
@@ -100,6 +125,13 @@ def extract_failure_signatures(receipt: dict[str, Any]) -> tuple[tuple[str, ...]
                         err_parts.append(stderr or stdout or f"rc={cmd.get('returncode')}")
         combined = " | ".join(err_parts) if err_parts else verdict
         signatures.append(normalize_failure_signature(gate_name, combined))
+
+    run_passed = receipt.get("ok") is True and receipt.get("verdict") == "PASSED"
+    if not failing_gates and not run_passed:
+        marker = run_level_failure_marker(receipt)
+        run_error = str(receipt.get("error") or "").strip() or RUN_LEVEL_DEFAULT_ERROR
+        failing_gates.append(marker)
+        signatures.append(normalize_failure_signature(marker, run_error))
 
     return tuple(sorted(set(failing_gates))), tuple(sorted(set(signatures)))
 

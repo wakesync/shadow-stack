@@ -8,7 +8,9 @@ persisted task state against the model after every step.
 
 Receipts carry volatile noise (timestamps, line numbers, temp paths, git index
 lines) that differs on every step, so signature and diff normalization are
-exercised rather than assumed.
+exercised rather than assumed. Run-level failures (a non-passing receipt that
+blames no gate) are materialized in several receipt shapes, all of which must
+land on the same synthetic `__run__:<verdict>` target and signature.
 
 With REPLAY_MUTANT=1 every mutant in MUTANTS is applied to the source of
 shadow_stack.doom_loop in memory and the trace must expose each one.
@@ -33,6 +35,13 @@ MAX_RETRIES = 2
 MAX_IDENTICAL_DIFF = 2
 MAX_STAGNANT = 3
 MODEL_GATES = ("lint", "test")
+RUN_MARKER_PREFIX = "__run__:"
+# Model run-level marker -> (top-level verdict, top-level ok) of the receipt.
+RUN_MARKER_RECEIPTS: dict[str, tuple[str, bool]] = {
+    "__run__:INFRA_FAIL": ("INFRA_FAIL", False),
+    "__run__:FAILED": ("FAILED", False),
+    "__run__:PASSED_NOT_OK": ("PASSED", False),
+}
 TASK_ID = "itf-doom-loop"
 
 REQUIRED_VARS = (
@@ -86,6 +95,54 @@ MUTANTS: tuple[Mutant, ...] = (
             (
                 "if len(attempts) >= n_stagnant and failing_gates:",
                 "if False and failing_gates:",
+                1,
+            ),
+        ),
+    ),
+    Mutant(
+        name="run-level-fallback-signature-dropped",
+        description="a receipt that blames no gate gets no failure signature (no retry budget)",
+        module=_MODULE,
+        replacements=(
+            (
+                "        signatures.append(normalize_failure_signature(marker, run_error))\n",
+                "",
+                1,
+            ),
+        ),
+    ),
+    Mutant(
+        name="run-level-failing-marker-dropped",
+        description="a receipt that blames no gate has an empty failing set (no stagnation)",
+        module=_MODULE,
+        replacements=(
+            (
+                "        failing_gates.append(marker)\n",
+                "",
+                1,
+            ),
+        ),
+    ),
+    Mutant(
+        name="run-level-signature-ignores-error",
+        description="distinct run-level errors share one retry budget",
+        module=_MODULE,
+        replacements=(
+            (
+                "signatures.append(normalize_failure_signature(marker, run_error))",
+                "signatures.append(normalize_failure_signature(marker, RUN_LEVEL_DEFAULT_ERROR))",
+                1,
+            ),
+        ),
+    ),
+    Mutant(
+        name="run-level-marker-ignores-verdict",
+        description="run-level failures with different verdicts share one failing target",
+        module=_MODULE,
+        replacements=(
+            (
+                '    return f"{RUN_LEVEL_GATE_PREFIX}:{label}"',
+                '    return f"{RUN_LEVEL_GATE_PREFIX}:INFRA_FAIL"',
                 1,
             ),
         ),
@@ -204,16 +261,8 @@ def _write_receipt(path: Path, state: dict[str, Any], idx: int) -> Path | None:
                 {"gate": g, "verdict": "PASSED", "ok": True, "commands": []} for g in MODEL_GATES
             ],
         }
-    elif not failing:
-        # Run-level failure with no per-gate entries, as the gate runner emits
-        # when no targets are configured or requested.
-        payload = {
-            "verdict": "INFRA_FAIL",
-            "ok": False,
-            "error": "No gate targets configured or requested (fail-closed)",
-            "expected_targets": [],
-            "gates": [],
-        }
+    elif any(name.startswith(RUN_MARKER_PREFIX) for name in failing):
+        payload = _run_level_payload(failing, str(state["lastErr"]), idx)
     else:
         bad_verdict = "FAILED" if idx % 2 == 0 else "INFRA_FAIL"
         gates: list[dict[str, Any]] = []
@@ -255,6 +304,38 @@ def _write_receipt(path: Path, state: dict[str, Any], idx: int) -> Path | None:
         }
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
+
+
+def _run_level_payload(failing: frozenset[str], err: str, idx: int) -> dict[str, Any]:
+    """Non-passing receipt in which no gate entry carries the blame.
+
+    The shape of `gates` rotates per step (empty list as the gate runner emits
+    for a run-level INFRA_FAIL, key absent, not a list, non-object entries,
+    every gate PASSED as after a failed receipt self-check). All of them must
+    be charged to the same run-level target and signature.
+    """
+    check(len(failing) == 1, f"state {idx}: run-level failure mixed with gates: {sorted(failing)}")
+    marker = next(iter(failing))
+    check(marker in RUN_MARKER_RECEIPTS, f"state {idx}: unknown run-level marker {marker!r}")
+    verdict, ok = RUN_MARKER_RECEIPTS[marker]
+    payload: dict[str, Any] = {"verdict": verdict, "ok": ok, "expected_targets": []}
+    if err:
+        payload["error"] = _error_text(err, idx)
+    elif idx % 2 == 0:
+        payload["error"] = ""
+    shape = idx % 5
+    if shape == 0:
+        payload["gates"] = []
+    elif shape == 1:
+        payload["gates"] = "not-a-list"
+    elif shape == 2:
+        payload["gates"] = ["not-an-object", 7]
+    elif shape == 3:
+        payload["expected_targets"] = list(MODEL_GATES)
+        payload["gates"] = [
+            {"gate": g, "verdict": "PASSED", "ok": True, "commands": []} for g in MODEL_GATES
+        ]
+    return payload
 
 
 def _learn(mapping: dict[Any, str], key: Any, observed: str, what: str, idx: int) -> None:
@@ -328,7 +409,8 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
 
             if kind == "fail":
                 failing = sorted(cast(frozenset[str], state["lastGates"]))
-                by_gate = {sig.split(":", 1)[0]: sig for sig in decision.failure_signatures}
+                check(bool(failing), f"state {idx}: model failure names no failing target")
+                by_gate = {sig.rsplit(":", 1)[0]: sig for sig in decision.failure_signatures}
                 check(
                     sorted(by_gate) == failing and len(by_gate) == len(decision.failure_signatures),
                     f"state {idx}: failure signatures {decision.failure_signatures} "
