@@ -246,7 +246,7 @@ class DoomLoopGuard:
 
         try:
             receipt: Any = json.loads(receipt_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return LoopDecision(
                 decision="ESCALATE_MISSING_RECEIPT",
                 should_escalate=True,

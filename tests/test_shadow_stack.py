@@ -1972,3 +1972,14 @@ def test_incomplete_passing_receipt_is_not_recorded(tmp_path: Path, reported: li
     decision = guard.record_attempt(task_id="bad", receipt_path=receipt, diff_text="")
     assert decision.decision == "ESCALATE_MISSING_RECEIPT"
     assert guard.load_state("bad")["attempts"] == []
+
+
+def test_invalid_utf8_preserves_existing_attempts(tmp_path: Path) -> None:
+    guard = _loop_guard(tmp_path)
+    receipt = _run_level_receipt(tmp_path, "run.json", gates=[])
+    guard.record_attempt(task_id="decode", receipt_path=receipt, diff_text="")
+    before = guard.load_state("decode")
+    receipt.write_bytes(b"\xff")
+    decision = guard.record_attempt(task_id="decode", receipt_path=receipt, diff_text="")
+    assert decision.decision == "ESCALATE_MISSING_RECEIPT"
+    assert guard.load_state("decode") == before
