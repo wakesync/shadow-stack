@@ -10,8 +10,9 @@ the header as unverified.
 Three context flags mirror the flags of the reference grammar:
 
 * ``semi``: a ``;`` continues a statement expression (``K(); e``). It is set
-  inside brackets and in the ``then`` arm of an ``if``, where the end of the
-  expression is delimited anyway, and is left to the caller at the top level.
+  inside brackets and in the condition and the ``then`` arm of an ``if``, where
+  the end of the expression is delimited anyway, and is left to the caller at
+  the top level.
 * ``bar``: ``|`` is a bitwise operator. It is cleared inside a cardinality and
   in the range of a quantifier or comprehension, and set again inside brackets.
 * ``lam``: a lambda may start here. It is cleared in the ``requires`` and
@@ -180,7 +181,7 @@ class Parser:
                 return i + 3
             return i + 1
         if word == "if":
-            j = self.expression(i + 1, ctx._replace(semi=False, lam=True))
+            j = self.expression(i + 1, ctx._replace(semi=True, lam=True))
             j = self.expect(j, "then")
             j = self.expression(j, ctx._replace(semi=True, lam=True))
             return self.expression(self.expect(j, "else"), ctx)

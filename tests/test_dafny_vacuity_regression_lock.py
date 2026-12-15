@@ -363,9 +363,36 @@ REPORTED: list[tuple[str, str, tuple[str, ...], Hits]] = [
         (),
         [],
     ),
+    # Round 6: lambda specifications are not header clauses.
+    (
+        "r6 lambda requires in an if arm under a let",
+        "lemma L() {\n"
+        "  forall i: int | if i == 0 then match i { case _ => true }\n"
+        "    else var f := (x: int) requires x >= 0 => x; f(1) == 1\n"
+        "    ensures false\n}\n",
+        (),
+        [("dafny-bodyless-forall", 2)],
+    ),
+    (
+        "r6 lambda reads in an if arm under a let",
+        "lemma L() {\n"
+        "  forall i: int | if i == 0 then match i { case _ => true }\n"
+        "    else var f := (x: int) reads {} => {x}; f(1) == {1}\n"
+        "    ensures false\n}\n",
+        (),
+        [("dafny-bodyless-forall", 2)],
+    ),
+    (
+        "r6 false positive: lambda requires in an if under a let",
+        "lemma L(b: bool)\n"
+        "  ensures var f := if b then (x: int) requires x >= 0 => x\n"
+        "                   else (x: int) => 0; f(1) >= 0\n{}\n",
+        (),
+        [],
+    ),
 ]
 # The number of entries when the lock was last extended. It never decreases.
-REPORTED_MINIMUM = 50
+REPORTED_MINIMUM = 53
 
 
 @pytest.mark.parametrize(
@@ -393,11 +420,11 @@ def test_reported_lock_only_grows() -> None:
     assert len(REPORTED) >= REPORTED_MINIMUM
     assert len({entry[0] for entry in REPORTED}) == len(REPORTED)
     assert len({entry[1:3] for entry in REPORTED}) == len(REPORTED)
-    for prefix in ["r1", "r2", "r3", "r4", "r5"]:
+    for prefix in ["r1", "r2", "r3", "r4", "r5", "r6"]:
         hits = [entry[3] for entry in REPORTED if entry[0].startswith(prefix)]
         # Every round holds a bypass. Rounds with a false positive hold it too.
         assert any(hits)
-    assert sum(not entry[3] for entry in REPORTED) >= 17
+    assert sum(not entry[3] for entry in REPORTED) >= 18
 
 
 # Frozen copy of the corpus. Every source built from these lists by the
@@ -1204,7 +1231,26 @@ SINGLE_NEGATIVES: list[tuple[str, tuple[str, ...], Hits]] = [
 ]
 SINGLE_NEGATIVES_COUNT = 97
 # Flagged sources added after the lock was written. Append only.
-LATER_NEGATIVES: list[tuple[str, tuple[str, ...], Hits]] = []
+LATER_NEGATIVES: list[tuple[str, tuple[str, ...], Hits]] = [
+    (
+        "lemma L() {\n"
+        "  forall i: int | if i == 0 then match i { case _ => true }\n"
+        "    else var f := (x: int) requires x >= 0 => x; f(1) == 1\n"
+        "    ensures false\n}\n",
+        (),
+        [("dafny-bodyless-forall", 2)],
+    ),
+    (
+        "lemma L() {\n"
+        "  forall i: int | if i == 0 then match i { case _ => true }\n"
+        "    else var f := (x: int) reads {} => {x}; f(1) == {1}\n"
+        "    ensures false\n}\n",
+        (),
+        [("dafny-bodyless-forall", 2)],
+    ),
+]
+# The number of later entries when the lock was last extended. It never decreases.
+LATER_NEGATIVES_MINIMUM = 2
 
 
 def _digest(cases: list[Case]) -> str:
@@ -1236,7 +1282,9 @@ def test_frozen_lock_only_grows() -> None:
     assert len(SINGLE_NEGATIVES) == SINGLE_NEGATIVES_COUNT
     assert sum(count for _build, count, _digest in FAMILIES.values()) == FROZEN_FAMILY_CASES
     # Every bypass in the reported lock is a frozen negative as well.
-    frozen = {(source, allowed) for source, allowed, _expected in SINGLE_NEGATIVES}
+    assert len(LATER_NEGATIVES) >= LATER_NEGATIVES_MINIMUM
+    negatives = SINGLE_NEGATIVES + LATER_NEGATIVES
+    frozen = {(source, allowed) for source, allowed, _expected in negatives}
     for name, source, allowed, expected in REPORTED:
         if any(rule.startswith("dafny-bodyless") for rule, _line in expected):
             assert (source, allowed) in frozen, name

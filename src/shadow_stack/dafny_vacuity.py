@@ -1,64 +1,54 @@
-"""Lexical Dafny policy checks, independent of solver availability.
+"""Dafny policy checks on tokens, independent of solver availability.
 
-Missing bodies are found by walking each declaration, loop and ``forall`` header
-with an operand/operator state machine instead of inspecting one previous token:
+Missing bodies are found by parsing each declaration, loop and ``forall``
+statement header: every clause keyword is followed by one expression, read by
+the recursive-descent parser in ``dafny_expr``. After the last clause the next
+token decides: ``{`` opens the body, the start of another declaration (or a
+``;`` after a statement) means that there is no body, and anything else is a
+parse failure.
 
-* A brace met while an operand is still expected (after any operator, ``|``,
-  ``,``, ``:=``, ``::``, ``in``, ``then``, ``else``, a clause keyword, a loop or
-  ``for`` header keyword, ...) is always an expression, never a body.
-* ``<`` and ``>`` are brackets only while a type is being parsed: after ``:``,
-  ``is`` and ``as``, and in the type parameters that follow a declaration name.
-  Everywhere else they are relational operators.
-* ``|`` opens a cardinality where an operand is expected. After an operand it is
-  the range bar of the innermost binder, else closes the open cardinality, else
-  is a binary operator.
-* ``::`` is consumed by the innermost open quantifier or comprehension, so a
-  ``forall`` is an expression only when a ``::`` reaches its own binder.
+Fail-closed parse policy: a header that does not parse is never resumed by
+guessing. A loop, a ``forall`` statement, a lemma or a ghost method whose header
+cannot be read is reported as missing its body, even when a body follows. Any
+other declaration with an unreadable header is reported when the word
+``ensures`` occurs anywhere before the next declaration keyword. Losing track
+never hides an obligation.
 
 Intentional fail-closed choices where token-level analysis is ambiguous:
 
-* Outside type contexts ``F<T> {`` is read as two comparisons, so the brace is an
-  expression. Parenthesize explicit type applications that end a clause.
+* Explicit type arguments in an expression are recognized only where ``(``,
+  ``.``, ``)``, ``]``, ``,``, ``;``, ``==`` or ``!=`` follows the ``>``.
+  ``F<T> {`` is read as two comparisons, so the brace is an expression.
+  Parenthesize explicit type applications that end a clause.
 * In comma-separated clauses (``decreases``, ``reads``, ``modifies``) the form
   ``e as T<A, B> {`` is read as comparisons. Scalar built-in types never take
   type arguments. Parenthesize the type test or conversion to disambiguate.
 * A ``forall`` at statement position (after ``{``, ``}``, ``;``, a label or a
-  case arrow inside a method-like body) is a statement even if a ``::`` appears
-  to reach its binder. Elsewhere only a ``::`` that reaches its own binder makes
-  it an expression.
-* ``{ case`` only opens a ``match`` or an alternative loop, never a proof body.
-* A brace that is followed by anything other than the end of its declaration is
-  an expression, and two adjacent operands end the construct being checked.
+  case arrow inside a method-like body) is a statement even if a ``::`` follows
+  its bound variables. Elsewhere a ``::`` there makes it an expression.
+* A brace after the last clause is the body only if it ends its declaration:
+  ``{ case`` and a brace that is followed by anything other than the next
+  declaration are reported.
 * ``static`` trait members are concrete and need bodies like any other member.
-* When a header scan stops at a token that cannot start the next declaration
-  (the scan lost track of the expression), any later ``ensures`` clause of the
-  same header still makes the declaration or ``forall`` statement reported, even
-  if a body follows. Losing track never hides an obligation.
 * A ``;`` after a clause (deprecated syntax) does not end a declaration header.
-* A ``;`` ends a statement or header only where the expression before it is
-  complete. It continues a statement expression (``K(); e``, ``assert p; e``,
-  ``var x := a; e``) while a ``var``, ``assert``, ``assume``, ``expect`` or
-  ``reveal`` is open and while an ``if`` still awaits its ``else``. Otherwise:
-  in a declaration clause it continues unless a clause, a body or the next
-  declaration follows. In a loop guard or the range of a ``forall`` statement
-  it continues after a call. In a clause of a loop or ``forall`` statement it
-  continues only before a token that cannot start a statement (a literal,
-  ``!``, ``-``, ``|``, ...), because the next statement could otherwise supply
-  a body. Parenthesize other statement expressions there: ``(K(); P(x))``.
-* An ``if`` that still awaits its ``else`` when a clause or a body brace is met
-  means the scan lost track, which is handled as above. A brace is classified
-  first, by the one rule that every scan shares: the block of a ``match``, a
-  display, a comprehension or a lambda body is consumed as an expression before
-  any open ``if`` or ``var`` is consulted, so it can never be taken for a body.
-* The fallback that follows a lost scan starts from the constructs that were
-  open where the scan stopped (``var``, ``if``, ``match``), never from nothing.
+* At the top level of a clause or guard a ``;`` continues a statement
+  expression (``K(); e``) as follows. In a declaration clause it continues
+  unless a clause, a body or the next declaration follows. In a loop guard or
+  the range of a ``forall`` statement it continues after a call. In a clause of
+  a loop or ``forall`` statement it continues only before a token that cannot
+  start a statement (a literal, ``!``, ``-``, ``|``, ...), because the next
+  statement could otherwise supply a body. Parenthesize other statement
+  expressions there: ``(K(); P(x))``. Inside brackets, after ``var``,
+  ``assert``, ``assume``, ``expect``, ``reveal`` and ``calc``, and before the
+  ``else`` of an ``if`` the grammar itself decides.
+* ``requires`` and ``reads`` directly after a parenthesized operand are lambda
+  specifications if an ``=>`` follows them, and header clauses otherwise.
 * ``...`` stands for an inherited signature after a declaration name and for an
-  inherited guard directly after ``while``. Anywhere else it is an operator, so
-  a brace after it is never a body.
+  inherited guard directly after ``while``. Anywhere else it is an operand, and
+  a brace directly after it is never accepted as a body.
 
-Only reserved words end a header scan, and only where a declaration can start:
-after a complete operand, outside any bracket and not as a member name after
-``.``. Words that Dafny reserves only in context (``least``, ``greatest``,
+Only reserved words end an expression, and never as a member name after ``.``.
+Words that Dafny reserves only in context (``least``, ``greatest``,
 ``replaceable``, ``to``, ``downto``, ...) are identifiers everywhere else.
 """
 
@@ -289,8 +279,6 @@ _NOT_TYPES = (
 _SCALAR_TYPE = re.compile(r"int|real|bool|char|nat|string|object\??|ORDINAL|bv[0-9]+")
 _ARROWS = {"->", "-->", "~>"}
 _LIST_CLAUSES = {"decreases", "reads", "modifies"}
-# The operator that may sit between `calc` and its block.
-_CALC_OPERATORS = {"==", "!=", "<", ">", "<=", ">=", "<==>", "==>", "<=="}
 # Tokens that start an expression and never a statement.
 _EXPRESSION_ONLY = {"true", "false", "null", "fresh", "unchanged", "allocated", "exists"} | {
     "!",
@@ -467,32 +455,6 @@ def _only_expression(tokens: list[Token], i: int) -> bool:
     return t.kind == "literal" or t.text[0].isdigit() or t.text in _EXPRESSION_ONLY
 
 
-def _expression_brace(
-    tokens: list[Token],
-    pairs: dict[int, int],
-    i: int,
-    operand: bool,
-    context: list[str],
-    declaration: bool,
-    alternative: bool = False,
-) -> bool:
-    """Whether the paired brace at `i` belongs to an expression, so is not a body.
-
-    The single decision shared by the header scan, its handling of open `if`
-    and `var` expressions and the lost-scan fallback. It reads the brace and
-    the innermost open construct only, never the open `if`/`var` expressions:
-    those are consulted only for a brace that this function calls a body.
-    """
-    if not operand:
-        # A display, a comprehension term, a lambda body or any other operand.
-        return True
-    if context and context[-1] == "match":
-        return True
-    if _at(tokens, i + 1) == "case" and not alternative:
-        return True
-    return declaration and not _ends_body(tokens, pairs[i] + 1)
-
-
 def _modifiers(tokens: list[Token], start: int) -> set[str]:
     i = start - 1
     # Legacy `function method` and `predicate method` are one declaration.
@@ -507,277 +469,204 @@ def _modifiers(tokens: list[Token], start: int) -> set[str]:
     return found
 
 
-def _body(
-    tokens: list[Token], pairs: dict[int, int], start: int, statement: bool = False
-) -> tuple[bool, int | None]:
+def _clauses(
+    parser: _expr.Parser, i: int, declaration: bool, guard: bool = False, calls: bool = True
+) -> tuple[int, bool, bool]:
+    """Parse the clauses at `i`, after an optional `;` continuation of a guard.
+
+    Returns the index after them, whether an `ensures` was read and whether a
+    `;` ended the statement. Raises `ParseError` where an expression is not
+    well formed.
+    """
+    tokens, pairs = parser.tokens, parser.pairs
+    ensures = False
+    clause = ""
+    while True:
+        context = _expr.Context(cautious=clause in _LIST_CLAUSES)
+        if not guard:
+            if _at(tokens, i) == "yield" and _at(tokens, i + 1) in _CLAUSES:
+                i += 1
+            clause = _at(tokens, i)
+            if clause not in _CLAUSES:
+                return i, ensures, False
+            ensures |= clause == "ensures"
+            context = _expr.Context(cautious=clause in _LIST_CLAUSES)
+            i += 1
+            if clause in {"requires", "ensures"} and _at(tokens, i + 1) == ":":
+                if not _is_name(tokens, i):
+                    raise _expr.ParseError(i, "expected a label")
+                i += 2
+            starred = _at(tokens, i) == "*" and clause in _LIST_CLAUSES
+            i = i + 1 if starred else parser.expression(i, context)
+        while True:
+            word = _at(tokens, i)
+            if word == "," and clause in _LIST_CLAUSES | {"invariant"}:
+                starred = _at(tokens, i + 1) == "*" and clause in _LIST_CLAUSES
+                i = i + 2 if starred else parser.expression(i + 1, context)
+                continue
+            if word != ";":
+                break
+            if declaration:
+                if _ends_clause(tokens, pairs, i + 1):
+                    # Deprecated clause terminator.
+                    i += 1
+                    break
+            elif not (
+                _only_expression(tokens, i + 1) or (guard and calls and _at(tokens, i - 1) == ")")
+            ):
+                if _at(tokens, i + 1) not in _CLAUSES:
+                    return i, ensures, True
+                i += 1
+                break
+            # A statement expression `S; e`, whose value is what follows.
+            i = parser.expression(i + 1, context)
+        guard = False
+
+
+def _declaration(parser: _expr.Parser, start: int) -> tuple[bool, int | None]:
+    tokens, pairs = parser.tokens, parser.pairs
+    kind = tokens[start].text
+    required = kind == "lemma" or (kind == "method" and "ghost" in _modifiers(tokens, start))
+    i = start + 1
+    if _is_name(tokens, i) or (
+        i < len(tokens)
+        and tokens[i].kind == "word"
+        and _at(tokens, i + 1) in {"(", "<", "[", "..."}
+    ):
+        i += 1
+    if _at(tokens, i) == "<":
+        i = _type_parameters_end(tokens, pairs, i) or i
+    signature = i
+    if _at(tokens, i) == "...":
+        # The signature inherited by a refinement.
+        i += 1
+    else:
+        while _at(tokens, i) in {"(", "["}:
+            i = parser.close(i) + 1
+        if _at(tokens, i) in {"returns", "yields"}:
+            i = parser.close(parser.expect(i + 1, "(") - 1) + 1
+        if _at(tokens, i) == ":":
+            end = _type_end(tokens, pairs, i + 1, False)
+            if end is None:
+                raise _expr.ParseError(i + 1, "expected a result type")
+            i = end
+    while True:
+        i, ensures, _ = _clauses(parser, i, True)
+        required |= ensures
+        if _at(tokens, i) != ";":
+            break
+        # A `;` after a signature or a clause does not end a declaration header.
+        i += 1
+    if _at(tokens, i) == "{":
+        end = parser.close(i)
+        placeholder = _at(tokens, i - 1) == "..." and i - 1 != signature
+        if placeholder or _at(tokens, i + 1) == "case" or not _ends_body(tokens, end + 1):
+            # Not a body that ends its declaration: the header was misread.
+            return True, i
+        return False, i
+    if _at(tokens, i) in {"", "}"} or _starts_declaration(tokens, i):
+        return required, None
+    raise _expr.ParseError(i, "expected a clause, a body or the next declaration")
+
+
+def _forall(parser: _expr.Parser, start: int, statement: bool) -> tuple[bool, int | None]:
+    tokens = parser.tokens
+    i = start + 1
+    ended = False
+    if _at(tokens, i) not in _CLAUSES | {"{"}:
+        if _at(tokens, i) == "(" and _at(tokens, parser.close(i) + 1) != "::":
+            # Parenthesized bound variables, as in older forall statements.
+            if parser.domain(i + 1) != parser.close(i):
+                raise _expr.ParseError(i, "expected bound variables")
+            i = parser.close(i) + 1
+        else:
+            i = parser.domain(i, semi=False)
+        term = _at(tokens, i) == "::"
+        if term:
+            if not statement:
+                return False, None
+            i = parser.expression(i + 1)
+        i, ensures, ended = _clauses(parser, i, False, guard=True, calls=not term)
+    else:
+        ensures = False
+    if not ended:
+        i, later, ended = _clauses(parser, i, False)
+        ensures |= later
+    if _at(tokens, i) == "{" and not ended:
+        parser.close(i)
+        return False, i
+    if ended or _at(tokens, i) in {"", "}"}:
+        return ensures, None
+    raise _expr.ParseError(i, "expected a clause, a body or ';'")
+
+
+def _loop(parser: _expr.Parser, start: int) -> tuple[bool, int | None]:
+    tokens = parser.tokens
+    i = start + 1
+    alternative = False
+    if tokens[start].text == "for":
+        if not _is_name(tokens, i):
+            raise _expr.ParseError(i, "expected a loop variable")
+        i += 1
+        if _at(tokens, i) == ":":
+            end = _type_end(tokens, parser.pairs, i + 1, False)
+            if end is None:
+                raise _expr.ParseError(i + 1, "expected a type")
+            i = end
+        i = parser.expression(parser.expect(i, ":="))
+        if _at(tokens, i) not in _FOR_RANGE:
+            raise _expr.ParseError(i, "expected 'to' or 'downto'")
+        i = i + 2 if _at(tokens, i + 1) == "*" else parser.expression(i + 1)
+        guard = True
+    elif _at(tokens, i) in {"...", "*"}:
+        # The guard inherited by a refinement, or a nondeterministic guard.
+        i += 1
+        guard = False
+    elif _at(tokens, i) in _CLAUSES | {"{"}:
+        alternative = True
+        guard = False
+    else:
+        i = parser.expression(i)
+        guard = True
+    ended = False
+    if guard:
+        i, _, ended = _clauses(parser, i, False, guard=True)
+    if not ended:
+        i, _, ended = _clauses(parser, i, False)
+    if _at(tokens, i) == "{" and not ended:
+        parser.close(i)
+        if alternative or _at(tokens, i + 1) != "case":
+            return False, i
+    return True, None
+
+
+def _body(parser: _expr.Parser, start: int, statement: bool = False) -> tuple[bool, int | None]:
     """Return whether a required body is missing, and the body brace if present.
 
-    `statement` marks a `forall` known to be at statement position. Both results
-    are set when the scan lost track before a brace that looks like the body.
+    `statement` marks a `forall` known to be at statement position. A header
+    that does not parse is reported as missing its body: the scan fails closed
+    and never guesses where an unreadable header ends.
     """
+    tokens = parser.tokens
     kind = tokens[start].text
-    declaration = kind in _PROOFS
-    required = kind in {"lemma", "while", "for"} or (
-        kind == "method" and "ghost" in _modifiers(tokens, start)
-    )
+    try:
+        if kind in _PROOFS:
+            return _declaration(parser, start)
+        if kind == "forall":
+            return _forall(parser, start, statement)
+        return _loop(parser, start)
+    except (_expr.ParseError, RecursionError):
+        if kind not in _PROOFS or kind == "lemma" or "ghost" in _modifiers(tokens, start):
+            return True, None
+    # A header that cannot be read and needs a body only if it has an `ensures`:
+    # report it if that word occurs anywhere before the next declaration.
     i = start + 1
-    alternative = kind == "while" and _at(tokens, i) in _CLAUSES | {"{"}
-    # True once a complete operand has been read, so that only an operator,
-    # a clause or the body can follow.
-    operand = False
-    # Open constructs: "own" (this forall), "binder", their "-range" forms once
-    # the range bar was read, "card" and "match".
-    context: list[str] = []
-    # Open expressions that a `;` does not end, innermost last: a "let" until
-    # its own `;`, an "if" until its `else`.
-    pending: list[str] = []
-    clause = ""
-    if declaration:
-        if _is_name(tokens, i):
-            i += 1
-        if _at(tokens, i) == "<":
-            i = _type_parameters_end(tokens, pairs, i) or i
-        operand = True
-    elif kind == "forall":
-        context.append("own")
-    elif alternative and _at(tokens, i + 1) == "case" and i in pairs:
-        return False, i
-    while i < len(tokens):
-        t = tokens[i]
-        word = t.text
-        if t.kind == "word" and _at(tokens, i - 1) == ".":
-            # A member name, whatever its spelling.
-            operand = True
-        elif word in _CLAUSES and "if" in pending:
-            # An `if` without its `else`: the scan lost track.
-            break
-        elif word in _CLAUSES:
-            clause = word
-            required |= word == "ensures"
-            operand = False
-            context.clear()
-            pending.clear()
-        elif word == "..." and (i == start + 1 if kind == "while" else declaration and not clause):
-            # The signature or guard inherited by a refinement.
-            operand = True
-        elif word == ";" and pending and pending[-1] == "let":
-            pending.pop()
-            operand = False
-        elif word == ";" and (
-            pending
-            or (declaration and clause and not _ends_clause(tokens, pairs, i + 1))
-            or (
-                _at(tokens, i - 1) == ")"
-                and not clause
-                and (kind == "while" or "own-range" in context)
-            )
-            or (not declaration and _only_expression(tokens, i + 1))
-        ):
-            # A statement expression `S; e`, whose value is what follows.
-            operand = False
-        elif word == ";" and (declaration or _at(tokens, i + 1) in _CLAUSES):
-            # Deprecated clause terminator: the header continues with another
-            # clause, its body or the next declaration.
-            operand = True
-            context.clear()
-            clause = ""
-        elif word in {";", "}", ")", "]"} or word in _TERMINATORS:
-            break
-        elif word == "ghost" and not operand and _at(tokens, i + 1) == "var":
-            # `ghost var x := e; rest` is the same let expression as `var`.
-            pass
-        elif word == "var" and not operand and (clause or not declaration):
-            pending.append("let")
-        elif operand and _starts_declaration(tokens, i):
-            break
-        elif (
-            word == "by"
-            and pending
-            and pending[-1] == "let"
-            and _at(tokens, i + 1) == "{"
-            and i + 1 in pairs
-        ):
-            # The proof block of an assert-by statement expression.
-            i = pairs[i + 1]
-            pending.pop()
-            operand = False
-        elif word in {"(", "["}:
-            if i not in pairs:
-                break
-            i = pairs[i]
-            operand = True
-        elif word == "{":
-            if i not in pairs:
-                break
-            if not _expression_brace(tokens, pairs, i, operand, context, declaration, alternative):
-                if "if" in pending:
-                    # A body inside an `if` without its `else`: the scan lost track.
-                    break
-                return False, i
-            if operand and context and context[-1] == "match":
-                context.pop()
-            i = pairs[i]
-            operand = True
-        elif word == "|":
-            if not operand:
-                context.append("card")
-            elif context and context[-1] in {"own", "binder"}:
-                context[-1] += "-range"
-                operand = False
-            else:
-                j = len(context) - 1
-                while j >= 0 and context[j] == "binder-range":
-                    j -= 1
-                if j >= 0 and context[j] == "card":
-                    # Comprehensions without a term end with the cardinality.
-                    del context[j:]
-                else:
-                    operand = False
-        elif word == "::":
-            j = len(context) - 1
-            while j >= 0 and context[j] in {"card", "match"}:
-                j -= 1
-            if j >= 0:
-                if context[j].startswith("own") and not statement:
-                    return False, None
-                del context[j:]
-            operand = False
-        elif word in {":", "is", "as"}:
-            cautious = word != ":" and clause in _LIST_CLAUSES
-            end = _type_end(tokens, pairs, i + 1, cautious) if operand else None
-            operand = end is not None
-            if end is not None:
-                i = end - 1
-        elif word == "*":
-            # A wildcard where an operand is expected, else multiplication.
-            operand = not operand
-        elif word in _INFIX:
-            if word == "case" and context and context[-1] == "match":
-                context.pop()
-            elif word == "else" and "if" in pending:
-                while pending.pop() != "if":
-                    pass
-            operand = False
-        elif word in _FOR_RANGE and kind == "for" and operand:
-            operand = False
-        elif word in _PREFIX:
-            if operand:
-                break
-            following = i + 1
-            if word in {"forall", "exists"} or (word in _BINDERS and _is_name(tokens, following)):
-                context.append("binder")
-            elif word == "match":
-                context.append("match")
-            elif word == "if":
-                pending.append("if")
-            elif word in _STATEMENT_EXPRESSIONS:
-                pending.append("let")
-            elif word == "calc":
-                # `calc [op] { steps }` is a statement: its value is what follows.
-                if _at(tokens, following) in _CALC_OPERATORS:
-                    following += 1
-                    if _at(tokens, following) == "#" and following + 1 in pairs:
-                        following = pairs[following + 1] + 1
-                if _at(tokens, following) == "{" and following in pairs:
-                    i = pairs[following]
-        elif word == ":-":
-            # `:- e; rest` is a statement expression unless it completes a binding.
-            if not operand:
-                pending.append("let")
-            operand = False
-        elif t.kind == "symbol":
-            operand = False
-        elif operand:
-            # Two adjacent operands: the next statement or declaration starts here.
-            break
-        else:
-            operand = True
+    while i < len(tokens) and tokens[i].text != "ensures":
+        let = _at(tokens, i) == "var" or _at(tokens, i + 1) == "var"
+        if _starts_declaration(tokens, i) and not let:
+            return False, None
         i += 1
-    if kind in {"while", "for"}:
-        return True, None
-    later, body = _lost_tail(tokens, pairs, i, declaration, statement, context, pending)
-    return required or later, body
-
-
-def _lost_tail(
-    tokens: list[Token],
-    pairs: dict[int, int],
-    i: int,
-    declaration: bool,
-    statement: bool,
-    context: list[str],
-    pending: list[str],
-) -> tuple[bool, int | None]:
-    """Look for an `ensures` and a body after a header scan stopped at `i`.
-
-    Stops at once where the header really ends, so this only reads further when
-    the scan stopped inside an expression it could not follow. A `;` that the
-    scan itself stopped at is final. Any later `;` that may continue a statement
-    expression is not an end. Reading too far can only report more, never less.
-
-    `context` and `pending` are the constructs the scan had open at `i`. They
-    are continued here, so an enclosing `var`, `if` or `match` is not forgotten.
-    Without operand tracking this is coarser than the scan and only ever keeps
-    more open: an `else` closes one `if` and leaves every `var` open.
-    """
-    ensures = False
-    body = None
-    if not declaration and _at(tokens, i) == ";":
-        return ensures, body
-    context = [entry for entry in context if entry == "match"]
-    pending = list(pending)
-    while i < len(tokens):
-        word = tokens[i].text
-        member = _at(tokens, i - 1) == "."
-        # A let expression is not the field declaration it resembles.
-        let = word == "var" or (word == "ghost" and _at(tokens, i + 1) == "var")
-        if word in {"}", ")", "]"} or (_starts_declaration(tokens, i) and not let):
-            break
-        if not declaration and (word in _TERMINATORS or (word == "::" and not statement)):
-            break
-        if word == ";":
-            if pending and pending[-1] == "let":
-                pending.pop()
-            elif not (
-                declaration
-                or pending
-                or _at(tokens, i - 1) == ")"
-                or _only_expression(tokens, i + 1)
-            ):
-                break
-        elif member:
-            pass
-        elif word == "var" or word in _STATEMENT_EXPRESSIONS:
-            pending.append("let")
-        elif word == "by" and pending and pending[-1] == "let" and _at(tokens, i + 1) == "{":
-            # The proof block of an assert-by statement expression, as in the scan.
-            if i + 1 not in pairs:
-                break
-            i = pairs[i + 1]
-            pending.pop()
-        elif word == "if" or (word == "then" and "if" not in pending):
-            # A `then` alone belongs to an `if` that the scan could not read.
-            pending.append("if")
-        elif word == "else" and "if" in pending:
-            del pending[len(pending) - 1 - pending[::-1].index("if")]
-        elif word == "match":
-            context.append("match")
-        elif word == "case" and context:
-            context.pop()
-        elif word == "ensures":
-            ensures = True
-        elif word in _CLOSE:
-            if i not in pairs:
-                break
-            if word == "{":
-                # The scan's own rule, with every brace taken to follow an operand.
-                if not _expression_brace(tokens, pairs, i, True, context, declaration):
-                    body = i if declaration else body
-                elif context:
-                    context.pop()
-            i = pairs[i]
-        i += 1
-    return ensures, body
+    return i < len(tokens), None
 
 
 def lex(text: str) -> list[Token]:
@@ -806,6 +695,7 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
         hits.append((raw.pop().line, Rule.MALFORMED))
     tokens = _operators(_attributes(raw, hits))
     pairs = _pairs(tokens)
+    parser = _expr.Parser(tokens, pairs)
     modules: list[tuple[int, str, bool]] = []
     trait_bodies: set[int] = set()
     # Declaration body brace -> whether it holds statements rather than an expression.
@@ -853,17 +743,17 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
         elif word == "decreases" and following == "*":
             hits.append((t.line, Rule.DECREASES_STAR))
         elif word in {"while", "for"}:
-            if _body(tokens, pairs, i)[0]:
+            if _body(parser, i)[0]:
                 hits.append((t.line, Rule.BODYLESS_LOOP))
         elif word == "forall":
             # Position decides: at the start of a statement in a method-like body
             # this is a forall statement whatever its range contains.
             enclosing = next((bodies[b] for b in reversed(braces) if b in bodies), False)
             statement = enclosing and _at(tokens, i - 1) in _STATEMENT_START
-            if _body(tokens, pairs, i, statement)[0]:
+            if _body(parser, i, statement)[0]:
                 hits.append((t.line, Rule.BODYLESS_FORALL))
         elif word in _PROOFS and not (word in {"function", "predicate"} and following == "method"):
-            missing, body = _body(tokens, pairs, i)
+            missing, body = _body(parser, i)
             if body is not None:
                 legacy = word == "method" and _at(tokens, i - 1) in {"function", "predicate"}
                 bodies[body] = word not in {"function", "predicate"} and not legacy
@@ -876,3 +766,8 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
             if missing and not abstract and not (modules and modules[-1][2]):
                 hits.append((t.line, Rule.BODYLESS))
     return [(rule, line) for line, rule in sorted(hits, key=lambda hit: hit[0])]
+
+
+# The parser reads this module's tokens and helpers, so it is bound last. Either
+# module can be imported first.
+import shadow_stack.dafny_expr as _expr  # noqa: E402
