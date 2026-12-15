@@ -1661,6 +1661,24 @@ def test_spec_replay_adapters_reject_tampered_traces(
         assert "replay mismatch" in result.stderr
 
 
+def test_step_cache_replay_rejects_out_of_workspace_trace_paths(tmp_path: Path) -> None:
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("untouched\n", encoding="utf-8")
+    original: Any = json.loads(
+        (_REPO_ROOT / "specs/traces/step_cache.itf.json").read_text(encoding="utf-8")
+    )
+
+    for bad_key in (str(sentinel), "../escape.py"):
+        data: Any = json.loads(json.dumps(original))
+        data["states"][0]["files"]["#map"].append([bad_key, "v1"])
+        bad_trace = tmp_path / "bad_paths.itf.json"
+        bad_trace.write_text(json.dumps(data), encoding="utf-8")
+        res = _run_adapter("tests/replay_step_cache_adapter.py", bad_trace, mutant=False)
+        assert res.returncode == 1, res.stdout + res.stderr
+        assert "replay mismatch" in res.stderr
+    assert sentinel.read_text(encoding="utf-8") == "untouched\n"
+
+
 def test_replay_mutant_mode_never_reports_a_kill_it_did_not_earn(tmp_path: Path) -> None:
     sys.path.insert(0, str(_REPO_ROOT / "tests"))
     try:

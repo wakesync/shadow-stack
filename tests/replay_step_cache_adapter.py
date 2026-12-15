@@ -36,6 +36,8 @@ from shadow_stack.config import GateSpec
 ABSENT = "ABSENT"
 NO_RUN = -1
 INPUT_PATHS = ("src/a.py", "src/b.py")
+UNWATCHED_PATHS = ("README.md",)
+ALLOWED_PATHS = frozenset((*INPUT_PATHS, *UNWATCHED_PATHS))
 GATE_NAMES = ("lint", "test")
 TOOLCHAIN = "replay-toolchain-1"
 
@@ -159,6 +161,10 @@ MUTANTS: tuple[Mutant, ...] = (
 
 def _apply_files(root: Path, files: dict[str, str]) -> None:
     """Make the real workspace match the model's path -> content map."""
+    check(
+        frozenset(files.keys()) == ALLOWED_PATHS,
+        f"trace file keys {sorted(files.keys())} do not match model paths {sorted(ALLOWED_PATHS)}",
+    )
     for rel, content in files.items():
         target = root / rel
         if content == ABSENT:
