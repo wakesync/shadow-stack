@@ -222,6 +222,12 @@ include_untracked = true
 
 Globs are anchored at the repository root: `*` and `?` stay within one path segment, `**` crosses directories, and a trailing `/` covers a whole directory. Matching is case-insensitive. Frozen-path matching is lexical, so freeze the real location of a file rather than an in-repo symlink alias to it. An intentional frozen edit is allowed for one run with `--allow-frozen <glob>`. In CI (`CI` or `GITHUB_ACTIONS` set) a clean checkout has nothing to compare against HEAD, so the guard requires a base: pass `--base` or export `SHADOW_STACK_PATCH_GUARD_BASE` with the trusted base commit, otherwise the run is an `INFRA_FAIL`. Outside CI the default stays working tree vs HEAD. Exit code is `0` only for a clean change set; violations and collection errors (not a git work tree, unknown base ref, unreadable diff) both exit `1`.
 
+### Dafny policy
+
+The vacuity gate checks Dafny tokens even without a local solver. It rejects `assume`, verification bypass attributes, replaceable modules and missing proof bodies. In `[vacuity]`, `dafny_allowed_abstract_modules = ["Contracts.API"]` exempts only missing bodies in the named abstract module, not nested modules or other rules. The default list is empty.
+
+Set `dafny_audit = true` to also run `dafny audit` on each matched file when the CLI is on `PATH`. A nonzero exit or a 30-second timeout fails the gate. This optional exit-status check does not interpret audit reports or replace proof verification.
+
 ## Dogfooding
 
 Shadow Stack runs its own gates on itself from commit 1:

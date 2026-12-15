@@ -118,6 +118,8 @@ class VacuityConfig:
     require_spec_headers: bool = True
     forbid_zero_tests: bool = True
     forbid_test_only: bool = True
+    dafny_allowed_abstract_modules: tuple[str, ...] = ()
+    dafny_audit: bool = False
 
 
 @dataclass(frozen=True)
@@ -438,7 +440,15 @@ def load_config(
     compile_denylist(hygiene.denylist)
 
     raw_vacuity = _as_table(raw.get("vacuity", {}), "[vacuity]")
+    dafny_audit = raw_vacuity.get("dafny_audit", False)
+    if not isinstance(dafny_audit, bool):
+        raise ConfigError("vacuity.dafny_audit must be a boolean")
     vacuity = VacuityConfig(
+        dafny_audit=dafny_audit,
+        dafny_allowed_abstract_modules=_as_str_tuple(
+            raw_vacuity.get("dafny_allowed_abstract_modules", []),
+            "vacuity.dafny_allowed_abstract_modules",
+        ),
         quint_globs=_as_str_tuple(
             raw_vacuity.get("quint_globs", list(VacuityConfig.quint_globs)),
             "vacuity.quint_globs",
