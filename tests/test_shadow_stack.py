@@ -2053,7 +2053,13 @@ _GUARD_CFG = PatchGuardConfig(
 )
 
 
-_BASE_ENV_NAMES = ("SHADOW_STACK_PATCH_GUARD_BASE", "GITHUB_BASE_SHA", "CI", "GITHUB_ACTIONS")
+_BASE_ENV_NAMES = (
+    "SHADOW_STACK_FROZEN_APPROVAL",
+    "SHADOW_STACK_PATCH_GUARD_BASE",
+    "GITHUB_BASE_SHA",
+    "CI",
+    "GITHUB_ACTIONS",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -3174,3 +3180,35 @@ def test_non_fast_forward_checks_removed_frozen_edit(tmp_path: Path) -> None:
     assert {f.rule for f in run_patch_guard(repo, _GUARD_CFG, base=before).findings} == {
         "frozen-path"
     }
+
+
+@pytest.mark.parametrize(
+    "weakening", ["frozen_paths = []", 'frozen_paths = ["**"]\nallow_frozen = ["**"]']
+)
+def test_trusted_policy_and_head_bound_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, weakening: str
+) -> None:
+    repo, base = _committed_frozen_edit_repo(tmp_path)
+    trusted = tmp_path / "trusted"
+    _git(repo, "worktree", "add", "--detach", str(trusted), base)
+    _write_toml(repo, "[patch_guard]\n" + weakening)
+    _git(repo, "commit", "-qam", "change candidate policy")
+    args = [
+        "--root",
+        str(repo),
+        "patch-guard",
+        "--base",
+        base,
+        "--policy-config",
+        str(trusted / "shadow-stack.toml"),
+    ]
+    assert cli_main(args) == 1
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    paths = ".github/workflows/ci.yml,specs/traces/t.itf.json"
+    for subset in (paths.split(",")[0], paths.upper(), "*", "../specs"):
+        monkeypatch.setenv("SHADOW_STACK_FROZEN_APPROVAL", head + ":" + subset)
+        assert cli_main(args) == 1
+    monkeypatch.setenv("SHADOW_STACK_FROZEN_APPROVAL", head + ":" + paths)
+    assert cli_main(args) == 0
+    _git(repo, "commit", "--allow-empty", "-qm", "advance head")
+    assert cli_main(args) == 1

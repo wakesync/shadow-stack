@@ -888,7 +888,7 @@ def _destinations(
 ) -> tuple[bool, set[str]]:
     """Expand each component before consuming the next, including parent steps."""
     results = {candidate}
-    pending = [([], _path_parts(candidate), 0)]
+    pending: list[tuple[list[str], list[str], int]] = [([], _path_parts(candidate), 0)]
     escaped = False
     branches = 0
     while pending:
@@ -938,6 +938,7 @@ def check_entries(
     entries: list[PatchEntry],
     *,
     allow_frozen: tuple[str, ...] = (),
+    approved: frozenset[str] = frozenset(),
 ) -> list[PatchGuardFinding]:
     """Apply every patch-guard rule to a change set and return typed findings."""
     real_root = Path(os.path.realpath(root))
@@ -1011,7 +1012,11 @@ def check_entries(
                 if structural is not None:
                     emit(candidate, *structural)
                 frozen_hit = _first_match(check_path, frozen)
-                if frozen_hit is not None and _first_match(check_path, allowed_frozen) is None:
+                if (
+                    frozen_hit is not None
+                    and check_path not in approved
+                    and _first_match(check_path, allowed_frozen) is None
+                ):
                     emit(
                         candidate,
                         "frozen-path",
@@ -1032,6 +1037,28 @@ def check_entries(
             )
 
     return findings
+
+
+def _approved_paths(root: Path) -> frozenset[str]:
+    value = os.environ.get("SHADOW_STACK_FROZEN_APPROVAL", "")
+    if not value:
+        return frozenset()
+    head, _, raw_paths = value.partition(":")
+    paths = raw_paths.split(",")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", head) or any(
+        _structural_rule(p)
+        or p != "/".join(_path_parts(p))
+        or any(c in p for c in "*?[]\\")
+        or not p.isprintable()
+        for p in paths
+    ):
+        raise PatchGuardError("Expected an exact commit and canonical literal approval paths")
+    if _git_ok(root, ["rev-parse", "--verify", "HEAD"]).decode().strip() != head.lower():
+        return frozenset()
+    # Uncommitted changes cannot be bound to this SHA.
+    if _git_ok(root, ["status", "--porcelain=v1", "--untracked-files=all"]):
+        return frozenset()
+    return frozenset(paths)
 
 
 def _env_base() -> str | None:
@@ -1066,6 +1093,7 @@ def run_patch_guard(
     yields PASSED.
     """
     resolved_root = root.resolve()
+    approved: frozenset[str] = frozenset()
     parse_findings: list[PatchGuardFinding] = []
     if diff_text is not None:
         source = diff_label
@@ -1088,6 +1116,7 @@ def run_patch_guard(
                 ),
             )
         try:
+            approved = _approved_paths(resolved_root)
             entries = collect_git_entries(
                 resolved_root, effective_base, include_untracked=cfg.include_untracked
             )
@@ -1098,7 +1127,7 @@ def run_patch_guard(
 
     findings = [
         *parse_findings,
-        *check_entries(resolved_root, cfg, entries, allow_frozen=allow_frozen),
+        *check_entries(resolved_root, cfg, entries, allow_frozen=allow_frozen, approved=approved),
     ]
     return PatchGuardReport(
         verdict="FAILED" if findings else "PASSED",

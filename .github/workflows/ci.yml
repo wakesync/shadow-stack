@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - name: Resolve trusted patch-guard base
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -46,12 +48,36 @@ jobs:
         run: |
           npm install --global @informalsystems/quint@0.33.1
           test "$(quint --version)" = 0.33.1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inspect candidate with the trusted checker before installing candidate code
+        env:
+          SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          base="$SHADOW_STACK_PATCH_GUARD_BASE"
+          checker="$RUNNER_TEMP/guard-checker"
+          if git cat-file -e "$base:src/shadow_stack/patch_guard.py"; then
+            git worktree add --detach "$checker" "$base"
+          elif [ "$PR_NUMBER" = 3 ]; then
+            git worktree add --detach "$checker" HEAD
+          else
+            echo '::error::No trusted patch guard available'
+            exit 1
+          fi
+          cd "$checker"
+          python -IBS -c 'import sys; sys.path.insert(0, "src"); from shadow_stack.cli import main; sys.exit(main())' \
+            --root "$GITHUB_WORKSPACE" patch-guard --base "$base" --policy-config "$checker/shadow-stack.toml"
       - uses: astral-sh/setup-uv@v5
       - name: Install Python and locked dev dependencies
         run: uv sync --locked
       - name: Doctor check
         run: uv run --locked shadow-stack doctor
       - name: Run all fail-closed gates
+        env:
+          SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
         run: uv run --locked shadow-stack gate all --no-cache
       - name: Verify emitted latest receipt
         run: uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json

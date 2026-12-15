@@ -223,7 +223,10 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
 def _cmd_patch_guard(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    cfg = load_config(root, Path(args.config) if args.config else None)
+    policy = args.policy_config or args.config
+    cfg = load_config(
+        root, Path(policy) if policy else None, require_patch_guard=bool(args.policy_config)
+    )
     if args.diff_file is not None and args.base is not None:
         print("patch-guard: INFRA_FAIL (--diff-file and --base are mutually exclusive)")
         return 1
@@ -437,6 +440,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="GLOB",
         help="Explicitly allow edits to a frozen path glob for this run (repeatable)",
+    )
+    p_pg.add_argument(
+        "--policy-config",
+        help="Load policy from this trusted config instead of the candidate config",
     )
     p_pg.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_pg.set_defaults(func=_cmd_patch_guard)

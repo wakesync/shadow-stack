@@ -65,3 +65,7 @@ uv run shadow-stack gate all
 See `AGENTS.md` for the agent mode router and `playbooks/PRIMITIVES-CATALOG.md` for the full catalog of deterministic primitives.
 
 Push checks compare the before and after trees directly, including force pushes. An unavailable before commit is an error. New branches compare against the merge base with the default branch; initial creation of the default branch has no trusted predecessor and fails closed.
+
+For enforcement, invoke the trusted base checkout's checker with `--root <candidate> patch-guard --base <base> --policy-config <trusted-config>`. CI does this before installing or executing candidate code. Only PR #3 may bootstrap a missing checker; inspect its complete head before authorizing it. Set the maintainer-controlled repository variable `SHADOW_STACK_FROZEN_APPROVAL` to `HEAD_SHA:path1,path2` for an intentional change. Paths are literal and case-sensitive. Approval applies only to a clean checkout of that exact commit, never to an arbitrary diff file.
+
+A workflow editable by a pull request cannot be its own trust anchor. Require an independently protected workflow or mandatory code-owner review for workflow, policy, and checker changes via repository rules. The local gates are diagnostics, not a replacement for that external enforcement.

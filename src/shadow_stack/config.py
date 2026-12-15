@@ -330,7 +330,9 @@ def resolve_execution_order(gates: dict[str, GateSpec], targets: list[str]) -> l
     return ordered
 
 
-def load_config(root: Path, config_path: Path | None = None) -> ShadowStackConfig:
+def load_config(
+    root: Path, config_path: Path | None = None, *, require_patch_guard: bool = False
+) -> ShadowStackConfig:
     """Load and strictly validate shadow-stack.toml from disk."""
     resolved_root = root.resolve()
     cfg_file = (
@@ -478,6 +480,8 @@ def load_config(root: Path, config_path: Path | None = None) -> ShadowStackConfi
         state_dir=str(raw_loop.get("state_dir", ".runs/doom-loop")),
     )
 
+    if require_patch_guard and "patch_guard" not in raw:
+        raise ConfigError("Trusted config does not contain [patch_guard]")
     raw_guard = _as_table(raw.get("patch_guard", {}), "[patch_guard]")
     unknown_guard_keys = sorted(set(raw_guard) - _PATCH_GUARD_KEYS)
     if unknown_guard_keys:
