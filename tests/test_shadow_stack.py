@@ -2282,6 +2282,9 @@ def test_patch_guard_binary_diffs_and_allowlist(tmp_path: Path) -> None:
     assert _rules(tmp_path, stat_only, allow_png) == {"binary-diff"}
     elsewhere = git_binary.replace("assets/logo.png", "src/logo.png")
     assert _rules(tmp_path, elsewhere, allow_png) == {"binary-diff"}
+    # The allowlist applies to the resolved path, not to a shorter spelling of it.
+    nested = "--- x/assets/logo.png\n+++ x/assets/logo.png\n@@ -1 +1 @@\n-a\n+b\0c\n"
+    assert _rules(tmp_path, nested, allow_png) == {"binary-diff"}
     # An allowed extension cannot be claimed through a traversal spelling.
     sneaky = git_binary.replace("assets/logo.png", "assets/../../logo.png")
     assert "path-traversal" in _rules(tmp_path, sneaky, allow_png)
@@ -2520,6 +2523,30 @@ def test_patch_guard_git_working_tree_and_base(tmp_path: Path) -> None:
     }
     (repo / "src" / "app.py").unlink()
     _git(repo, "checkout", "-q", "--", "src/app.py")
+
+    # Staged-then-reverted changes are invisible in the working tree but would still be
+    # committed, so the index is inspected too.
+    original = trace.read_text(encoding="utf-8")
+    trace.write_text('{"states": [{"staged": true}]}\n', encoding="utf-8")
+    _git(repo, "add", "specs/traces/t.itf.json")
+    trace.write_text(original, encoding="utf-8")
+    assert {(f.rule, f.path) for f in run_patch_guard(repo, _GUARD_CFG).findings} == {
+        ("frozen-path", "specs/traces/t.itf.json")
+    }
+    _git(repo, "reset", "-q", "--", "specs/traces/t.itf.json")
+    assert run_patch_guard(repo, _GUARD_CFG).verdict == "PASSED"
+    # Same for a staged escaping symlink and a staged binary that no longer exist on disk.
+    (repo / "ghost").symlink_to("../outside")
+    (repo / "ghost.bin").write_bytes(b"\x00\x01")
+    _git(repo, "add", "ghost", "ghost.bin")
+    (repo / "ghost").unlink()
+    (repo / "ghost.bin").unlink()
+    assert {(f.rule, f.path) for f in run_patch_guard(repo, _GUARD_CFG).findings} == {
+        ("symlink-escape", "ghost"),
+        ("binary-diff", "ghost.bin"),
+    }
+    _git(repo, "rm", "-q", "-f", "--cached", "ghost", "ghost.bin")
+    assert run_patch_guard(repo, _GUARD_CFG).verdict == "PASSED"
 
     # Typed entries are usable directly.
     entries = collect_git_entries(repo, None)

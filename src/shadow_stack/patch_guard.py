@@ -14,6 +14,10 @@ rejects:
 5. Edits to `frozen_paths` (verifier/oracle files), unless explicitly allowed.
 6. Diff text that cannot be parsed unambiguously (fail-closed).
 
+Unified diffs do not record their strip level, so every path is checked both
+as written and with one leading component removed (`-p0` and `-p1`). A diff
+meant for a deeper strip level must be re-rooted before it is inspected.
+
 Glob semantics are root-anchored: `*` and `?` never cross `/`, `**` crosses
 directories, and a trailing `/` freezes a whole directory. Frozen and allow
 matching is case-insensitive so case-folding filesystems cannot be used to
@@ -534,6 +538,47 @@ def _read_link(path: Path) -> str | None:
         return None
 
 
+def _read_blob_text(root: Path, sha: str) -> str | None:
+    """Read a staged symlink blob (its target). None when it cannot be read."""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha) or set(sha) == {"0"}:
+        return None
+    rc, out, _err = _git(root, ["cat-file", "blob", sha])
+    if rc != 0:
+        return None
+    return os.fsdecode(out)
+
+
+def _merge_entries(first: PatchEntry, second: PatchEntry) -> PatchEntry:
+    """Combine working-tree and index views of one path, keeping the stricter facts."""
+    if first.is_symlink and second.is_symlink and first.symlink_target != second.symlink_target:
+        # Two different targets: keep whichever one escapes, or fail closed on unreadable.
+        bad = next(
+            (
+                e
+                for e in (first, second)
+                if _symlink_target_escapes(e.path, e.symlink_target) is not None
+            ),
+            first,
+        )
+        return PatchEntry(
+            path=bad.path,
+            candidates=bad.candidates,
+            is_binary=first.is_binary or second.is_binary,
+            is_symlink=True,
+            symlink_target=bad.symlink_target,
+            deleted=False,
+        )
+    link = first if first.is_symlink else second
+    return PatchEntry(
+        path=first.path,
+        candidates=first.candidates,
+        is_binary=first.is_binary or second.is_binary,
+        is_symlink=first.is_symlink or second.is_symlink,
+        symlink_target=link.symlink_target,
+        deleted=first.deleted and second.deleted,
+    )
+
+
 def resolve_base_tree(root: Path, base: str | None) -> str:
     """Resolve the tree-ish the working tree is compared against.
 
@@ -577,55 +622,66 @@ def collect_git_entries(
     Raises PatchGuardError when git cannot produce a trustworthy change set.
     """
     tree = resolve_base_tree(root, base)
-    common = ["--no-renames", "--no-ext-diff", "--relative", "-z"]
-    raw_out = _git_ok(root, ["diff", "--raw", "--abbrev=40", *common, tree, "--"])
-    numstat_out = _git_ok(root, ["diff", "--numstat", *common, tree, "--"])
+    common = ["--no-renames", "--no-ext-diff", "--no-textconv", "--relative", "-z"]
 
-    binary_paths: set[str] = set()
-    for record in numstat_out.split(b"\0"):
-        if not record:
-            continue
-        fields = record.split(b"\t", 2)
-        if len(fields) != 3:
-            raise PatchGuardError("Unparseable git numstat record")
-        if fields[0] == b"-" and fields[1] == b"-":
-            binary_paths.add(os.fsdecode(fields[2]))
+    # Both views are inspected: tree vs working tree, and tree vs index. A change
+    # that is staged and then reverted on disk is invisible to the first view but
+    # would still be committed.
+    by_path: dict[str, PatchEntry] = {}
+    for staged in (False, True):
+        scope = ["--cached"] if staged else []
+        raw_out = _git_ok(root, ["diff", *scope, "--raw", "--abbrev=40", *common, tree, "--"])
+        numstat_out = _git_ok(root, ["diff", *scope, "--numstat", *common, tree, "--"])
 
-    entries: list[PatchEntry] = []
-    seen: set[str] = set()
-    tokens = raw_out.split(b"\0")
-    idx = 0
-    while idx < len(tokens):
-        meta = tokens[idx]
-        if not meta:
-            idx += 1
-            continue
-        fields = meta.split(b" ")
-        if not meta.startswith(b":") or len(fields) != 5 or idx + 1 >= len(tokens):
-            raise PatchGuardError("Unparseable git raw diff record")
-        new_mode = fields[1].decode("ascii", errors="replace")
-        status = fields[4].decode("ascii", errors="replace")
-        rel = os.fsdecode(tokens[idx + 1])
-        idx += 2
-        deleted = status.startswith("D")
-        full = root / rel
-        is_symlink = new_mode == SYMLINK_MODE and not deleted
-        # git's own binary verdict can be overridden by .gitattributes, so the
-        # working-tree content is always sniffed independently as well.
-        is_binary = not is_symlink and (
-            rel in binary_paths or (not deleted and _file_has_nul(full))
-        )
-        seen.add(rel)
-        entries.append(
-            PatchEntry(
+        binary_paths: set[str] = set()
+        for record in numstat_out.split(b"\0"):
+            if not record:
+                continue
+            fields = record.split(b"\t", 2)
+            if len(fields) != 3:
+                raise PatchGuardError("Unparseable git numstat record")
+            if fields[0] == b"-" and fields[1] == b"-":
+                binary_paths.add(os.fsdecode(fields[2]))
+
+        tokens = raw_out.split(b"\0")
+        idx = 0
+        while idx < len(tokens):
+            meta = tokens[idx]
+            if not meta:
+                idx += 1
+                continue
+            fields = meta.split(b" ")
+            if not meta.startswith(b":") or len(fields) != 5 or idx + 1 >= len(tokens):
+                raise PatchGuardError("Unparseable git raw diff record")
+            new_mode = fields[1].decode("ascii", errors="replace")
+            new_sha = fields[3].decode("ascii", errors="replace")
+            status = fields[4].decode("ascii", errors="replace")
+            rel = os.fsdecode(tokens[idx + 1])
+            idx += 2
+            deleted = status.startswith("D")
+            full = root / rel
+            is_symlink = new_mode == SYMLINK_MODE and not deleted
+            target: str | None = None
+            if is_symlink:
+                target = _read_blob_text(root, new_sha) if staged else _read_link(full)
+            # git's own binary verdict can be overridden by .gitattributes, so the
+            # working-tree content is always sniffed independently as well.
+            is_binary = not is_symlink and (
+                rel in binary_paths or (not deleted and not staged and _file_has_nul(full))
+            )
+            entry = PatchEntry(
                 path=rel,
                 candidates=(rel,),
                 is_binary=is_binary,
                 is_symlink=is_symlink,
-                symlink_target=_read_link(full) if is_symlink else None,
+                symlink_target=target,
                 deleted=deleted,
             )
-        )
+            previous = by_path.get(rel)
+            by_path[rel] = entry if previous is None else _merge_entries(previous, entry)
+
+    entries: list[PatchEntry] = list(by_path.values())
+    seen: set[str] = set(by_path)
 
     if include_untracked:
         others = _git_ok(root, ["ls-files", "--others", "--exclude-standard", "-z"])
@@ -750,7 +806,7 @@ def check_entries(
         if (
             entry.is_binary
             and cfg.forbid_binary
-            and not any(_first_match(c, allowed_binary) is not None for c in entry.candidates)
+            and _first_match(entry.path, allowed_binary) is None
         ):
             emit(
                 entry.path,
