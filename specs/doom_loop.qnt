@@ -264,7 +264,7 @@ module doom_loop {
     val repeatRun = sticky and lastKind == "fail" and lastGates.subseteq(RUN_MARKERS)
     val repeatGates = sticky and lastKind == "fail" and lastGates.subseteq(GATES)
     if (roll == 0) record(true, gates, err, diff, author, reviewer)
-    else if (roll == 1) recordMissing(kind, diff, author, reviewer)
+    else if (roll == 1) recordMissing(if (kind == "not-object" and diff == NO_DIFF) "claimed-pass" else kind, diff, author, reviewer)
     else if (repeatRun) record(false, lastGates, runErr, diff, author, reviewer)
     else if (repeatGates) record(false, lastGates, err, diff, author, reviewer)
     else if (roll <= 5) record(false, Set(runMarker), runErr, diff, author, reviewer)

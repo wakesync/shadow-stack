@@ -250,6 +250,18 @@ def _write_receipt(path: Path, state: dict[str, Any], idx: int) -> Path | None:
             path.write_text("{ this is not json", encoding="utf-8")
         elif missing_kind == "not-object":
             path.write_text(json.dumps(["PASSED"]), encoding="utf-8")
+        elif missing_kind == "claimed-pass":
+            path.write_text(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "verdict": "PASSED",
+                        "expected_targets": list(MODEL_GATES),
+                        "gates": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
         elif missing_kind == "no-targets":
             # A run-level failure without the required manifest.
             path.write_text(
@@ -412,6 +424,10 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                 modeled = {k: v for k, v in state[name].items() if v != 0}
                 check(modeled == counts, f"state {idx}: {name} differs")
 
+        check(
+            any(s["lastMissingKind"] == "claimed-pass" for s in states),
+            "trace lacks a claimed pass with missing evidence",
+        )
         witnesses(first, 0)
         for idx, state in enumerate(states[1:], start=1):
             kind = str(state["lastKind"])
