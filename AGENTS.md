@@ -29,7 +29,7 @@ Imports flow downward only:
 
 - `shadow_stack.config` (Layer 0: config schema, TOML parsing, canonical hashing)
 - `shadow_stack.cache` (Layer 1: SQLite step cache, read-set digesting)
-- `shadow_stack.hygiene`, `shadow_stack.vacuity`, `shadow_stack.spec_drift`, `shadow_stack.replay`, `shadow_stack.doom_loop` (Layer 1: deterministic checkers and state machines)
+- `shadow_stack.hygiene`, `shadow_stack.vacuity`, `shadow_stack.spec_drift`, `shadow_stack.replay`, `shadow_stack.doom_loop`, `shadow_stack.patch_guard` (Layer 1: deterministic checkers and state machines)
 - `shadow_stack.runner` (Layer 2: DAG gate execution, watched-tree tamper checks, receipt emission/verification)
 - `shadow_stack.scaffold` (Layer 2: `init` templates and `doctor` diagnostics)
 - `shadow_stack.cli` (Layer 3: thin CLI entrypoint; only module under `src/` allowed to call `print()`)

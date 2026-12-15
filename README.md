@@ -13,7 +13,8 @@ Shadow Stack combines formal verification, durable step caching, tamper-evident 
 5. **Spec-to-code drift detector (`shadow-stack drift`)**: Every formal spec declares `covered_files` and `last_checked_sha` (or `last_checked_digest`). When covered implementation files change, the gate flags the stale spec.
 6. **Model-to-code ITF trace replay + mutant gate (`shadow-stack replay`)**: Replays Quint ITF traces through per-language adapters and enforces `REPLAY_MUTANT=1` failure ("a check you have never seen fail proves nothing"), plus real production log-trace invariant checking.
 7. **Anti-doom-loop circuit breaker (`shadow-stack loop`)**: Enforces retry budgets per normalized failure signature, detects identical diffs submitted twice, escalates on stagnant failing target sets, rotates reviewer model families, and fails closed on missing receipts.
-8. **pstack-style playbooks (`playbooks/`)**: Short, mode-routed engineering playbooks plus a living `PRIMITIVES-CATALOG.md` that grows as new anti-slop primitives are proven.
+8. **Patch guard (`shadow-stack patch-guard`)**: Inspects the git working tree (optionally against `--base <ref>`) or a unified diff (`--diff-file`) and rejects path traversal, absolute paths, writes into `.git/`, symlinks escaping the repository root, binary content outside `allow_binary_globs`, and edits to configurable `frozen_paths` (recorded traces, test vectors, CI workflows) unless explicitly allowed with `--allow-frozen`. Unparseable diffs fail closed.
+9. **pstack-style playbooks (`playbooks/`)**: Short, mode-routed engineering playbooks plus a living `PRIMITIVES-CATALOG.md` that grows as new anti-slop primitives are proven.
 
 ## Quickstart
 
@@ -32,7 +33,23 @@ shadow-stack hygiene
 shadow-stack vacuity
 shadow-stack drift
 shadow-stack replay
+shadow-stack patch-guard                      # working tree vs HEAD
+shadow-stack patch-guard --base main          # working tree vs merge-base with main
+shadow-stack patch-guard --diff-file fix.diff # a unified diff before applying it
 ```
+
+### Patch guard configuration
+
+```toml
+[patch_guard]
+frozen_paths = ["specs/traces/**", "protocol/test_vectors.json", ".github/workflows/**"]
+allow_frozen = []            # globs exempted from frozen_paths
+allow_binary_globs = []      # e.g. ["docs/assets/**/*.png"]
+forbid_binary = true
+include_untracked = true
+```
+
+Globs are anchored at the repository root: `*` and `?` stay within one path segment, `**` crosses directories, and a trailing `/` covers a whole directory. Matching is case-insensitive. Frozen-path matching is lexical, so freeze the real location of a file rather than an in-repo symlink alias to it. An intentional frozen edit is allowed for one run with `--allow-frozen <glob>`. Exit code is `0` only for a clean change set; violations and collection errors (not a git work tree, unknown base ref, unreadable diff) both exit `1`.
 
 ## Dogfooding
 

@@ -20,6 +20,7 @@ from shadow_stack.config import (
     GateSpec,
     HygieneConfig,
     LogCheckerConfig,
+    PatchGuardConfig,
     ReplayAdapterConfig,
     ReplayConfig,
     SpecDriftConfig,
@@ -36,6 +37,15 @@ from shadow_stack.doom_loop import (
     select_next_reviewer_family,
 )
 from shadow_stack.hygiene import run_hygiene_check
+from shadow_stack.patch_guard import (
+    PatchEntry,
+    check_entries,
+    collect_git_entries,
+    glob_to_regex,
+    parse_unified_diff,
+    path_matches_any,
+    run_patch_guard,
+)
 from shadow_stack.replay import run_all_replays
 from shadow_stack.runner import run_gates, verify_receipt
 from shadow_stack.scaffold import (
@@ -2032,3 +2042,631 @@ def test_doom_loop_replay_rejects_corrupt_history(tmp_path: Path, field: str) ->
     path.write_text(json.dumps(data))
     result = _run_adapter(script, path, mutant=False)
     assert result.returncode == 1 and "replay mismatch" in result.stderr
+
+
+# --------------------------------------------------------------------------
+# Patch guard
+# --------------------------------------------------------------------------
+
+_GUARD_CFG = PatchGuardConfig(
+    frozen_paths=("specs/traces/**", ".github/workflows/**", "protocol/test_vectors.json"),
+)
+
+
+def _git(root: Path, *args: str) -> str:
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=guard",
+            "-c",
+            "user.email=guard@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _init_git_repo(root: Path) -> None:
+    _git(root, "init", "-q", "-b", "main")
+    (root / "src").mkdir()
+    (root / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "specs" / "traces").mkdir(parents=True)
+    (root / "specs" / "traces" / "t.itf.json").write_text('{"states": [{}]}\n', encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "init")
+
+
+def _rules(root: Path, diff_text: str, cfg: PatchGuardConfig = _GUARD_CFG) -> set[str]:
+    return {f.rule for f in run_patch_guard(root, cfg, diff_text=diff_text).findings}
+
+
+def _plain_diff(old: str, new: str) -> str:
+    return f"--- {old}\n+++ {new}\n@@ -1 +1 @@\n-a\n+b\n"
+
+
+def test_patch_guard_glob_semantics() -> None:
+    assert path_matches_any("specs/traces/a.itf.json", ("specs/traces/**",))
+    assert path_matches_any("specs/traces/deep/a.json", ("specs/traces/**",))
+    assert path_matches_any("specs/traces", ("specs/traces/**",))
+    assert path_matches_any("specs/traces/a.json", ("specs/traces/",))
+    assert not path_matches_any("specs/traces_other/a.json", ("specs/traces/**",))
+    assert not path_matches_any("xspecs/traces/a.json", ("specs/traces/**",))
+    # '*' never crosses a directory boundary; '**/' matches zero or more directories.
+    assert path_matches_any("a.png", ("*.png",))
+    assert not path_matches_any("docs/a.png", ("*.png",))
+    assert path_matches_any("a.png", ("**/*.png",))
+    assert path_matches_any("docs/img/a.png", ("**/*.png",))
+    assert not path_matches_any("ab.png", ("?.png",))
+    # Regex metacharacters in patterns are literal.
+    assert not path_matches_any("protocol/test_vectorsXjson", ("protocol/test_vectors.json",))
+    assert glob_to_regex("a/**/b").match("a/b") is not None
+    assert glob_to_regex("a/**/b").match("a/x/y/b") is not None
+    # Case-folded and separator/dot-normalized so spelling tricks cannot dodge a frozen path.
+    assert path_matches_any(".GitHub/Workflows/ci.yml", (".github/workflows/**",))
+    assert path_matches_any("./specs//traces/./a.json", ("specs/traces/**",))
+    assert path_matches_any("specs\\traces\\a.json", ("specs/traces/**",))
+    assert path_matches_any("src/../specs/traces/a.json", ("specs/traces/**",))
+
+
+def test_patch_guard_clean_diff_passes(tmp_path: Path) -> None:
+    diff = (
+        "diff --git a/src/app.py b/src/app.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1 +1,2 @@\n"
+        " x = 1\n"
+        "+y = 2\n"
+        "diff --git a/docs/new.md b/docs/new.md\n"
+        "new file mode 100644\n"
+        "index 0000000..3333333\n"
+        "--- /dev/null\n"
+        "+++ b/docs/new.md\n"
+        "@@ -0,0 +1 @@\n"
+        "+hello\n"
+    )
+    report = run_patch_guard(tmp_path, _GUARD_CFG, diff_text=diff)
+    assert report.verdict == "PASSED"
+    assert report.ok is True
+    assert report.files_checked == 2
+    assert report.findings == ()
+    # An empty diff is a clean (zero-file) change set.
+    empty = run_patch_guard(tmp_path, _GUARD_CFG, diff_text="")
+    assert empty.verdict == "PASSED" and empty.files_checked == 0
+
+
+def test_patch_guard_rejects_path_traversal_and_absolute_paths(tmp_path: Path) -> None:
+    assert "path-traversal" in _rules(tmp_path, _plain_diff("a/src/x.py", "b/../../etc/passwd"))
+    assert "path-traversal" in _rules(tmp_path, _plain_diff("a/src/x.py", "b/src/../../x.py"))
+    # Traversal hidden in the old name, a backslash spelling, and a -p0 style path.
+    assert "path-traversal" in _rules(tmp_path, _plain_diff("a/../x.py", "b/src/x.py"))
+    assert "path-traversal" in _rules(tmp_path, _plain_diff("a/src/x.py", "b/src\\..\\..\\x.py"))
+    assert "path-traversal" in _rules(tmp_path, _plain_diff("../x.py", "../x.py"))
+    assert "absolute-path" in _rules(tmp_path, _plain_diff("/etc/passwd", "/etc/passwd"))
+    assert "absolute-path" in _rules(tmp_path, _plain_diff("a/x", "C:\\Windows\\system.ini"))
+    # A path that is absolute once the diff prefix is stripped.
+    assert "absolute-path" in _rules(tmp_path, _plain_diff("a//etc/passwd", "b//etc/passwd"))
+
+    # git C-quoted paths are decoded before checking (octal-escaped "../").
+    quoted = (
+        'diff --git "a/\\056\\056/evil.py" "b/\\056\\056/evil.py"\n'
+        '--- "a/\\056\\056/evil.py"\n'
+        '+++ "b/\\056\\056/evil.py"\n'
+        "@@ -1 +1 @@\n-a\n+b\n"
+    )
+    assert "path-traversal" in _rules(tmp_path, quoted)
+
+    # The `diff --git` line is checked even when ---/+++ name an innocent file.
+    mismatch = (
+        "diff --git a/../outside.py b/../outside.py\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1 +1 @@\n-a\n+b\n"
+    )
+    assert "path-traversal" in _rules(tmp_path, mismatch)
+
+    # Rename destinations are checked.
+    rename = (
+        "diff --git a/src/app.py b/src/app.py\n"
+        "similarity index 100%\n"
+        "rename from src/app.py\n"
+        "rename to ../outside.py\n"
+    )
+    assert "path-traversal" in _rules(tmp_path, rename)
+
+    # Writes into git internals are rejected, including case and trailing-dot spellings.
+    assert "git-internal" in _rules(
+        tmp_path, _plain_diff("a/.git/hooks/pre-commit", "b/.git/hooks/pre-commit")
+    )
+    assert "git-internal" in _rules(tmp_path, _plain_diff("a/.GIT/config", "b/.GIT/config"))
+    assert "git-internal" in _rules(
+        tmp_path, _plain_diff("a/sub/.git./config", "b/sub/.git./config")
+    )
+    # ...but ordinary dotfiles that merely start with ".git" are fine.
+    assert _rules(tmp_path, _plain_diff("a/.gitignore", "b/.gitignore")) == set()
+    assert _rules(tmp_path, _plain_diff("a/.github/x.md", "b/.github/x.md")) == set()
+
+
+def test_patch_guard_hunk_bodies_cannot_spoof_or_hide_headers(tmp_path: Path) -> None:
+    # A removed line "-- a/../../x" renders as "--- a/../../x" inside a hunk and an added
+    # line "++ b/../../x" renders as "+++ b/../../x". They are content, not headers.
+    benign = (
+        "--- a/notes.md\n+++ b/notes.md\n@@ -1,2 +1,2 @@\n--- a/../../x\n+++ b/../../x\n keep\n"
+    )
+    report = run_patch_guard(tmp_path, _GUARD_CFG, diff_text=benign)
+    assert report.verdict == "PASSED"
+    assert report.files_checked == 1
+
+    # A real second file section after a complete hunk is still discovered.
+    hidden = (
+        "--- a/notes.md\n"
+        "+++ b/notes.md\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n"
+        "--- a/specs/traces/t.itf.json\n"
+        "+++ b/specs/traces/t.itf.json\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n"
+    )
+    hidden_report = run_patch_guard(tmp_path, _GUARD_CFG, diff_text=hidden)
+    assert hidden_report.files_checked == 2
+    assert {f.rule for f in hidden_report.findings} == {"frozen-path"}
+
+    # Hunk counts that lie about the body fail closed instead of swallowing headers.
+    lying = (
+        "--- a/notes.md\n"
+        "+++ b/notes.md\n"
+        "@@ -1,50 +1,50 @@\n"
+        "-a\n"
+        "+b\n"
+        "diff --git a/specs/traces/t.itf.json b/specs/traces/t.itf.json\n"
+        "--- a/specs/traces/t.itf.json\n"
+        "+++ b/specs/traces/t.itf.json\n"
+        "@@ -1 +1 @@\n"
+        "-a\n"
+        "+b\n"
+    )
+    assert {"malformed-diff", "frozen-path"} <= _rules(tmp_path, lying)
+
+
+def test_patch_guard_malformed_diffs_fail_closed(tmp_path: Path) -> None:
+    assert _rules(tmp_path, "this is not a diff at all\n") == {"malformed-diff"}
+    assert "malformed-diff" in _rules(tmp_path, "@@ -1 +1 @@\n-a\n+b\n")
+    assert "malformed-diff" in _rules(tmp_path, "--- a/x\n+++ b/x\n@@ garbage @@\n")
+    assert "malformed-diff" in _rules(tmp_path, "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n-a\n")
+    assert "malformed-diff" in _rules(tmp_path, "--- /dev/null\n+++ /dev/null\n")
+    # A `diff --git` header with no parseable names (ambiguous rename without extended headers).
+    assert "malformed-diff" in _rules(tmp_path, "diff --git a/one two b/three\n")
+    assert "malformed-diff" in _rules(tmp_path, 'diff --git "a/unterminated b/x\n')
+    assert "malformed-diff" in _rules(tmp_path, "*** a/x\n--- b/x\n***************\n")
+    assert "malformed-diff" in _rules(tmp_path, "Binary files a/x.bin and b/x.bin differ\n")
+    report = run_patch_guard(tmp_path, _GUARD_CFG, diff_text="garbage\n")
+    assert report.verdict == "FAILED" and report.ok is False
+
+
+def test_patch_guard_binary_diffs_and_allowlist(tmp_path: Path) -> None:
+    git_binary = (
+        "diff --git a/assets/logo.png b/assets/logo.png\n"
+        "new file mode 100644\n"
+        "index 0000000..89abcde\n"
+        "GIT binary patch\n"
+        "literal 4\n"
+        "LcmZQzU|?VZ\n"
+        "\n"
+    )
+    assert _rules(tmp_path, git_binary) == {"binary-diff"}
+
+    stat_only = (
+        "diff --git a/tool.bin b/tool.bin\n"
+        "index 1111111..2222222 100644\n"
+        "Binary files a/tool.bin and b/tool.bin differ\n"
+    )
+    assert _rules(tmp_path, stat_only) == {"binary-diff"}
+
+    # A NUL byte smuggled through a "text" hunk is still binary content.
+    nul_hunk = "--- a/data.txt\n+++ b/data.txt\n@@ -1 +1 @@\n-a\n+b\0c\n"
+    assert _rules(tmp_path, nul_hunk) == {"binary-diff"}
+
+    allow_png = PatchGuardConfig(allow_binary_globs=("assets/**/*.png",))
+    assert _rules(tmp_path, git_binary, allow_png) == set()
+    # The allowlist is anchored: a different directory or extension is still rejected.
+    assert _rules(tmp_path, stat_only, allow_png) == {"binary-diff"}
+    elsewhere = git_binary.replace("assets/logo.png", "src/logo.png")
+    assert _rules(tmp_path, elsewhere, allow_png) == {"binary-diff"}
+    # An allowed extension cannot be claimed through a traversal spelling.
+    sneaky = git_binary.replace("assets/logo.png", "assets/../../logo.png")
+    assert "path-traversal" in _rules(tmp_path, sneaky, allow_png)
+
+    assert _rules(tmp_path, git_binary, PatchGuardConfig(forbid_binary=False)) == set()
+    # Allowing a binary never waives the frozen-path rule.
+    frozen_bin = git_binary.replace("assets/logo.png", "specs/traces/blob.png")
+    cfg = PatchGuardConfig(frozen_paths=("specs/traces/**",), allow_binary_globs=("**/*.png",))
+    assert _rules(tmp_path, frozen_bin, cfg) == {"frozen-path"}
+
+
+def test_patch_guard_frozen_paths_violation_and_allowlist(tmp_path: Path) -> None:
+    edit = (
+        "diff --git a/specs/traces/t.itf.json b/specs/traces/t.itf.json\n"
+        "--- a/specs/traces/t.itf.json\n"
+        "+++ b/specs/traces/t.itf.json\n"
+        "@@ -1 +1 @@\n-a\n+b\n"
+    )
+    report = run_patch_guard(tmp_path, _GUARD_CFG, diff_text=edit)
+    assert report.verdict == "FAILED"
+    assert [f.rule for f in report.findings] == ["frozen-path"]
+    assert report.findings[0].path == "specs/traces/t.itf.json"
+    assert "specs/traces/**" in report.findings[0].message
+
+    # Deleting, creating, and renaming out of a frozen path are all edits.
+    delete = (
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "deleted file mode 100644\n"
+        "--- a/.github/workflows/ci.yml\n"
+        "+++ /dev/null\n"
+        "@@ -1 +0,0 @@\n-a\n"
+    )
+    assert _rules(tmp_path, delete) == {"frozen-path"}
+    create = "--- /dev/null\n+++ b/protocol/test_vectors.json\n@@ -0,0 +1 @@\n+{}\n"
+    assert _rules(tmp_path, create) == {"frozen-path"}
+    rename_out = (
+        "diff --git a/specs/traces/t.itf.json b/tmp/t.json\n"
+        "similarity index 100%\n"
+        "rename from specs/traces/t.itf.json\n"
+        "rename to tmp/t.json\n"
+    )
+    assert _rules(tmp_path, rename_out) == {"frozen-path"}
+    rename_in = rename_out.replace("rename to tmp/t.json", "rename to specs/traces/z.json").replace(
+        "rename from specs/traces/t.itf.json", "rename from tmp/a.json"
+    )
+    assert "frozen-path" in _rules(tmp_path, rename_in)
+    # Pure mode changes are edits too.
+    chmod = (
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "old mode 100644\nnew mode 100755\n"
+    )
+    assert _rules(tmp_path, chmod) == {"frozen-path"}
+    # Spelling tricks: case, dot segments, and -p0 paths without a/ b/ prefixes.
+    assert "frozen-path" in _rules(tmp_path, edit.replace("specs/traces", "SPECS/Traces"))
+    assert "frozen-path" in _rules(tmp_path, edit.replace("specs/traces", "specs/./traces"))
+    assert "frozen-path" in _rules(tmp_path, edit.replace("specs/traces", "src/../specs/traces"))
+    p0 = "--- specs/traces/t.itf.json\n+++ specs/traces/t.itf.json\n@@ -1 +1 @@\n-a\n+b\n"
+    assert _rules(tmp_path, p0) == {"frozen-path"}
+    # Sibling paths that only share a prefix are not frozen.
+    assert _rules(tmp_path, edit.replace("specs/traces/", "specs/traces_v2/")) == set()
+
+    # Explicit allow: per-run flag (exact or glob) and config allow_frozen.
+    exact = run_patch_guard(
+        tmp_path, _GUARD_CFG, diff_text=edit, allow_frozen=("specs/traces/t.itf.json",)
+    )
+    assert exact.verdict == "PASSED"
+    by_glob = run_patch_guard(tmp_path, _GUARD_CFG, diff_text=edit, allow_frozen=("specs/**",))
+    assert by_glob.verdict == "PASSED"
+    # Allowing one frozen path does not allow another.
+    other = run_patch_guard(
+        tmp_path, _GUARD_CFG, diff_text=delete, allow_frozen=("specs/traces/**",)
+    )
+    assert {f.rule for f in other.findings} == {"frozen-path"}
+    cfg_allow = PatchGuardConfig(
+        frozen_paths=("specs/traces/**",), allow_frozen=("specs/traces/t.itf.json",)
+    )
+    assert _rules(tmp_path, edit, cfg_allow) == set()
+    assert _rules(tmp_path, edit.replace("t.itf.json", "u.itf.json"), cfg_allow) == {"frozen-path"}
+    # allow_frozen never waives structural rules.
+    escape = run_patch_guard(
+        tmp_path, _GUARD_CFG, diff_text=_plain_diff("a/../x", "b/../x"), allow_frozen=("**",)
+    )
+    assert {f.rule for f in escape.findings} == {"path-traversal"}
+
+
+def test_patch_guard_symlink_escape_in_diff_and_on_disk(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("s\n", encoding="utf-8")
+
+    def link_diff(path: str, target: str) -> str:
+        return (
+            f"diff --git a/{path} b/{path}\n"
+            "new file mode 120000\n"
+            "index 0000000..1111111\n"
+            "--- /dev/null\n"
+            f"+++ b/{path}\n"
+            "@@ -0,0 +1 @@\n"
+            f"+{target}\n"
+            "\\ No newline at end of file\n"
+        )
+
+    cfg = PatchGuardConfig()
+    assert _rules(repo, link_diff("link", "../outside/secret.txt"), cfg) == {"symlink-escape"}
+    assert _rules(repo, link_diff("link", "/etc/passwd"), cfg) == {"symlink-escape"}
+    assert _rules(repo, link_diff("a/b/link", "../../../outside"), cfg) == {"symlink-escape"}
+    assert _rules(repo, link_diff("link", "src/../../outside"), cfg) == {"symlink-escape"}
+    # In-repo relative targets are fine, including ones that climb but stay inside.
+    assert _rules(repo, link_diff("link", "src/app.py"), cfg) == set()
+    assert _rules(repo, link_diff("a/b/link", "../../src/app.py"), cfg) == set()
+    # An existing file retargeted into a symlink via a mode change is also checked.
+    typechange = (
+        "diff --git a/cfg b/cfg\n"
+        "deleted file mode 100644\n"
+        "--- a/cfg\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+        "diff --git a/cfg b/cfg\n"
+        "new file mode 120000\n"
+        "--- /dev/null\n+++ b/cfg\n@@ -0,0 +1 @@\n+/etc/hosts\n"
+    )
+    assert "symlink-escape" in _rules(repo, typechange, cfg)
+    # A symlink section with no readable target fails closed.
+    no_target = "diff --git a/l b/l\nnew file mode 120000\nindex 0000000..1111111\n"
+    assert _rules(repo, no_target, cfg) == {"symlink-escape"}
+
+    # On-disk: a patch that writes *through* an existing symlinked directory escapes the root.
+    (repo / "vendor").symlink_to(outside, target_is_directory=True)
+    through = _plain_diff("a/vendor/secret.txt", "b/vendor/secret.txt")
+    assert _rules(repo, through, cfg) == {"symlink-escape"}
+    new_through = "--- /dev/null\n+++ b/vendor/deep/new.txt\n@@ -0,0 +1 @@\n+x\n"
+    assert _rules(repo, new_through, cfg) == {"symlink-escape"}
+    # A symlinked directory that stays inside the root is not an escape.
+    (repo / "real").mkdir()
+    (repo / "alias").symlink_to(repo / "real", target_is_directory=True)
+    assert _rules(repo, _plain_diff("a/alias/f.txt", "b/alias/f.txt"), cfg) == set()
+    # ...but it cannot be used to reach a frozen path under another name. This is the
+    # documented limit of lexical matching, so the alias itself must be frozen to matter;
+    # the escape rule above is what stops aliases that leave the repository.
+
+
+def test_patch_guard_git_working_tree_and_base(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _init_git_repo(repo)
+
+    clean = run_patch_guard(repo, _GUARD_CFG)
+    assert clean.verdict == "PASSED" and clean.files_checked == 0
+
+    (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (repo / "src" / "new.py").write_text("y = 1\n", encoding="utf-8")
+    ok = run_patch_guard(repo, _GUARD_CFG)
+    assert ok.verdict == "PASSED"
+    assert ok.source == "git:working-tree"
+    assert ok.files_checked == 2
+
+    # Tracked frozen edit (unstaged), then staged, then an untracked frozen file.
+    trace = repo / "specs" / "traces" / "t.itf.json"
+    trace.write_text('{"states": [{"tampered": true}]}\n', encoding="utf-8")
+    assert {(f.rule, f.path) for f in run_patch_guard(repo, _GUARD_CFG).findings} == {
+        ("frozen-path", "specs/traces/t.itf.json")
+    }
+    _git(repo, "add", "-A")
+    assert {f.rule for f in run_patch_guard(repo, _GUARD_CFG).findings} == {"frozen-path"}
+    allowed = run_patch_guard(repo, _GUARD_CFG, allow_frozen=("specs/traces/t.itf.json",))
+    assert allowed.verdict == "PASSED"
+    _git(repo, "commit", "-q", "-m", "wip")
+    assert run_patch_guard(repo, _GUARD_CFG).verdict == "PASSED"
+
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "ci.yml").write_text("on: push\n", encoding="utf-8")
+    untracked = run_patch_guard(repo, _GUARD_CFG)
+    assert {(f.rule, f.path) for f in untracked.findings} == {
+        ("frozen-path", ".github/workflows/ci.yml")
+    }
+    # include_untracked=false narrows the scan to tracked changes only.
+    tracked_only = PatchGuardConfig(frozen_paths=_GUARD_CFG.frozen_paths, include_untracked=False)
+    assert run_patch_guard(repo, tracked_only).verdict == "PASSED"
+    (repo / ".github" / "workflows" / "ci.yml").unlink()
+
+    # --base compares against the merge-base, so the committed frozen edit is seen again.
+    _git(repo, "checkout", "-q", "-b", "feature")
+    first = _git(repo, "rev-list", "--max-parents=0", "HEAD").strip()
+    based = run_patch_guard(repo, _GUARD_CFG, base=first)
+    assert based.source == f"git:{first}"
+    assert {f.rule for f in based.findings} == {"frozen-path"}
+    # Deleting a frozen file is caught.
+    trace.unlink()
+    assert {f.rule for f in run_patch_guard(repo, _GUARD_CFG).findings} == {"frozen-path"}
+    _git(repo, "checkout", "-q", "--", "specs/traces/t.itf.json")
+
+    # Binary files: untracked and tracked, with allowlist.
+    (repo / "blob.bin").write_bytes(b"\x00\x01\x02binary")
+    assert {(f.rule, f.path) for f in run_patch_guard(repo, _GUARD_CFG).findings} == {
+        ("binary-diff", "blob.bin")
+    }
+    _git(repo, "add", "blob.bin")
+    assert {f.rule for f in run_patch_guard(repo, _GUARD_CFG).findings} == {"binary-diff"}
+    allow_bin = PatchGuardConfig(allow_binary_globs=("*.bin",))
+    assert run_patch_guard(repo, allow_bin).verdict == "PASSED"
+    # A .gitattributes override cannot relabel NUL-bearing content as text.
+    (repo / ".gitattributes").write_text("*.bin text diff\n", encoding="utf-8")
+    assert "binary-diff" in {f.rule for f in run_patch_guard(repo, _GUARD_CFG).findings}
+    # A NUL byte beyond the first 8 KiB is still found.
+    (repo / "late.dat").write_bytes(b"a" * 70000 + b"\x00")
+    assert ("binary-diff", "late.dat") in {
+        (f.rule, f.path) for f in run_patch_guard(repo, _GUARD_CFG).findings
+    }
+    (repo / "late.dat").unlink()
+    (repo / ".gitattributes").unlink()
+    _git(repo, "rm", "-q", "-f", "--cached", "blob.bin")
+    (repo / "blob.bin").unlink()
+
+    # Symlinks: escaping (relative and absolute, untracked and staged) vs in-repo.
+    (repo / "escape").symlink_to("../outside")
+    assert {(f.rule, f.path) for f in run_patch_guard(repo, _GUARD_CFG).findings} == {
+        ("symlink-escape", "escape")
+    }
+    _git(repo, "add", "escape")
+    assert {f.rule for f in run_patch_guard(repo, _GUARD_CFG).findings} == {"symlink-escape"}
+    _git(repo, "rm", "-q", "-f", "--cached", "escape")
+    (repo / "escape").unlink()
+    (repo / "abs").symlink_to(outside)
+    assert {f.rule for f in run_patch_guard(repo, _GUARD_CFG).findings} == {"symlink-escape"}
+    (repo / "abs").unlink()
+    (repo / "inside").symlink_to("src/app.py")
+    assert run_patch_guard(repo, _GUARD_CFG).verdict == "PASSED"
+    (repo / "inside").unlink()
+    # A file replaced by an escaping symlink (typechange) is caught.
+    (repo / "src" / "app.py").unlink()
+    (repo / "src" / "app.py").symlink_to(outside / "x.py")
+    assert ("symlink-escape", "src/app.py") in {
+        (f.rule, f.path) for f in run_patch_guard(repo, _GUARD_CFG).findings
+    }
+    (repo / "src" / "app.py").unlink()
+    _git(repo, "checkout", "-q", "--", "src/app.py")
+
+    # Typed entries are usable directly.
+    entries = collect_git_entries(repo, None)
+    assert all(isinstance(e, PatchEntry) for e in entries)
+    crafted = [PatchEntry(path="../x", candidates=("../x",))]
+    assert [f.rule for f in check_entries(repo, _GUARD_CFG, crafted)] == ["path-traversal"]
+
+
+def test_patch_guard_git_errors_are_infra_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    # Not a git work tree: fail closed. The ceiling keeps git from discovering an
+    # enclosing repository when the temp directory happens to live inside one.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    no_repo = run_patch_guard(plain, _GUARD_CFG)
+    assert no_repo.verdict == "INFRA_FAIL"
+    assert no_repo.ok is False
+    assert "git work tree" in no_repo.error
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    bad_ref = run_patch_guard(repo, _GUARD_CFG, base="no-such-ref")
+    assert bad_ref.verdict == "INFRA_FAIL"
+    # A base that looks like an option is never passed to git as one.
+    option = run_patch_guard(repo, _GUARD_CFG, base="--output=pwned")
+    assert option.verdict == "INFRA_FAIL"
+    assert not (repo / "pwned").exists()
+
+    # Before the first commit every file is compared against the empty tree.
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    _git(fresh, "init", "-q", "-b", "main")
+    (fresh / "specs" / "traces").mkdir(parents=True)
+    (fresh / "specs" / "traces" / "t.json").write_text("{}\n", encoding="utf-8")
+    _git(fresh, "add", "-A")
+    assert {f.rule for f in run_patch_guard(fresh, _GUARD_CFG).findings} == {"frozen-path"}
+
+
+def test_patch_guard_config_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    _write_toml(
+        tmp_path,
+        """
+[project]
+name = "guarded"
+
+[patch_guard]
+frozen_paths = ["specs/traces/**"]
+allow_binary_globs = ["assets/*.png"]
+""",
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.patch_guard.frozen_paths == ("specs/traces/**",)
+    assert cfg.patch_guard.allow_binary_globs == ("assets/*.png",)
+    assert cfg.patch_guard.forbid_binary is True
+    assert cfg.patch_guard.include_untracked is True
+
+    # Fail-closed config: typos, wrong types, and empty patterns are rejected.
+    for body in (
+        '[patch_guard]\nfrozen_path = ["x"]\n',
+        '[patch_guard]\nfrozen_paths = "specs/**"\n',
+        '[patch_guard]\nfrozen_paths = [""]\n',
+        '[patch_guard]\nforbid_binary = "no"\n',
+        "[patch_guard]\ninclude_untracked = 0\n",
+    ):
+        _write_toml(tmp_path, body)
+        with pytest.raises(ConfigError):
+            load_config(tmp_path)
+
+    _write_toml(tmp_path, '[patch_guard]\nfrozen_paths = ["specs/traces/**"]\n')
+    good = tmp_path / "good.diff"
+    good.write_text(_plain_diff("a/src/x.py", "b/src/x.py"), encoding="utf-8")
+    bad = tmp_path / "bad.diff"
+    bad.write_text(_plain_diff("a/specs/traces/t.json", "b/specs/traces/t.json"), encoding="utf-8")
+    root = ["--root", str(tmp_path)]
+
+    assert cli_main([*root, "patch-guard", "--diff-file", str(good)]) == 0
+    assert "patch-guard: PASSED" in capsys.readouterr().out
+    assert cli_main([*root, "patch-guard", "--diff-file", str(bad)]) == 1
+    out = capsys.readouterr().out
+    assert "patch-guard: FAILED" in out and "[frozen-path]" in out
+    assert (
+        cli_main(
+            [*root, "patch-guard", "--diff-file", str(bad), "--allow-frozen", "specs/traces/**"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert cli_main([*root, "patch-guard", "--diff-file", str(bad), "--json"]) == 1
+    payload: Any = json.loads(capsys.readouterr().out)
+    assert payload["verdict"] == "FAILED"
+    assert payload["ok"] is False
+    assert payload["findings"][0]["rule"] == "frozen-path"
+
+    # Fail-closed exits: unreadable diff file, conflicting sources, non-git working tree.
+    assert cli_main([*root, "patch-guard", "--diff-file", str(tmp_path / "missing.diff")]) == 1
+    assert "INFRA_FAIL" in capsys.readouterr().out
+    assert cli_main([*root, "patch-guard", "--diff-file", str(good), "--base", "main"]) == 1
+    assert "INFRA_FAIL" in capsys.readouterr().out
+    assert cli_main([*root, "patch-guard"]) == 1
+    assert "INFRA_FAIL" in capsys.readouterr().out
+    # Non-UTF-8 bytes in a diff are handled without crashing.
+    weird = tmp_path / "weird.diff"
+    weird.write_bytes(b"--- a/caf\xe9.txt\n+++ b/caf\xe9.txt\n@@ -1 +1 @@\n-a\n+b\n")
+    assert cli_main([*root, "patch-guard", "--diff-file", str(weird)]) == 0
+    capsys.readouterr()
+
+
+def test_patch_guard_parser_reports_entry_shapes() -> None:
+    entries, findings = parse_unified_diff(
+        "diff --git a/old name.txt b/new name.txt\n"
+        "similarity index 90%\n"
+        "rename from old name.txt\n"
+        "rename to new name.txt\n"
+        "--- a/old name.txt\n"
+        "+++ b/new name.txt\n"
+        "@@ -1 +1 @@\n-a\n+b\n"
+    )
+    assert findings == []
+    assert len(entries) == 1
+    assert entries[0].path == "new name.txt"
+    assert {"old name.txt", "new name.txt"} <= set(entries[0].candidates)
+
+    # Timestamps after a tab in plain `diff -u` headers are not part of the path.
+    plain, plain_findings = parse_unified_diff(
+        "--- src/a.py\t2026-01-01 00:00:00\n+++ src/a.py\t2026-01-02 00:00:00\n@@ -1 +1 @@\n-a\n+b\n"
+    )
+    assert plain_findings == []
+    assert plain[0].path == "src/a.py"
+
+    # CRLF diffs parse identically.
+    crlf, crlf_findings = parse_unified_diff(
+        "--- a/x.txt\r\n+++ b/x.txt\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n"
+    )
+    assert crlf_findings == []
+    assert crlf[0].path == "b/x.txt"
+    assert "x.txt" in crlf[0].candidates
+
+    deleted, _ = parse_unified_diff(
+        "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n"
+        "--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
+    )
+    assert deleted[0].deleted is True
+    assert deleted[0].path == "gone.txt"
