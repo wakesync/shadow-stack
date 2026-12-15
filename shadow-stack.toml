@@ -37,8 +37,26 @@ state_dir = ".runs/doom-loop"
 
 [[replay.adapters]]
 name = "gate-lifecycle-itf"
-trace_glob = "specs/traces/*.itf.json"
+trace_glob = "specs/traces/gate_lifecycle.itf.json"
 command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_gate_adapter.py"]
+mutant_env_var = "REPLAY_MUTANT"
+mutant_env_value = "1"
+require_mutant_fail = true
+timeout_seconds = 60
+
+[[replay.adapters]]
+name = "doom-loop-itf"
+trace_glob = "specs/traces/doom_loop.itf.json"
+command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_doom_loop_adapter.py"]
+mutant_env_var = "REPLAY_MUTANT"
+mutant_env_value = "1"
+require_mutant_fail = true
+timeout_seconds = 60
+
+[[replay.adapters]]
+name = "step-cache-itf"
+trace_glob = "specs/traces/step_cache.itf.json"
+command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_step_cache_adapter.py"]
 mutant_env_var = "REPLAY_MUTANT"
 mutant_env_value = "1"
 require_mutant_fail = true
@@ -88,6 +106,6 @@ timeout_seconds = 180
 
 [gates.replay]
 commands = [["uv", "run", "--locked", "shadow-stack", "replay"]]
-inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/check_receipt_logs.py", "shadow-stack.toml"]
+inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/replay_doom_loop_adapter.py", "tests/replay_step_cache_adapter.py", "tests/replay_support.py", "tests/check_receipt_logs.py", "shadow-stack.toml"]
 depends_on = ["test"]
 timeout_seconds = 120

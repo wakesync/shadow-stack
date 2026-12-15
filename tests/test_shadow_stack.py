@@ -1579,3 +1579,154 @@ assert.equal(decode(Number.MAX_SAFE_INTEGER), 9007199254740991n);
 assert.equal(decode({"#bigint": "9007199254740993"}), 9007199254740993n);
 """
     subprocess.run(["bun", "-e", script], cwd=tmp_path, check=True)
+
+
+# --------------------------------------------------------------------------
+# Formal-spec replay adapters (specs/doom_loop.qnt, specs/step_cache.qnt)
+# --------------------------------------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_SPEC_ADAPTERS = (
+    ("tests/replay_doom_loop_adapter.py", "specs/traces/doom_loop.itf.json", 8),
+    ("tests/replay_step_cache_adapter.py", "specs/traces/step_cache.itf.json", 8),
+)
+
+
+def _run_adapter(script: str, trace: Path, *, mutant: bool) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if k != "REPLAY_MUTANT"}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if mutant:
+        env["REPLAY_MUTANT"] = "1"
+    return subprocess.run(
+        [sys.executable, "-B", str(_REPO_ROOT / script), str(trace)],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(("script", "trace_rel", "mutant_count"), _SPEC_ADAPTERS)
+def test_spec_replay_adapters_pass_baseline_and_kill_every_mutant(
+    script: str, trace_rel: str, mutant_count: int
+) -> None:
+    trace = _REPO_ROOT / trace_rel
+    baseline = _run_adapter(script, trace, mutant=False)
+    assert baseline.returncode == 0, baseline.stderr
+    mutated = _run_adapter(script, trace, mutant=True)
+    assert mutated.returncode == 1, mutated.stdout + mutated.stderr
+    # Every mutant is killed individually, by a model mismatch rather than a crash.
+    assert mutated.stderr.count("mutant killed: ") == mutant_count
+    assert f"all {mutant_count} mutants killed" in mutated.stderr
+    assert "NOT killed" not in mutated.stdout
+
+
+@pytest.mark.parametrize(("script", "trace_rel", "mutant_count"), _SPEC_ADAPTERS)
+def test_spec_replay_adapters_reject_tampered_traces(
+    script: str, trace_rel: str, mutant_count: int, tmp_path: Path
+) -> None:
+    del mutant_count
+    original: Any = json.loads((_REPO_ROOT / trace_rel).read_text(encoding="utf-8"))
+
+    def run_with(mutate: Any) -> subprocess.CompletedProcess[str]:
+        data: Any = json.loads(json.dumps(original))
+        mutate(data["states"])
+        path = tmp_path / "tampered.itf.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return _run_adapter(script, path, mutant=False)
+
+    def flip_outcome(states: list[dict[str, Any]]) -> None:
+        # Make the model claim the opposite of what the implementation does.
+        for state in states[1:]:
+            if state.get("lastDecision") == "CONTINUE":
+                state["lastDecision"] = "ESCALATE_RETRY_BUDGET"
+                return
+            if state.get("lastOp") == "put":
+                state["lastAccepted"] = not state["lastAccepted"]
+                return
+        raise AssertionError("trace has no step to tamper with")
+
+    def drop_variable(states: list[dict[str, Any]]) -> None:
+        for state in states:
+            state.pop("lastDecision", None)
+            state.pop("lastAccepted", None)
+
+    def truncate(states: list[dict[str, Any]]) -> None:
+        del states[1:]
+
+    for mutate in (flip_outcome, drop_variable, truncate):
+        result = run_with(mutate)
+        assert result.returncode == 1, f"{mutate.__name__}: {result.stdout}{result.stderr}"
+        assert "replay mismatch" in result.stderr
+
+
+def test_replay_mutant_mode_never_reports_a_kill_it_did_not_earn(tmp_path: Path) -> None:
+    sys.path.insert(0, str(_REPO_ROOT / "tests"))
+    try:
+        import replay_support as support
+    finally:
+        sys.path.pop(0)
+
+    trace = tmp_path / "t.itf.json"
+    trace.write_text("{}", encoding="utf-8")
+    argv = ["adapter.py", str(trace)]
+
+    def mismatch(_trace: Path, _module: Any) -> None:
+        raise support.ReplayMismatch("diverged")
+
+    def crash(_trace: Path, _module: Any) -> None:
+        raise KeyError("unrelated")
+
+    def survive(_trace: Path, _module: Any) -> None:
+        return None
+
+    applies = support.Mutant(
+        name="applies",
+        description="real anchor",
+        module="shadow_stack.cache",
+        replacements=(
+            (
+                'CACHE_SCHEMA_VERSION = "shadow-stack-step-cache-v1"',
+                "CACHE_SCHEMA_VERSION = 'x'",
+                1,
+            ),
+        ),
+    )
+    stale = support.Mutant(
+        name="stale",
+        description="anchor no longer in the source",
+        module="shadow_stack.cache",
+        replacements=(("this text is not in cache.py", "x", 1),),
+    )
+
+    def run(replay: Any, mutants: tuple[Any, ...], *, mutant_mode: bool) -> int:
+        previous = os.environ.pop("REPLAY_MUTANT", None)
+        if mutant_mode:
+            os.environ["REPLAY_MUTANT"] = "1"
+        try:
+            return int(support.run_adapter_main(argv, script="a", replay=replay, mutants=mutants))
+        finally:
+            os.environ.pop("REPLAY_MUTANT", None)
+            if previous is not None:
+                os.environ["REPLAY_MUTANT"] = previous
+
+    # Baseline: 0 when the replay agrees, 1 on a mismatch.
+    assert run(survive, (applies,), mutant_mode=False) == 0
+    assert run(mismatch, (applies,), mutant_mode=False) == 1
+    # Mutant mode exits non-zero (killed) only when every mutant applied and mismatched.
+    assert run(mismatch, (applies,), mutant_mode=True) == 1
+    assert run(survive, (applies,), mutant_mode=True) == 0
+    assert run(crash, (applies,), mutant_mode=True) == 0
+    assert run(mismatch, (stale,), mutant_mode=True) == 0
+    assert run(mismatch, (applies, stale), mutant_mode=True) == 0
+    assert run(mismatch, (), mutant_mode=True) == 0
+    # The mutated copy is separate from the imported implementation.
+    import shadow_stack.cache as cache_module
+
+    mutated = support.load_mutant_module(applies)
+    assert mutated.CACHE_SCHEMA_VERSION == "x"
+    assert cache_module.CACHE_SCHEMA_VERSION == "shadow-stack-step-cache-v1"
+    assert support.decode_itf({"#map": [[{"#tup": ["a", {"#bigint": "2"}]}, {"#set": [1]}]]}) == {
+        ("a", 2): frozenset({1})
+    }
