@@ -1043,3 +1043,149 @@ def test_refinement_ellipsis_regression() -> None:
     assert dafny_vacuity.scan(source, ("A",)) == []
     source = source.replace("... {}", "... ensures false")
     assert dafny_vacuity.scan(source, ("A",)) == [(dafny_vacuity.Rule.BODYLESS, 2)]
+
+
+# A `match` in every spelling. Its block is an expression wherever it stands.
+MATCHES = [
+    "match i { case _ => true }",
+    "match i { case 0 => true case _ => false }",
+    "match i case _ => true",
+    "match i { case _ => match i { case _ => true } }",
+    "match i { case _ => if i == 0 then true else false }",
+    "match i { case _ => var y := i; y == i }",
+    "match i { case _ => K(); true }",
+    "(match i { case _ => true })",
+    "match (i, i) { case (_, _) => true }",
+    "match |{i}| { case _ => true }",
+    "match i { }",
+]
+# Open `if` and `var` expressions around an expression that owns a brace.
+OPEN_WRAPPERS = [
+    "if i == 0 then @ else false",
+    "if i == 0 then true else @",
+    "if @ then true else false",
+    "if i == 0 then (@) else false",
+    "if i == 0 then if i == 1 then @ else false else true",
+    "if i == 0 then true else if i == 1 then @ else false",
+    "var x := if i == 0 then @ else false; x",
+    "var x := @; x",
+    "var x := if i == 0 then @ else false; var y := x; y",
+    "ghost var x := if i == 0 then @ else false; x",
+    "if i == 0 then var x := @; x else false",
+    "if i == 0 then K(); @ else false",
+    "if i == 0 then assert 1 == 1; @ else false",
+    "match i { case _ => if i == 0 then @ else false }",
+    "match i case _ => if i == 0 then @ else false",
+    "var x := match i { case _ => if i == 0 then @ else false }; x",
+    "1 == 1 && if i == 0 then @ else false",
+    "if i == 0 then @ == true else false",
+    "if i == 0 then {i} == {i} && @ else false",
+    "if i == 0 then |{i}| == 1 && @ else false",
+    "if i == 0 then (set j | j in {i} :: j) == {i} && @ else false",
+    "if i == 0 then multiset{i} == multiset{i} && @ else false",
+    "if i == 0 then (j => {j})(i) == {i} && @ else false",
+    "if i == 0 then calc { 1; } @ else false",
+    "if i == 0 then assert 1 == 1 by { K(); } @ else false",
+    "var x := if i == 0 then {i} else {}; x == {} || @",
+    "if i == 0 then forall j: int :: @ else false",
+    "if i == 0 then map[i := {i}] == map[] || @ else false",
+]
+BRACED_EXPRESSIONS = sorted({w.replace("@", m) for w in OPEN_WRAPPERS for m in MATCHES})
+
+
+def test_expression_brace_regressions() -> None:
+    source = (
+        "lemma L() {\n"
+        "  forall i: int | var x := if i == 0 then match i { case _ => true } else false; x\n"
+        "    ensures false\n}\n"
+    )
+    assert findings(source) == [("dafny-bodyless-forall", 2)]
+    assert findings(source.replace("ensures false", "ensures false { }")) == []
+    source = (
+        "lemma L(b: bool)\n"
+        "  ensures if b then match b { case true => true case false => false } else true\n"
+    )
+    assert findings(source + "{}\n") == []
+    assert findings(source) == [("dafny-bodyless-proof", 1)]
+
+
+@pytest.mark.parametrize("expression", BRACED_EXPRESSIONS)
+@pytest.mark.parametrize("clause", ["requires", "ensures", "decreases"])
+@pytest.mark.parametrize(
+    "header", ["lemma L(i: int)", "method M(i: int)", "function F(i: int): int"]
+)
+def test_braced_expressions_in_declaration_clauses(
+    header: str, clause: str, expression: str
+) -> None:
+    source = f"{HELPERS}{header}\n  {clause} {expression}\n"
+    assert findings(source + "{ }\n") == []
+    assert findings(source + "  ensures 1 == 1\n{ }\nlemma N() { }\n") == []
+    for end in ["", ";\n", "\nlemma N() { }\n", "\nconst C := 1\n"]:
+        assert findings(source + "  ensures false" + end) == [("dafny-bodyless-proof", 2)]
+    source = f"{HELPERS}{header}\n  ensures false\n  {clause} {expression}\n"
+    assert findings(source) == [("dafny-bodyless-proof", 2)]
+    assert findings(source + "{ }\n") == []
+
+
+@pytest.mark.parametrize("expression", BRACED_EXPRESSIONS)
+def test_braced_expressions_in_forall_statements(expression: str) -> None:
+    source = f"{HELPERS}lemma L() {{\n  forall i: int | {expression}\n    ensures false"
+    for end in ["\n}\n", ";\n}\n", ";\n  assert 1 == 2;\n}\n"]:
+        assert findings(source + end) == [("dafny-bodyless-forall", 3)]
+    assert findings(source + " { }\n}\n") == []
+    assert findings(source + "\n  {\n    K();\n  }\n  K();\n}\n") == []
+    source = f"{HELPERS}lemma L() {{\n  forall i: int | i > 0\n    ensures {expression}"
+    for end in ["\n}\n", ";\n}\n", ";\n  assert 1 == 2;\n}\n", "\n  K();\n}\n"]:
+        assert findings(source + end) == [("dafny-bodyless-forall", 3)]
+    assert findings(source + " { }\n}\n") == []
+
+
+@pytest.mark.parametrize("expression", BRACED_EXPRESSIONS)
+@pytest.mark.parametrize("header", ["while @", "for j := 0 to (if @ then 1 else 0)"])
+def test_braced_expressions_in_loop_guards(header: str, expression: str) -> None:
+    guard = header.replace("@", expression)
+    source = f"{HELPERS}method M(i: int) {{\n  {guard}\n    invariant 1 == 1"
+    for end in ["\n}\n", "\n  assert 1 == 2;\n}\n", "\n  K();\n}\n"]:
+        assert findings(source + end) == [("dafny-bodyless-loop", 3)]
+    assert findings(source + " { }\n}\n") == []
+    assert findings(source + "\n  {\n    K();\n  }\n  K();\n}\n") == []
+
+
+@pytest.mark.parametrize("expression", BRACED_EXPRESSIONS)
+@pytest.mark.parametrize("clause", ["invariant", "decreases"])
+def test_braced_expressions_in_loop_clauses(clause: str, expression: str) -> None:
+    source = f"{HELPERS}method M(i: int) {{\n  while 1 == 1\n    {clause} {expression}"
+    for end in ["\n}\n", "\n  assert 1 == 2;\n}\n", "\n  K();\n}\n"]:
+        assert findings(source + end) == [("dafny-bodyless-loop", 3)]
+    assert findings(source + " { }\n}\n") == []
+    assert findings(source + "\n  {\n    K();\n  }\n  K();\n}\n") == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # The fallback after a lost scan continues the `var` that was open, so
+        # the `;` of that `var` does not end the statement.
+        (
+            "lemma L() {\n  forall i: int | var x := a b; x\n    ensures false\n}\n",
+            [("dafny-bodyless-forall", 2)],
+        ),
+        (
+            "lemma L() {\n  forall i: int | var x := if a then b c else d; x\n"
+            "    ensures false;\n  assert 1 == 2;\n}\n",
+            [("dafny-bodyless-forall", 2)],
+        ),
+        (
+            "lemma L() {\n  forall i: int | var x := a b; var y := x; y\n    ensures false\n}\n",
+            [("dafny-bodyless-forall", 2)],
+        ),
+        # A `match` block met by the fallback is not the body of a declaration.
+        (
+            "lemma L(i: int)\n  requires a b\n  ensures false\n"
+            "  ensures match i { case _ => true }\n",
+            [("dafny-bodyless-proof", 1)],
+        ),
+    ],
+)
+def test_lost_scans_keep_open_constructs(source: str, expected: list[tuple[str, int]]) -> None:
+    assert findings(source) == expected

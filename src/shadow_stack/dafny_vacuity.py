@@ -46,7 +46,12 @@ Intentional fail-closed choices where token-level analysis is ambiguous:
   ``!``, ``-``, ``|``, ...), because the next statement could otherwise supply
   a body. Parenthesize other statement expressions there: ``(K(); P(x))``.
 * An ``if`` that still awaits its ``else`` when a clause or a body brace is met
-  means the scan lost track, which is handled as above.
+  means the scan lost track, which is handled as above. A brace is classified
+  first, by the one rule that every scan shares: the block of a ``match``, a
+  display, a comprehension or a lambda body is consumed as an expression before
+  any open ``if`` or ``var`` is consulted, so it can never be taken for a body.
+* The fallback that follows a lost scan starts from the constructs that were
+  open where the scan stopped (``var``, ``if``, ``match``), never from nothing.
 * ``...`` stands for an inherited signature after a declaration name and for an
   inherited guard directly after ``while``. Anywhere else it is an operator, so
   a brace after it is never a body.
@@ -462,6 +467,32 @@ def _only_expression(tokens: list[Token], i: int) -> bool:
     return t.kind == "literal" or t.text[0].isdigit() or t.text in _EXPRESSION_ONLY
 
 
+def _expression_brace(
+    tokens: list[Token],
+    pairs: dict[int, int],
+    i: int,
+    operand: bool,
+    context: list[str],
+    declaration: bool,
+    alternative: bool = False,
+) -> bool:
+    """Whether the paired brace at `i` belongs to an expression, so is not a body.
+
+    The single decision shared by the header scan, its handling of open `if`
+    and `var` expressions and the lost-scan fallback. It reads the brace and
+    the innermost open construct only, never the open `if`/`var` expressions:
+    those are consulted only for a brace that this function calls a body.
+    """
+    if not operand:
+        # A display, a comprehension term, a lambda body or any other operand.
+        return True
+    if context and context[-1] == "match":
+        return True
+    if _at(tokens, i + 1) == "case" and not alternative:
+        return True
+    return declaration and not _ends_body(tokens, pairs[i] + 1)
+
+
 def _modifiers(tokens: list[Token], start: int) -> set[str]:
     i = start - 1
     # Legacy `function method` and `predicate method` are one declaration.
@@ -576,20 +607,16 @@ def _body(
             i = pairs[i]
             operand = True
         elif word == "{":
-            if i not in pairs or (operand and "if" in pending):
+            if i not in pairs:
                 break
-            end = pairs[i]
-            expression = not operand
+            if not _expression_brace(tokens, pairs, i, operand, context, declaration, alternative):
+                if "if" in pending:
+                    # A body inside an `if` without its `else`: the scan lost track.
+                    break
+                return False, i
             if operand and context and context[-1] == "match":
                 context.pop()
-                expression = True
-            elif (_at(tokens, i + 1) == "case" and not alternative) or (
-                declaration and not _ends_body(tokens, end + 1)
-            ):
-                expression = True
-            if not expression:
-                return False, i
-            i = end
+            i = pairs[i]
             operand = True
         elif word == "|":
             if not operand:
@@ -668,12 +695,18 @@ def _body(
         i += 1
     if kind in {"while", "for"}:
         return True, None
-    later, body = _lost_tail(tokens, pairs, i, declaration, statement)
+    later, body = _lost_tail(tokens, pairs, i, declaration, statement, context, pending)
     return required or later, body
 
 
 def _lost_tail(
-    tokens: list[Token], pairs: dict[int, int], i: int, declaration: bool, statement: bool
+    tokens: list[Token],
+    pairs: dict[int, int],
+    i: int,
+    declaration: bool,
+    statement: bool,
+    context: list[str],
+    pending: list[str],
 ) -> tuple[bool, int | None]:
     """Look for an `ensures` and a body after a header scan stopped at `i`.
 
@@ -681,13 +714,18 @@ def _lost_tail(
     the scan stopped inside an expression it could not follow. A `;` that the
     scan itself stopped at is final. Any later `;` that may continue a statement
     expression is not an end. Reading too far can only report more, never less.
+
+    `context` and `pending` are the constructs the scan had open at `i`. They
+    are continued here, so an enclosing `var`, `if` or `match` is not forgotten.
+    Without operand tracking this is coarser than the scan and only ever keeps
+    more open: an `else` closes one `if` and leaves every `var` open.
     """
     ensures = False
     body = None
     if not declaration and _at(tokens, i) == ";":
         return ensures, body
-    # Open `var`/`assert`-like statement expressions and `then` arms.
-    lets = thens = 0
+    context = [entry for entry in context if entry == "match"]
+    pending = list(pending)
     while i < len(tokens):
         word = tokens[i].text
         member = _at(tokens, i - 1) == "."
@@ -698,27 +736,45 @@ def _lost_tail(
         if not declaration and (word in _TERMINATORS or (word == "::" and not statement)):
             break
         if word == ";":
-            if lets:
-                lets -= 1
+            if pending and pending[-1] == "let":
+                pending.pop()
             elif not (
-                declaration or thens or _at(tokens, i - 1) == ")" or _only_expression(tokens, i + 1)
+                declaration
+                or pending
+                or _at(tokens, i - 1) == ")"
+                or _only_expression(tokens, i + 1)
             ):
                 break
         elif member:
             pass
         elif word == "var" or word in _STATEMENT_EXPRESSIONS:
-            lets += 1
-        elif word == "then":
-            thens += 1
-        elif word == "else":
-            thens = max(thens - 1, 0)
+            pending.append("let")
+        elif word == "by" and pending and pending[-1] == "let" and _at(tokens, i + 1) == "{":
+            # The proof block of an assert-by statement expression, as in the scan.
+            if i + 1 not in pairs:
+                break
+            i = pairs[i + 1]
+            pending.pop()
+        elif word == "if" or (word == "then" and "if" not in pending):
+            # A `then` alone belongs to an `if` that the scan could not read.
+            pending.append("if")
+        elif word == "else" and "if" in pending:
+            del pending[len(pending) - 1 - pending[::-1].index("if")]
+        elif word == "match":
+            context.append("match")
+        elif word == "case" and context:
+            context.pop()
         elif word == "ensures":
             ensures = True
         elif word in _CLOSE:
             if i not in pairs:
                 break
-            if declaration and word == "{" and _ends_body(tokens, pairs[i] + 1):
-                body = i
+            if word == "{":
+                # The scan's own rule, with every brace taken to follow an operand.
+                if not _expression_brace(tokens, pairs, i, True, context, declaration):
+                    body = i if declaration else body
+                elif context:
+                    context.pop()
             i = pairs[i]
         i += 1
     return ensures, body
