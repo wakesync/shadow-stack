@@ -722,8 +722,7 @@ def resolve_base_tree(root: Path, base: str | None) -> str:
     """Resolve the tree-ish the working tree is compared against.
 
     With no base this is HEAD (or the empty tree before the first commit). With
-    a base ref it is the merge-base of that ref and HEAD, so only the changes
-    introduced on the current line of work are inspected.
+    a base ref its tree is used directly, including for divergent histories.
     """
     rc, out, _err = _git(root, ["rev-parse", "--is-inside-work-tree"])
     if rc != 0 or out.strip() != b"true":
@@ -742,12 +741,7 @@ def resolve_base_tree(root: Path, base: str | None) -> str:
     )
     if rc_base != 0:
         raise PatchGuardError(f"Base ref does not resolve to a commit: {base!r}")
-    base_sha = base_out.decode("ascii", errors="replace").strip()
-    if head is None:
-        return base_sha
-    rc_mb, mb_out, _ = _git(root, ["merge-base", base_sha, head])
-    merge_base = mb_out.decode("ascii", errors="replace").strip()
-    return merge_base if rc_mb == 0 and merge_base else base_sha
+    return base_out.decode("ascii").strip()
 
 
 def collect_git_entries(

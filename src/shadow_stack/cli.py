@@ -424,7 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pg.add_argument(
         "--base",
         default=None,
-        help="Compare the working tree against merge-base(<ref>, HEAD) instead of HEAD",
+        help="Compare the working tree against the tree at <ref> instead of HEAD",
     )
     p_pg.add_argument(
         "--diff-file",

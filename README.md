@@ -34,7 +34,7 @@ shadow-stack vacuity
 shadow-stack drift
 shadow-stack replay
 shadow-stack patch-guard                      # working tree vs HEAD
-shadow-stack patch-guard --base main          # working tree vs merge-base with main
+shadow-stack patch-guard --base main          # working tree vs main directly
 shadow-stack patch-guard --diff-file fix.diff # a unified diff before applying it
 ```
 
@@ -63,3 +63,5 @@ uv run shadow-stack gate all
 ```
 
 See `AGENTS.md` for the agent mode router and `playbooks/PRIMITIVES-CATALOG.md` for the full catalog of deterministic primitives.
+
+Push checks compare the before and after trees directly, including force pushes. An unavailable before commit is an error. New branches compare against the merge base with the default branch; initial creation of the default branch has no trusted predecessor and fails closed.

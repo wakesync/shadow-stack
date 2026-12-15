@@ -16,6 +16,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
@@ -23,16 +25,13 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ]; then
             base="$PR_BASE_SHA"
           else
-            case "$PUSH_BEFORE_SHA" in
-              "" | 0000000000000000000000000000000000000000) ;;
-              *)
-                if git merge-base --is-ancestor "$PUSH_BEFORE_SHA" HEAD 2>/dev/null; then
-                  base="$PUSH_BEFORE_SHA"
-                fi
-                ;;
-            esac
-            if [ -z "$base" ]; then
-              base="$(git rev-parse --verify --quiet 'HEAD~1^{commit}' || true)"
+            test "$(git rev-parse HEAD)" = "$PUSH_AFTER_SHA"
+            if [ "$PUSH_BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              # No previous default-branch tree exists on initial creation.
+              test "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"
+              base="$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD)"
+            else
+              base="$PUSH_BEFORE_SHA"
             fi
           fi
           if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then

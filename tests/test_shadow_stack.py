@@ -2527,7 +2527,7 @@ def test_patch_guard_git_working_tree_and_base(tmp_path: Path) -> None:
     assert run_patch_guard(repo, tracked_only).verdict == "PASSED"
     (repo / ".github" / "workflows" / "ci.yml").unlink()
 
-    # --base compares against the merge-base, so the committed frozen edit is seen again.
+    # --base compares against the supplied commit, so the committed frozen edit is seen again.
     _git(repo, "checkout", "-q", "-b", "feature")
     first = _git(repo, "rev-list", "--max-parents=0", "HEAD").strip()
     based = run_patch_guard(repo, _GUARD_CFG, base=first)
@@ -3164,3 +3164,13 @@ def test_content_edit_requires_complete_preimage(tmp_path: Path, existing: str) 
     )
     assert report.verdict == "FAILED"
     assert any("cannot be determined" in f.message for f in report.findings)
+
+
+def test_non_fast_forward_checks_removed_frozen_edit(tmp_path: Path) -> None:
+    repo, ancestor = _committed_frozen_edit_repo(tmp_path)
+    before = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", "-b", "replacement", ancestor)
+    _git(repo, "commit", "--allow-empty", "-qm", "replacement")
+    assert {f.rule for f in run_patch_guard(repo, _GUARD_CFG, base=before).findings} == {
+        "frozen-path"
+    }
