@@ -2847,3 +2847,59 @@ def test_parse_still_accepts_normal_git_and_plain_diff_structure() -> None:
     assert findings == []
     assert [e.path for e in entries] == ["new.txt", "right/y.txt", "img.bin"]
     assert entries[2].is_binary is True
+
+
+def test_disk_link_dotdot_resolves_in_filesystem_order_and_hits_frozen(tmp_path: Path) -> None:
+    (tmp_path / "specs" / "traces").mkdir(parents=True)
+    (tmp_path / "specs" / "traces" / "t.itf.json").write_text("{}\n", encoding="utf-8")
+    (tmp_path / "a").mkdir()
+    # a/deep is a directory link; alias goes through it and then back up.
+    os.symlink("../specs/traces", tmp_path / "a" / "deep")
+    os.symlink("a/deep/../traces", tmp_path / "alias")
+    # Sanity: the operating system lands on the frozen trace directory, while a
+    # lexical collapse of the target would have produced a/traces instead.
+    assert (tmp_path / "alias").resolve() == (tmp_path / "specs" / "traces").resolve()
+
+    entry = PatchEntry(path="alias/t.itf.json", candidates=("alias/t.itf.json",))
+    findings = check_entries(tmp_path, _GUARD_CFG, [entry])
+    assert [(f.path, f.rule) for f in findings] == [("alias/t.itf.json", "frozen-path")]
+
+
+def test_disk_link_dotdot_resolves_in_filesystem_order_and_catches_escape(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "a").mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    # a/esc points back at the repository root, so a/esc/.. is the directory
+    # above the root even though the lexical collapse stays inside it.
+    os.symlink("..", repo / "a" / "esc")
+    os.symlink("a/esc/../outside", repo / "alias")
+    assert (repo / "alias").resolve() == (tmp_path / "outside").resolve()
+
+    entry = PatchEntry(path="alias/new.txt", candidates=("alias/new.txt",))
+    findings = check_entries(repo, _GUARD_CFG, [entry])
+    assert [(f.path, f.rule) for f in findings] == [("alias/new.txt", "symlink-escape")]
+
+
+def test_disk_link_dotdot_loop_and_plain_in_repo_link_behaviour(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "docs").mkdir()
+    os.symlink("real", tmp_path / "plain")
+    os.symlink("docs/../real", tmp_path / "updown")
+    os.symlink("loop_b", tmp_path / "loop_a")
+    os.symlink("loop_a", tmp_path / "loop_b")
+    os.symlink("loop_a/../real", tmp_path / "via_loop")
+
+    ok = check_entries(
+        tmp_path,
+        _GUARD_CFG,
+        [
+            PatchEntry(path="plain/x.txt", candidates=("plain/x.txt",)),
+            PatchEntry(path="updown/x.txt", candidates=("updown/x.txt",)),
+        ],
+    )
+    assert ok == []
+
+    looped = check_entries(
+        tmp_path, _GUARD_CFG, [PatchEntry(path="via_loop/x.txt", candidates=("via_loop/x.txt",))]
+    )
+    assert [f.rule for f in looped] == ["symlink-escape"]

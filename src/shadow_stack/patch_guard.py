@@ -53,6 +53,7 @@ EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 GIT_TIMEOUT_SECONDS = 60.0
 SYMLINK_MODE = "120000"
 _SNIFF_CHUNK = 65536
+_MAX_LINK_HOPS = 40
 _GIT_INTERNAL_NAMES: frozenset[str] = frozenset({".git", "git~1"})
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -871,11 +872,66 @@ def _expand_proposed_destinations(
     return False, []
 
 
-def _resolve_disk_destination(real_root: Path, candidate: str) -> tuple[bool, str | None]:
+def _link_target_parts(real_root: Path, target: str | None) -> tuple[bool, list[str]] | None:
+    """Split a symlink target into (is_root_relative, components). None when unusable."""
+    if target is None or not target.strip() or "\0" in target or "\n" in target:
+        return None
+    unified = target.replace("\\", "/")
+    if unified.startswith("/") or _DRIVE_RE.match(unified):
+        try:
+            rel = Path(unified).relative_to(real_root)
+        except ValueError:
+            return None
+        return True, _path_parts(rel.as_posix())
+    return False, _path_parts(unified)
+
+
+def _resolve_fs_order(real_root: Path, parts: list[str]) -> list[str] | None:
+    """Fully resolve root-relative components the way the filesystem does.
+
+    Each symlink is expanded where it is met, before any later `..` is applied,
+    so `link/..` names the parent of the link's destination rather than the
+    directory holding the link. Returns None when resolution leaves the root,
+    meets an unusable target, or exceeds the hop budget (loop protection).
+    """
+    pending = list(reversed(parts))
+    stack: list[str] = []
+    hops = 0
+    while pending:
+        part = pending.pop()
+        if part == "..":
+            if not stack:
+                return None
+            stack.pop()
+            continue
+        nxt = real_root.joinpath(*stack, part)
+        if not nxt.is_symlink():
+            stack.append(part)
+            continue
+        hops += 1
+        if hops > _MAX_LINK_HOPS:
+            return None
+        split = _link_target_parts(real_root, _read_link(nxt))
+        if split is None:
+            return None
+        if split[0]:
+            stack = []
+        pending.extend(reversed(split[1]))
+    return stack
+
+
+def _resolve_disk_destination(
+    real_root: Path,
+    candidate: str,
+    proposed_links: dict[str, tuple[str | None, ...]] | None = None,
+) -> tuple[bool, str | None]:
     """Resolve at most one on-disk symlink hop along `candidate`.
 
     Single-hop resolution lets the caller interleave proposed link replacements
     at every intermediate component instead of skipping them with realpath().
+    Components after the hop are applied in filesystem order: a `..` is taken
+    relative to the fully resolved location of what precedes it, never
+    collapsed lexically against a component that may itself be a symlink.
     Returns (escapes_root, next_rel_posix_or_None).
     """
     parts = _path_parts(candidate)
@@ -885,27 +941,26 @@ def _resolve_disk_destination(real_root: Path, candidate: str) -> tuple[bool, st
     for idx, part in enumerate(parts):
         nxt = current / part
         if nxt.is_symlink():
-            target = _read_link(nxt)
-            if target is None or not target.strip() or "\0" in target or "\n" in target:
+            split = _link_target_parts(real_root, _read_link(nxt))
+            if split is None:
                 return True, None
-            unified = target.replace("\\", "/")
-            rest = "/".join(parts[idx + 1 :])
-            if unified.startswith("/") or _DRIVE_RE.match(unified):
-                target_path = Path(unified)
-                resolved = target_path.joinpath(*parts[idx + 1 :]) if rest else target_path
-                try:
-                    rel_path = resolved.relative_to(real_root)
-                except ValueError:
+            stack: list[str] = [] if split[0] else list(parts[:idx])
+            for item in (*split[1], *parts[idx + 1 :]):
+                if item != "..":
+                    stack.append(item)
+                    continue
+                if proposed_links and any(
+                    "/".join(stack[: end + 1]) in proposed_links for end in range(len(stack))
+                ):
+                    # A link changed by this same change set sits under the
+                    # `..`; its final parent cannot be pinned down safely.
                     return True, None
-                rel = rel_path.as_posix()
-                return False, (None if rel == "." else rel)
-            parent = "/".join(parts[:idx])
-            joined = posixpath.normpath(
-                posixpath.join(parent, unified, rest) if rest else posixpath.join(parent, unified)
-            )
-            if joined == ".." or joined.startswith("../"):
-                return True, None
-            return False, (None if joined in ("", ".") else joined)
+                resolved = _resolve_fs_order(real_root, stack)
+                if not resolved:
+                    return True, None
+                stack = resolved[:-1]
+            joined = "/".join(stack)
+            return False, (joined or None)
         if not os.path.lexists(nxt):
             return False, None
         current = nxt
@@ -1021,7 +1076,7 @@ def check_entries(
                 if cur_struct is not None:
                     emit(candidate, cur_struct[0], cur_struct[1])
                     continue
-                disk_esc, disk_rel = _resolve_disk_destination(real_root, cur_path)
+                disk_esc, disk_rel = _resolve_disk_destination(real_root, cur_path, proposed_links)
                 if disk_esc:
                     emit(
                         candidate,
