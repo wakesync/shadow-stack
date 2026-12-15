@@ -1,5 +1,5 @@
 // covered_files: src/shadow_stack/doom_loop.py
-// last_checked_digest: f8531fee4a185badaba67f47688e723383ff60bc8d1cf5262cff03e62d36e99b
+// last_checked_digest: 593e5864912fc407c9f1f68b52108973831f94c22d2623cbadf1a4f9c3a1e8d2
 //
 // Formal model of the anti-doom-loop circuit breakers in DoomLoopGuard.record_attempt
 // and of cross-family reviewer rotation in select_next_reviewer_family.

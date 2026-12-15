@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from shadow_stack.config import DoomLoopConfig, canonical_json, sha256_hex
+from shadow_stack.runner import verify_receipt
 
 LoopDecisionKind = Literal[
     "CONTINUE",
@@ -271,6 +272,17 @@ class DoomLoopGuard:
                 attempt_number=attempt_num,
                 recommended_reviewer_family=next_reviewer,
             )
+
+        if receipt_dict.get("ok") is True and receipt_dict.get("verdict") == "PASSED":
+            valid, errors = verify_receipt(receipt_dict)
+            if not valid:
+                return LoopDecision(
+                    decision="ESCALATE_MISSING_RECEIPT",
+                    should_escalate=True,
+                    reason=f"Unverified gate receipt: {errors}",
+                    attempt_number=attempt_num,
+                    recommended_reviewer_family=next_reviewer,
+                )
 
         diff_hash = compute_diff_hash(diff_text) if diff_text.strip() else "EMPTY_DIFF"
         failing_gates, signatures = extract_failure_signatures(receipt_dict)

@@ -245,8 +245,10 @@ def _write_receipt(path: Path, state: dict[str, Any], idx: int) -> Path | None:
         elif missing_kind == "not-object":
             path.write_text(json.dumps(["PASSED"]), encoding="utf-8")
         elif missing_kind == "no-targets":
-            # Looks like a pass but has no expected_targets manifest.
-            path.write_text(json.dumps({"verdict": "PASSED", "ok": True, "gates": []}), "utf-8")
+            # A run-level failure without the required manifest.
+            path.write_text(
+                json.dumps({"verdict": "INFRA_FAIL", "ok": False, "gates": []}), "utf-8"
+            )
         else:
             raise AssertionError(f"unknown missing-receipt kind in trace: {missing_kind}")
         return path
@@ -258,7 +260,8 @@ def _write_receipt(path: Path, state: dict[str, Any], idx: int) -> Path | None:
             "ok": True,
             "expected_targets": list(MODEL_GATES),
             "gates": [
-                {"gate": g, "verdict": "PASSED", "ok": True, "commands": []} for g in MODEL_GATES
+                {"gate": g, "verdict": "PASSED", "ok": True, "tree_clean": True, "commands": []}
+                for g in MODEL_GATES
             ],
         }
     elif any(name.startswith(RUN_MARKER_PREFIX) for name in failing):
@@ -268,7 +271,15 @@ def _write_receipt(path: Path, state: dict[str, Any], idx: int) -> Path | None:
         gates: list[dict[str, Any]] = []
         for pos, gate in enumerate(MODEL_GATES):
             if gate not in failing:
-                gates.append({"gate": gate, "verdict": "PASSED", "ok": True, "commands": []})
+                gates.append(
+                    {
+                        "gate": gate,
+                        "verdict": "PASSED",
+                        "ok": True,
+                        "tree_clean": True,
+                        "commands": [],
+                    }
+                )
             elif (idx + pos) % 2 == 0:
                 gates.append(
                     {
@@ -333,7 +344,8 @@ def _run_level_payload(failing: frozenset[str], err: str, idx: int) -> dict[str,
     elif shape == 3:
         payload["expected_targets"] = list(MODEL_GATES)
         payload["gates"] = [
-            {"gate": g, "verdict": "PASSED", "ok": True, "commands": []} for g in MODEL_GATES
+            {"gate": g, "verdict": "PASSED", "ok": True, "tree_clean": True, "commands": []}
+            for g in MODEL_GATES
         ]
     return payload
 

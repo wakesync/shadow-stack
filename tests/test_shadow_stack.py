@@ -449,7 +449,7 @@ def test_doom_loop_run_level_failure_extraction_is_deterministic() -> None:
 
     # Every shape of "nobody is blamed" is covered, not only `gates: []`.
     all_passed: list[dict[str, Any]] = [
-        {"gate": "lint", "verdict": "PASSED", "ok": True, "commands": []}
+        {"gate": "lint", "verdict": "PASSED", "ok": True, "tree_clean": True, "commands": []}
     ]
     for gates_value in ("not-a-list", None, {"lint": "FAILED"}, ["junk", 3], all_passed):
         shaped: dict[str, Any] = {**empty, "gates": gates_value}
@@ -558,7 +558,15 @@ def test_doom_loop_run_level_infra_fail_hits_stagnation(tmp_path: Path) -> None:
                 "verdict": "PASSED",
                 "ok": True,
                 "expected_targets": ["lint"],
-                "gates": [{"gate": "lint", "verdict": "PASSED", "ok": True, "commands": []}],
+                "gates": [
+                    {
+                        "gate": "lint",
+                        "verdict": "PASSED",
+                        "ok": True,
+                        "tree_clean": True,
+                        "commands": [],
+                    }
+                ],
             }
         ),
         encoding="utf-8",
@@ -1948,3 +1956,19 @@ def test_replay_mutant_mode_never_reports_a_kill_it_did_not_earn(tmp_path: Path)
     assert support.decode_itf({"#map": [[{"#tup": ["a", {"#bigint": "2"}]}, {"#set": [1]}]]}) == {
         ("a", 2): frozenset({1})
     }
+
+
+@pytest.mark.parametrize("reported", [[], ["lint"]])
+def test_incomplete_passing_receipt_is_not_recorded(tmp_path: Path, reported: list[str]) -> None:
+    guard = _loop_guard(tmp_path)
+    receipt = _run_level_receipt(
+        tmp_path,
+        "pass.json",
+        ok=True,
+        verdict="PASSED",
+        expected_targets=["lint", "test"] if reported else ["lint"],
+        gates=[{"gate": g, "ok": True, "verdict": "PASSED", "tree_clean": True} for g in reported],
+    )
+    decision = guard.record_attempt(task_id="bad", receipt_path=receipt, diff_text="")
+    assert decision.decision == "ESCALATE_MISSING_RECEIPT"
+    assert guard.load_state("bad")["attempts"] == []
