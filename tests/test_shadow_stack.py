@@ -3226,3 +3226,11 @@ def test_explicit_link_requires_whole_preimage(tmp_path: Path) -> None:
     link.unlink()
     link.symlink_to("old\nmore")
     assert "symlink-escape" in _rules(tmp_path, diff)
+
+
+def test_literal_backslash_links_fail_closed(tmp_path: Path) -> None:
+    name = r"one\two"
+    (tmp_path / name).symlink_to("specs/traces")
+    (tmp_path / "alias").symlink_to(name)
+    assert "invalid-path" in _rules(tmp_path, _plain_diff(f"a/{name}/x", f"b/{name}/x"))
+    assert "symlink-escape" in _rules(tmp_path, _plain_diff("a/alias/x", "b/alias/x"))

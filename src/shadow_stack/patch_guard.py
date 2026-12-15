@@ -862,7 +862,7 @@ def collect_git_entries(
 
 
 def _path_parts(path: str) -> list[str]:
-    return [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
+    return [p for p in path.split("/") if p not in ("", ".")]
 
 
 def _structural_rule(candidate: str) -> tuple[PatchGuardRule, str] | None:
@@ -870,6 +870,10 @@ def _structural_rule(candidate: str) -> tuple[PatchGuardRule, str] | None:
         return "invalid-path", "Path is empty or contains a NUL byte"
     if candidate.startswith(("/", "\\")) or _DRIVE_RE.match(candidate):
         return "absolute-path", "Absolute paths are not allowed in a patch"
+    if "\\" in candidate:
+        if ".." in re.split(r"[/\\]", candidate):
+            return "path-traversal", "Path contains a traversal component"
+        return "invalid-path", "Backslashes in patch paths are ambiguous"
     parts = _path_parts(candidate)
     if not parts:
         return "invalid-path", "Path has no usable components"
@@ -886,7 +890,9 @@ def _link_target_parts(real_root: Path, target: str | None) -> tuple[bool, list[
     """Split a symlink target into (is_root_relative, components). None when unusable."""
     if target is None or not target.strip() or "\0" in target or "\n" in target:
         return None
-    unified = target.replace("\\", "/")
+    if "\\" in target:
+        return None
+    unified = target
     if unified.startswith("/") or _DRIVE_RE.match(unified):
         try:
             rel = Path(unified).relative_to(real_root)
@@ -969,7 +975,7 @@ def check_entries(
             findings.append(PatchGuardFinding(path=path, rule=rule, message=message))
 
     proposed_links: dict[str, tuple[str | None, ...]] = {
-        entry.path.replace("\\", "/"): _entry_symlink_targets(entry)
+        entry.path: _entry_symlink_targets(entry)
         for entry in entries
         if entry.is_symlink and not entry.deleted
     }
