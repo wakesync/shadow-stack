@@ -106,6 +106,7 @@ class PatchEntry:
     # destination is a symlink has to be read from disk.
     mode_unspecified: bool = False
     replaces_content: bool = False
+    move: tuple[str, str] | None = None
     replacement_target: str | None = None
 
 
@@ -319,7 +320,8 @@ class _Section:
     old_name: str | None = None
     new_name: str | None = None
     has_file_header: bool = False
-    rename_names: tuple[str, ...] = ()
+    move_source: str | None = None
+    move_destination: str | None = None
     is_binary: bool = False
     new_mode: str | None = None
     deleted: bool = False
@@ -332,7 +334,7 @@ class _Section:
         names: list[str] = []
         if self.has_file_header:
             names.extend(n for n in (self.old_name, self.new_name) if n is not None)
-        names.extend(self.rename_names)
+        names.extend(n for n in (self.move_source, self.move_destination) if n is not None)
         # The `diff --git` line is always authoritative for where git applies
         # the change, so its names are checked even when ---/+++ are present.
         if self.header_names is not None:
@@ -342,8 +344,13 @@ class _Section:
 
 def _section_to_entry(section: _Section) -> tuple[PatchEntry | None, PatchGuardFinding | None]:
     raw = section.raw_names()
-    unreconciled_git = section.git and section.header_names is None and not section.rename_names
-    if not section.header_ok or not raw or unreconciled_git:
+    unreconciled_git = section.git and section.header_names is None and not section.move_source
+    if (
+        (section.move_source is None) != (section.move_destination is None)
+        or not section.header_ok
+        or not raw
+        or unreconciled_git
+    ):
         return None, PatchGuardFinding(
             path=f"<diff line {section.line_no}>",
             rule="malformed-diff",
@@ -387,6 +394,9 @@ def _section_to_entry(section: _Section) -> tuple[PatchEntry | None, PatchGuardF
             deleted=section.deleted,
             mode_unspecified=mode_unspecified,
             replaces_content=replaces_content,
+            move=(section.move_source, section.move_destination)
+            if section.move_source and section.move_destination
+            else None,
             replacement_target=replacement,
         ),
         None,
@@ -528,8 +538,12 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
                 name = _unquote_c(raw_name) if raw_name.startswith('"') else raw_name
                 if name is None or not name:
                     cur.header_ok = False
+                elif line.startswith(("rename from ", "copy from ")):
+                    cur.header_ok &= cur.move_source is None
+                    cur.move_source = name
                 else:
-                    cur.rename_names = (*cur.rename_names, name)
+                    cur.header_ok &= cur.move_destination is None
+                    cur.move_destination = name
             elif line.startswith(("old mode ", "similarity index ", "dissimilarity index ")):
                 pass
             elif line == "GIT binary patch":
@@ -1084,14 +1098,15 @@ def check_entries(
     for entry in entries:
         if not entry.mode_unspecified or entry.is_symlink or entry.deleted:
             continue
-        for candidate in entry.candidates:
-            if _structural_rule(candidate) is not None:
+        pairs = [entry.move] if entry.move else [(c, c) for c in entry.candidates]
+        for candidate, destination in pairs:
+            if _structural_rule(candidate) is not None or _structural_rule(destination) is not None:
                 continue
             on_disk = real_root.joinpath(*_path_parts(candidate))
             if not on_disk.is_symlink():
                 continue
             resulting = entry.replacement_target if entry.replaces_content else _read_link(on_disk)
-            key = "/".join(_path_parts(candidate))
+            key = "/".join(_path_parts(destination))
             implicit_links.append((key, resulting))
             proposed_links[key] = tuple(dict.fromkeys((*proposed_links.get(key, ()), resulting)))
 

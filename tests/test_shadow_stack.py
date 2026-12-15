@@ -3126,3 +3126,21 @@ def test_ci_workflow_supplies_a_trusted_patch_guard_base() -> None:
         "shadow-stack gate all"
     )
     assert "exit 1" in workflow
+
+
+@pytest.mark.parametrize("operation", ["rename", "copy"])
+@pytest.mark.parametrize(
+    ("destination", "rule"), [("link", "symlink-escape"), ("work/link", "frozen-path")]
+)
+def test_relocated_link_checked_at_destination(
+    tmp_path: Path, operation: str, destination: str, rule: str
+) -> None:
+    source = tmp_path / "deep" / "nested" / "link"
+    source.parent.mkdir(parents=True)
+    source.symlink_to("../specs/traces/t")
+    diff = (
+        f"diff --git a/deep/nested/link b/{destination}\nsimilarity index 100%\n"
+        f"{operation} from deep/nested/link\n{operation} to {destination}\n"
+    )
+    report = run_patch_guard(tmp_path, _GUARD_CFG, diff_text=diff)
+    assert (destination, rule) in [(f.path, f.rule) for f in report.findings]
