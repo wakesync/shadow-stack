@@ -3154,3 +3154,13 @@ def test_proposed_component_before_parent_step(tmp_path: Path) -> None:
     assert [(f.path, f.rule) for f in check_entries(tmp_path, _GUARD_CFG, entries)] == [
         ("link", "frozen-path")
     ]
+
+
+@pytest.mark.parametrize("existing", ["prefix\nold", "old\nsuffix", "different"])
+def test_content_edit_requires_complete_preimage(tmp_path: Path, existing: str) -> None:
+    (tmp_path / "link").symlink_to(existing)
+    report = run_patch_guard(
+        tmp_path, _GUARD_CFG, diff_text=_content_only_link_diff("link", "old", "new")
+    )
+    assert report.verdict == "FAILED"
+    assert any("cannot be determined" in f.message for f in report.findings)

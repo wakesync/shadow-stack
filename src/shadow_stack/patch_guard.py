@@ -106,6 +106,7 @@ class PatchEntry:
     # destination is a symlink has to be read from disk.
     mode_unspecified: bool = False
     replaces_content: bool = False
+    removed_target: str | None = None
     move: tuple[str, str] | None = None
     replacement_target: str | None = None
 
@@ -329,6 +330,9 @@ class _Section:
     added_lines: int = 0
     has_hunks: bool = False
     has_context: bool = False
+    single_replacement: bool = False
+    removed_text: str | None = None
+    new_no_newline: bool = False
 
     def raw_names(self) -> tuple[str, ...]:
         names: list[str] = []
@@ -383,7 +387,11 @@ def _section_to_entry(section: _Section) -> tuple[PatchEntry | None, PatchGuardF
     mode_unspecified = section.new_mode is None and not section.deleted
     replaces_content = section.has_hunks or section.is_binary
     whole_body = section.has_hunks and not section.has_context and section.added_lines == 1
-    replacement = section.added_text if (mode_unspecified and whole_body) else None
+    replacement = (
+        section.added_text
+        if whole_body and section.single_replacement and section.new_no_newline
+        else None
+    )
     return (
         PatchEntry(
             path=display,
@@ -397,6 +405,7 @@ def _section_to_entry(section: _Section) -> tuple[PatchEntry | None, PatchGuardF
             move=(section.move_source, section.move_destination)
             if section.move_source and section.move_destination
             else None,
+            removed_target=section.removed_text,
             replacement_target=replacement,
         ),
         None,
@@ -481,6 +490,9 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
             old_left = int(match.group(1)) if match.group(1) is not None else 1
             new_left = int(match.group(2)) if match.group(2) is not None else 1
             i += 1
+            cur.single_replacement = not cur.has_hunks and bool(
+                re.match(r"^@@ -1(?:,1)? \+1(?:,1)? @@", line)
+            )
             cur.has_hunks = True
             added: list[str] = []
             while old_left > 0 or new_left > 0:
@@ -493,11 +505,17 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
                     continue
                 if body.startswith("+") and new_left > 0:
                     new_left -= 1
-                    added.append(body[1:].rstrip("\r"))
+                    added.append(body[1:])
+                    cur.new_no_newline = (
+                        i + 1 < n and lines[i + 1] == r"\ No newline at end of file"
+                    )
                     if "\0" in body:
                         cur.is_binary = True
                 elif body.startswith("-") and old_left > 0:
                     old_left -= 1
+                    cur.removed_text = body[1:] + (
+                        "" if i + 1 < n and lines[i + 1] == r"\ No newline at end of file" else "\n"
+                    )
                 elif (body.startswith(" ") or body in ("", "\r")) and old_left > 0 and new_left > 0:
                     old_left -= 1
                     new_left -= 1
@@ -962,7 +980,10 @@ def check_entries(
             on_disk = real_root.joinpath(*_path_parts(candidate))
             if not on_disk.is_symlink():
                 continue
-            resulting = entry.replacement_target if entry.replaces_content else _read_link(on_disk)
+            existing = _read_link(on_disk)
+            resulting = existing
+            if entry.replaces_content:
+                resulting = entry.replacement_target if existing == entry.removed_target else None
             key = "/".join(_path_parts(destination))
             implicit_links.append((key, resulting))
             proposed_links[key] = tuple(dict.fromkeys((*proposed_links.get(key, ()), resulting)))
