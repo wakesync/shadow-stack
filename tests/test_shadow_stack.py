@@ -2786,3 +2786,64 @@ def test_patch_guard_parser_reports_entry_shapes() -> None:
     )
     assert deleted[0].deleted is True
     assert deleted[0].path == "gone.txt"
+
+
+_GOOD_SECTION = (
+    "diff --git a/x.txt b/x.txt\nindex 1111111..2222222 100644\n"
+    "--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n"
+)
+
+
+@pytest.mark.parametrize(
+    "trailing",
+    [
+        # ed-style script touching a frozen trace after a clean unified section.
+        "diff -e specs/traces/t.itf.json\n1c\n{}\n.\n",
+        # Normal-format diff body with no file header at all.
+        "1c1\n< old\n---\n> new\n",
+        # Unknown patch envelope.
+        "*** Begin Patch\n*** Update File: specs/traces/t.itf.json\n",
+        "garbage that is not a diff record\n",
+    ],
+)
+def test_parse_rejects_unsupported_section_after_recognized_section(trailing: str) -> None:
+    entries, findings = parse_unified_diff(_GOOD_SECTION + trailing)
+    assert [e.path for e in entries] == ["x.txt"]
+    assert any(f.rule == "malformed-diff" for f in findings)
+
+    # The same content ahead of the recognized section is rejected as well.
+    _, leading_findings = parse_unified_diff(trailing + _GOOD_SECTION)
+    assert any(f.rule == "malformed-diff" for f in leading_findings)
+
+
+def test_run_patch_guard_fails_closed_on_partially_inspected_diff(tmp_path: Path) -> None:
+    clean = run_patch_guard(tmp_path, _GUARD_CFG, diff_text=_GOOD_SECTION)
+    assert clean.verdict == "PASSED"
+
+    mixed = run_patch_guard(
+        tmp_path,
+        _GUARD_CFG,
+        diff_text=_GOOD_SECTION + "diff -e specs/traces/t.itf.json\n1c\n{}\n.\n",
+    )
+    assert mixed.verdict == "FAILED"
+    assert mixed.files_checked == 1
+    assert any(f.rule == "malformed-diff" for f in mixed.findings)
+
+
+def test_parse_still_accepts_normal_git_and_plain_diff_structure() -> None:
+    text = (
+        "diff --git a/old.txt b/new.txt\nold mode 100644\nnew mode 100755\n"
+        "similarity index 90%\nrename from old.txt\nrename to new.txt\n"
+        "index 1111111..2222222\n--- a/old.txt\n+++ b/new.txt\n"
+        "@@ -1,2 +1,2 @@ def ctx():\n ctx\n-a\n+b\n\\ No newline at end of file\n"
+        "\n"
+        "diff -u -r left/y.txt right/y.txt\n"
+        "--- left/y.txt\t2026-01-01 00:00:00\n+++ right/y.txt\t2026-01-01 00:00:01\n"
+        "@@ -1 +1 @@\n-a\n+b\n"
+        "diff --git a/img.bin b/img.bin\nindex 1111111..2222222 100644\n"
+        "GIT binary patch\nliteral 5\nMcmZQzU|?imU}9uq00961\n\nliteral 0\nHcmV?d00001\n\n"
+    )
+    entries, findings = parse_unified_diff(text)
+    assert findings == []
+    assert [e.path for e in entries] == ["new.txt", "right/y.txt", "img.bin"]
+    assert entries[2].is_binary is True

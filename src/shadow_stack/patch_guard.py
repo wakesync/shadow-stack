@@ -57,6 +57,8 @@ _GIT_INTERNAL_NAMES: frozenset[str] = frozenset({".git", "git~1"})
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _BINARY_FILES_RE = re.compile(r"^Binary files .* differ$")
+_BINARY_BLOCK_RE = re.compile(r"^(?:literal|delta) \d+$")
+_BASE85_LINE_RE = re.compile(r"^[A-Za-z][0-9A-Za-z!#$%&()*+;<=>?@^_`{|}~-]+$")
 _C_ESCAPES: dict[str, int] = {
     "a": 7,
     "b": 8,
@@ -288,6 +290,19 @@ def _strip_first_component(path: str) -> str | None:
     return tail or None
 
 
+def _skip_git_binary_payload(lines: list[str], start: int) -> int:
+    """Return the index just past the base85 blocks of a `GIT binary patch`."""
+    i = start
+    n = len(lines)
+    while i < n and _BINARY_BLOCK_RE.match(lines[i].rstrip("\r")):
+        i += 1
+        while i < n and lines[i].rstrip("\r") and _BASE85_LINE_RE.match(lines[i].rstrip("\r")):
+            i += 1
+        if i < n and not lines[i].rstrip("\r"):
+            i += 1
+    return i
+
+
 @dataclass
 class _Section:
     git: bool
@@ -370,6 +385,7 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
     sections: list[_Section] = []
     findings: list[PatchGuardFinding] = []
     cur: _Section | None = None
+    unrecognized_run = False
     i = 0
     n = len(lines)
 
@@ -462,7 +478,18 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
                 cur.added_text += "\n".join(added)
             continue
 
+        if not line.strip():
+            unrecognized_run = False
+            i += 1
+            continue
+
+        if line.startswith("\\ ") and cur is not None and cur.has_file_header:
+            # "\ No newline at end of file" trailing a fully counted hunk.
+            i += 1
+            continue
+
         if cur is not None and cur.git and not cur.has_file_header:
+            recognized = True
             if line.startswith("new file mode "):
                 cur.new_mode = line[len("new file mode ") :].strip()
             elif line.startswith("new mode "):
@@ -480,11 +507,45 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
                     cur.header_ok = False
                 else:
                     cur.rename_names = (*cur.rename_names, name)
-            elif line == "GIT binary patch" or _BINARY_FILES_RE.match(line):
+            elif line.startswith(("old mode ", "similarity index ", "dissimilarity index ")):
+                pass
+            elif line == "GIT binary patch":
                 cur.is_binary = True
-        elif _BINARY_FILES_RE.match(line):
+                i = _skip_git_binary_payload(lines, i + 1) - 1
+            elif _BINARY_FILES_RE.match(line):
+                cur.is_binary = True
+            else:
+                recognized = False
+            if recognized:
+                unrecognized_run = False
+                i += 1
+                continue
+
+        if (
+            line.startswith("diff ")
+            and i + 2 < n
+            and lines[i + 1].startswith("--- ")
+            and lines[i + 2].startswith("+++ ")
+        ):
+            # Command line echoed by plain `diff -u -r`; the ---/+++ pair that
+            # follows opens its own section and is parsed on the next pass.
+            cur = None
+            unrecognized_run = False
+            i += 1
+            continue
+
+        if _BINARY_FILES_RE.match(line):
             # Plain `diff -r` output reports binaries without any file header.
             malformed(i + 1, "Binary difference reported without a parseable file header")
+        elif not unrecognized_run:
+            # Anything left over is input the parser did not inspect. Passing it
+            # through would approve a change set that was only partly checked.
+            malformed(
+                i + 1,
+                "Unrecognized content outside a diff hunk; the input may hold an "
+                "unsupported patch section (fail-closed)",
+            )
+        unrecognized_run = True
         i += 1
 
     entries: list[PatchEntry] = []
