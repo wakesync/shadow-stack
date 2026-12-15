@@ -48,6 +48,12 @@ REQUIRED_VARS = (
     "families",
     "attempts",
     "sigCounts",
+    "recorded",
+    "continuesPerSig",
+    "continuesPerDiff",
+    "stagnantRun",
+    "totalContinues",
+    "mbt::nondetPicks",
     "diffCounts",
     "reviewers",
     "lastKind",
@@ -389,6 +395,24 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
         sig_hashes: dict[Any, str] = {}
         diff_hashes: dict[Any, str] = {}
 
+        observed: list[dict[str, Any]] = []
+        saved_rows: list[tuple[Any, ...]] = []
+        stagnant = continues = 0
+        sig_continues: dict[Any, int] = {}
+        diff_continues: dict[Any, int] = {}
+
+        def witnesses(state: dict[str, Any], idx: int) -> None:
+            check(state["recorded"] == len(observed), f"state {idx}: recorded count differs")
+            check(state["totalContinues"] == continues, f"state {idx}: totalContinues differs")
+            check(state["stagnantRun"] == stagnant, f"state {idx}: stagnantRun differs")
+            for name, counts in (
+                ("continuesPerSig", sig_continues),
+                ("continuesPerDiff", diff_continues),
+            ):
+                modeled = {k: v for k, v in state[name].items() if v != 0}
+                check(modeled == counts, f"state {idx}: {name} differs")
+
+        witnesses(first, 0)
         for idx, state in enumerate(states[1:], start=1):
             kind = str(state["lastKind"])
             check(kind in ("pass", "fail", "missing"), f"state {idx}: unknown lastKind {kind!r}")
@@ -441,13 +465,48 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                 f"state {idx}: {len(saved_attempts)} attempts persisted, model has "
                 f"{len(model_attempts)}",
             )
-            if model_attempts:
-                check(
-                    bool(saved_attempts[-1]["passed"]) == bool(model_attempts[-1]["passed"])
-                    and sorted(saved_attempts[-1]["failing_gates"])
-                    == sorted(model_attempts[-1]["failing"]),
-                    f"state {idx}: last persisted attempt differs from the model",
+            if decision.decision != "ESCALATE_MISSING_RECEIPT":
+                passed = decision.decision == "COMPLETE"
+                sigs = decision.failure_signatures
+                gates = frozenset(sig.rsplit(":", 1)[0] for sig in sigs)
+                same = observed and observed[-1]["failing"] == gates
+                stagnant = 0 if passed else stagnant + 1 if same else 1
+                # A pass carries no error in Python; the model retains its unused input pick.
+                err = state["mbt::nondetPicks"]["err"]["value"] if passed else state["lastErr"]
+                observed.append(dict(passed=passed, failing=gates, err=err, diff=diff_id))
+                saved_rows.append(
+                    (
+                        len(observed),
+                        passed,
+                        sorted(gates),
+                        sorted(sigs),
+                        decision.diff_hash,
+                        state["lastAuthor"] or None,
+                        state["lastReviewer"] or None,
+                    )
                 )
+                if decision.decision == "CONTINUE":
+                    continues += 1
+                    for gate in gates:
+                        key = (gate, err)
+                        sig_continues[key] = sig_continues.get(key, 0) + 1
+                    if diff_id:
+                        diff_continues[diff_id] = diff_continues.get(diff_id, 0) + 1
+            check(model_attempts == observed, f"state {idx}: modeled attempt ledger differs")
+            rows = [
+                (
+                    r["attempt"],
+                    r["passed"],
+                    sorted(r["failing_gates"]),
+                    sorted(r["failure_signatures"]),
+                    r["diff_hash"],
+                    r["author_family"],
+                    r["reviewer_family"],
+                )
+                for r in saved_attempts
+            ]
+            check(rows == saved_rows, f"state {idx}: persisted attempt ledger differs")
+            witnesses(state, idx)
             check(
                 list(persisted["recent_reviewers"]) == list(state["reviewers"]),
                 f"state {idx}: persisted reviewers {persisted['recent_reviewers']}, "

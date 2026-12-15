@@ -1994,3 +1994,18 @@ def test_write_replay_requires_correct_last_path(tmp_path: Path) -> None:
     path.write_text(json.dumps(data))
     result = _run_adapter(script, path, mutant=False)
     assert result.returncode == 1 and "changed paths do not match lastPath" in result.stderr
+
+
+@pytest.mark.parametrize("field", ["attempts", "totalContinues", "stagnantRun"])
+def test_doom_loop_replay_rejects_corrupt_history(tmp_path: Path, field: str) -> None:
+    script, trace, _ = _SPEC_ADAPTERS[0]
+    data = json.loads((_REPO_ROOT / trace).read_text())
+    last = data["states"][-1]
+    if field == "attempts":
+        last[field][0]["diff"] = "wrong"
+    else:
+        last[field]["#bigint"] = "999"
+    path = tmp_path / "wrong-history.json"
+    path.write_text(json.dumps(data))
+    result = _run_adapter(script, path, mutant=False)
+    assert result.returncode == 1 and "replay mismatch" in result.stderr
