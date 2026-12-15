@@ -39,6 +39,7 @@ shadow-stack replay
 Shadow Stack runs its own gates on itself from commit 1:
 
 ```bash
+npm install --global @informalsystems/quint@0.33.1
 uv sync
 uv run shadow-stack doctor
 uv run shadow-stack gate all

@@ -10,6 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install pinned Quint simulator
+        run: |
+          npm install --global @informalsystems/quint@0.33.1
+          test "$(quint --version)" = 0.33.1
       - uses: astral-sh/setup-uv@v5
       - name: Install Python and locked dev dependencies
         run: uv sync --locked

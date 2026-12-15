@@ -28,8 +28,11 @@ from shadow_stack.config import (
 )
 from shadow_stack.doom_loop import (
     DoomLoopGuard,
+    LoopDecision,
     compute_diff_hash,
+    extract_failure_signatures,
     normalize_failure_signature,
+    run_level_failure_marker,
     select_next_reviewer_family,
 )
 from shadow_stack.hygiene import run_hygiene_check
@@ -383,6 +386,211 @@ def test_doom_loop_breakers_and_reviewer_rotation(tmp_path: Path) -> None:
         )
         == "openai"
     )
+
+
+def _run_level_receipt(tmp_path: Path, name: str, **fields: Any) -> Path:
+    payload: dict[str, Any] = {"verdict": "INFRA_FAIL", "ok": False, "expected_targets": []}
+    payload.update(fields)
+    path = tmp_path / name
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _loop_guard(tmp_path: Path) -> DoomLoopGuard:
+    cfg = DoomLoopConfig(
+        max_retries_per_signature=2,
+        max_identical_diff_count=2,
+        max_consecutive_same_test_fail=3,
+        reviewer_families=("anthropic", "openai", "google"),
+    )
+    return DoomLoopGuard(tmp_path / "loop", cfg)
+
+
+def test_doom_loop_run_level_failure_extraction_is_deterministic() -> None:
+    empty: dict[str, Any] = {
+        "verdict": "INFRA_FAIL",
+        "ok": False,
+        "error": "No gate targets configured or requested (fail-closed)",
+        "expected_targets": [],
+        "gates": [],
+    }
+    failing, sigs = extract_failure_signatures(empty)
+    assert failing == ("__run__:INFRA_FAIL",)
+    assert sigs == (
+        normalize_failure_signature(
+            "__run__:INFRA_FAIL", "No gate targets configured or requested (fail-closed)"
+        ),
+    )
+    assert extract_failure_signatures(dict(empty)) == (failing, sigs)
+
+    # No error text falls back to a fixed placeholder, never to an empty signature set.
+    for no_error in ({}, {"error": ""}, {"error": None}, {"error": "   "}):
+        bare: dict[str, Any] = {"verdict": "INFRA_FAIL", "ok": False, "gates": [], **no_error}
+        assert extract_failure_signatures(bare) == (
+            ("__run__:INFRA_FAIL",),
+            (normalize_failure_signature("__run__:INFRA_FAIL", "empty-gates"),),
+        )
+
+    # Volatile noise in the run-level error is normalized like any gate error.
+    noisy_a: dict[str, Any] = {
+        **empty,
+        "error": "self-check failed at /tmp/a1/r.json:12 2026-12-08T10:00:00Z",
+    }
+    noisy_b: dict[str, Any] = {
+        **empty,
+        "error": "self-check failed at /tmp/b2/r.json:99 2026-12-09T11:22:33Z",
+    }
+    assert extract_failure_signatures(noisy_a) == extract_failure_signatures(noisy_b)
+    # Distinct errors and distinct verdicts get distinct budgets.
+    assert extract_failure_signatures(noisy_a)[1] != sigs
+    failed_run: dict[str, Any] = {**empty, "verdict": "FAILED"}
+    assert extract_failure_signatures(failed_run)[0] == ("__run__:FAILED",)
+    assert extract_failure_signatures(failed_run)[1] != sigs
+
+    # Every shape of "nobody is blamed" is covered, not only `gates: []`.
+    all_passed: list[dict[str, Any]] = [
+        {"gate": "lint", "verdict": "PASSED", "ok": True, "tree_clean": True, "commands": []}
+    ]
+    for gates_value in ("not-a-list", None, {"lint": "FAILED"}, ["junk", 3], all_passed):
+        shaped: dict[str, Any] = {**empty, "gates": gates_value}
+        assert extract_failure_signatures(shaped) == (failing, sigs), gates_value
+    no_gates_key = {k: v for k, v in empty.items() if k != "gates"}
+    assert extract_failure_signatures(no_gates_key) == (failing, sigs)
+
+    # Verdict and ok disagree: still non-passing, still attributed.
+    assert extract_failure_signatures({"verdict": "PASSED", "ok": False, "gates": []})[0] == (
+        "__run__:PASSED_NOT_OK",
+    )
+    assert extract_failure_signatures({"verdict": "PASSED", "ok": "true", "gates": []})[0] == (
+        "__run__:PASSED_NOT_OK",
+    )
+    assert extract_failure_signatures({"verdict": "INFRA_FAIL", "ok": True, "gates": []})[0] == (
+        "__run__:INFRA_FAIL",
+    )
+    # Missing, non-string, or hostile verdicts yield a bounded, safe marker.
+    assert run_level_failure_marker({}) == "__run__:UNKNOWN"
+    assert run_level_failure_marker({"verdict": 7}) == "__run__:UNKNOWN"
+    assert run_level_failure_marker({"verdict": "  "}) == "__run__:UNKNOWN"
+    hostile = run_level_failure_marker({"verdict": "A B/../c\n" + "x" * 200})
+    assert hostile.startswith("__run__:A_B_.._c_") and len(hostile) <= len("__run__:") + 40
+
+    # A genuinely passing receipt and a receipt with a real failing gate are unchanged.
+    assert extract_failure_signatures(
+        {"verdict": "PASSED", "ok": True, "expected_targets": ["lint"], "gates": all_passed}
+    ) == ((), ())
+    assert extract_failure_signatures({"verdict": "PASSED", "ok": True, "gates": []}) == ((), ())
+    real: dict[str, Any] = {
+        "verdict": "FAILED",
+        "ok": False,
+        "error": "run-level text must not add a second signature",
+        "gates": [{"gate": "test", "verdict": "FAILED", "error": "boom", "commands": []}],
+    }
+    assert extract_failure_signatures(real) == (
+        ("test",),
+        (normalize_failure_signature("test", "boom"),),
+    )
+
+
+def test_doom_loop_run_level_infra_fail_hits_retry_budget(tmp_path: Path) -> None:
+    guard = _loop_guard(tmp_path)
+    receipt = _run_level_receipt(
+        tmp_path, "empty.json", error="No gate targets configured or requested", gates=[]
+    )
+    decisions = [
+        guard.record_attempt(task_id="budget", receipt_path=receipt, diff_text=f"+try = {i}")
+        for i in range(1, 5)
+    ]
+    assert [d.decision for d in decisions] == [
+        "CONTINUE",
+        "CONTINUE",
+        "ESCALATE_RETRY_BUDGET",
+        "ESCALATE_RETRY_BUDGET",
+    ]
+    assert all(len(d.failure_signatures) == 1 for d in decisions)
+    assert decisions[2].should_escalate is True
+    assert decisions[2].failure_signatures[0].startswith("__run__:INFRA_FAIL:")
+    state = guard.load_state("budget")
+    assert state["signature_counts"] == {decisions[0].failure_signatures[0]: 4}
+    assert [a["failing_gates"] for a in state["attempts"]] == [["__run__:INFRA_FAIL"]] * 4
+
+    # Same behaviour with no diff at all (the shape that used to loop forever).
+    no_diff = [
+        guard.record_attempt(task_id="no-diff", receipt_path=receipt, diff_text="")
+        for _ in range(3)
+    ]
+    assert [d.decision for d in no_diff] == ["CONTINUE", "CONTINUE", "ESCALATE_RETRY_BUDGET"]
+
+
+def test_doom_loop_run_level_infra_fail_hits_stagnation(tmp_path: Path) -> None:
+    guard = _loop_guard(tmp_path)
+    # A different run-level error every time never exhausts one signature
+    # budget, so only the stagnation breaker can stop this loop.
+    decisions: list[LoopDecision] = []
+    for i in range(1, 4):
+        receipt = _run_level_receipt(tmp_path, f"r{i}.json", error=f"distinct cause {i}", gates=[])
+        decisions.append(guard.record_attempt(task_id="stag", receipt_path=receipt, diff_text=""))
+    assert [d.decision for d in decisions] == ["CONTINUE", "CONTINUE", "ESCALATE_STAGNANT_FAILURE"]
+    assert len({d.failure_signatures for d in decisions}) == 3
+    assert "__run__:INFRA_FAIL" in decisions[2].reason
+
+    # A change of run verdict is a change of failing set and restarts the run.
+    guard.reset("stag")
+    kinds = ["INFRA_FAIL", "INFRA_FAIL", "FAILED", "FAILED", "FAILED"]
+    mixed: list[LoopDecision] = []
+    for i, verdict in enumerate(kinds):
+        receipt = _run_level_receipt(
+            tmp_path, f"m{i}.json", verdict=verdict, error=f"cause {i}", gates=[]
+        )
+        mixed.append(guard.record_attempt(task_id="stag", receipt_path=receipt, diff_text=""))
+    assert [d.decision for d in mixed] == [
+        "CONTINUE",
+        "CONTINUE",
+        "CONTINUE",
+        "CONTINUE",
+        "ESCALATE_STAGNANT_FAILURE",
+    ]
+
+    # Passing receipts are unaffected and still complete.
+    ok = tmp_path / "ok.json"
+    ok.write_text(
+        json.dumps(
+            {
+                "verdict": "PASSED",
+                "ok": True,
+                "expected_targets": ["lint"],
+                "gates": [
+                    {
+                        "gate": "lint",
+                        "verdict": "PASSED",
+                        "ok": True,
+                        "tree_clean": True,
+                        "commands": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    done = guard.record_attempt(task_id="stag", receipt_path=ok, diff_text="")
+    assert done.decision == "COMPLETE" and done.failure_signatures == ()
+
+
+def test_doom_loop_never_continues_forever_on_real_empty_run_receipt(tmp_path: Path) -> None:
+    # End to end: the gate runner's own run-level INFRA_FAIL receipt (no gates
+    # configured) must be stopped by the loop guard within the retry budget.
+    _write_toml(tmp_path, '[project]\nname = "empty"\n')
+    cfg = load_config(tmp_path)
+    guard = DoomLoopGuard(tmp_path / cfg.doom_loop.state_dir, cfg.doom_loop)
+    seen: list[str] = []
+    for _ in range(cfg.doom_loop.max_retries_per_signature + 1):
+        summary = run_gates(cfg, ["all"], use_cache=False)
+        assert summary.verdict == "INFRA_FAIL" and summary.gates == ()
+        decision = guard.record_attempt(
+            task_id="e2e", receipt_path=summary.receipt_path, diff_text=""
+        )
+        seen.append(decision.decision)
+    assert seen[-1] == "ESCALATE_RETRY_BUDGET"
+    assert set(seen[:-1]) == {"CONTINUE"}
 
 
 def test_replay_kills_mutant_and_catches_surviving_mutant(tmp_path: Path) -> None:
@@ -1579,3 +1787,248 @@ assert.equal(decode(Number.MAX_SAFE_INTEGER), 9007199254740991n);
 assert.equal(decode({"#bigint": "9007199254740993"}), 9007199254740993n);
 """
     subprocess.run(["bun", "-e", script], cwd=tmp_path, check=True)
+
+
+# --------------------------------------------------------------------------
+# Formal-spec replay adapters (specs/doom_loop.qnt, specs/step_cache.qnt)
+# --------------------------------------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_SPEC_ADAPTERS = (
+    ("tests/replay_doom_loop_adapter.py", "specs/traces/doom_loop.itf.json", 12),
+    ("tests/replay_step_cache_adapter.py", "specs/traces/step_cache.itf.json", 9),
+)
+
+
+def _run_adapter(script: str, trace: Path, *, mutant: bool) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if k != "REPLAY_MUTANT"}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if mutant:
+        env["REPLAY_MUTANT"] = "1"
+    return subprocess.run(
+        [sys.executable, "-B", str(_REPO_ROOT / script), str(trace)],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(("script", "trace_rel", "mutant_count"), _SPEC_ADAPTERS)
+def test_spec_replay_adapters_pass_baseline_and_kill_every_mutant(
+    script: str, trace_rel: str, mutant_count: int
+) -> None:
+    trace = _REPO_ROOT / trace_rel
+    baseline = _run_adapter(script, trace, mutant=False)
+    assert baseline.returncode == 0, baseline.stderr
+    mutated = _run_adapter(script, trace, mutant=True)
+    assert mutated.returncode == 1, mutated.stdout + mutated.stderr
+    # Every mutant is killed individually, by a model mismatch rather than a crash.
+    assert mutated.stderr.count("mutant killed: ") == mutant_count
+    assert f"all {mutant_count} mutants killed" in mutated.stderr
+    assert "NOT killed" not in mutated.stdout
+
+
+@pytest.mark.parametrize(("script", "trace_rel", "mutant_count"), _SPEC_ADAPTERS)
+def test_spec_replay_adapters_reject_tampered_traces(
+    script: str, trace_rel: str, mutant_count: int, tmp_path: Path
+) -> None:
+    del mutant_count
+    original: Any = json.loads((_REPO_ROOT / trace_rel).read_text(encoding="utf-8"))
+
+    def run_with(mutate: Any) -> subprocess.CompletedProcess[str]:
+        data: Any = json.loads(json.dumps(original))
+        mutate(data["states"])
+        path = tmp_path / "tampered.itf.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return _run_adapter(script, path, mutant=False)
+
+    def flip_outcome(states: list[dict[str, Any]]) -> None:
+        # Make the model claim the opposite of what the implementation does.
+        for state in states[1:]:
+            if state.get("lastDecision") == "CONTINUE":
+                state["lastDecision"] = "ESCALATE_RETRY_BUDGET"
+                return
+            if state.get("lastOp") == "put":
+                state["lastAccepted"] = not state["lastAccepted"]
+                return
+        raise AssertionError("trace has no step to tamper with")
+
+    def drop_variable(states: list[dict[str, Any]]) -> None:
+        for state in states:
+            state.pop("lastDecision", None)
+            state.pop("lastAccepted", None)
+
+    def truncate(states: list[dict[str, Any]]) -> None:
+        del states[1:]
+
+    for mutate in (flip_outcome, drop_variable, truncate):
+        result = run_with(mutate)
+        assert result.returncode == 1, f"{mutate.__name__}: {result.stdout}{result.stderr}"
+        assert "replay mismatch" in result.stderr
+
+
+def test_step_cache_replay_rejects_out_of_workspace_trace_paths(tmp_path: Path) -> None:
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("untouched\n", encoding="utf-8")
+    original: Any = json.loads(
+        (_REPO_ROOT / "specs/traces/step_cache.itf.json").read_text(encoding="utf-8")
+    )
+
+    for bad_key in (str(sentinel), "../escape.py"):
+        data: Any = json.loads(json.dumps(original))
+        data["states"][0]["files"]["#map"].append([bad_key, "v1"])
+        bad_trace = tmp_path / "bad_paths.itf.json"
+        bad_trace.write_text(json.dumps(data), encoding="utf-8")
+        res = _run_adapter("tests/replay_step_cache_adapter.py", bad_trace, mutant=False)
+        assert res.returncode == 1, res.stdout + res.stderr
+        assert "replay mismatch" in res.stderr
+    assert sentinel.read_text(encoding="utf-8") == "untouched\n"
+
+
+def test_replay_mutant_mode_never_reports_a_kill_it_did_not_earn(tmp_path: Path) -> None:
+    sys.path.insert(0, str(_REPO_ROOT / "tests"))
+    try:
+        import replay_support as support
+    finally:
+        sys.path.pop(0)
+
+    trace = tmp_path / "t.itf.json"
+    trace.write_text("{}", encoding="utf-8")
+    argv = ["adapter.py", str(trace)]
+
+    def mismatch(_trace: Path, _module: Any) -> None:
+        raise support.ReplayMismatch("diverged")
+
+    def crash(_trace: Path, _module: Any) -> None:
+        raise KeyError("unrelated")
+
+    def survive(_trace: Path, _module: Any) -> None:
+        return None
+
+    applies = support.Mutant(
+        name="applies",
+        description="real anchor",
+        module="shadow_stack.cache",
+        replacements=(
+            (
+                'CACHE_SCHEMA_VERSION = "shadow-stack-step-cache-v1"',
+                "CACHE_SCHEMA_VERSION = 'x'",
+                1,
+            ),
+        ),
+    )
+    stale = support.Mutant(
+        name="stale",
+        description="anchor no longer in the source",
+        module="shadow_stack.cache",
+        replacements=(("this text is not in cache.py", "x", 1),),
+    )
+
+    def run(replay: Any, mutants: tuple[Any, ...], *, mutant_mode: bool) -> int:
+        previous = os.environ.pop("REPLAY_MUTANT", None)
+        if mutant_mode:
+            os.environ["REPLAY_MUTANT"] = "1"
+        try:
+            return int(support.run_adapter_main(argv, script="a", replay=replay, mutants=mutants))
+        finally:
+            os.environ.pop("REPLAY_MUTANT", None)
+            if previous is not None:
+                os.environ["REPLAY_MUTANT"] = previous
+
+    # Baseline: 0 when the replay agrees, 1 on a mismatch.
+    assert run(survive, (applies,), mutant_mode=False) == 0
+    assert run(mismatch, (applies,), mutant_mode=False) == 1
+    # Mutant mode exits non-zero (killed) only when every mutant applied and mismatched.
+    assert run(mismatch, (applies,), mutant_mode=True) == 1
+    assert run(survive, (applies,), mutant_mode=True) == 0
+    assert run(crash, (applies,), mutant_mode=True) == 0
+    assert run(mismatch, (stale,), mutant_mode=True) == 0
+    assert run(mismatch, (applies, stale), mutant_mode=True) == 0
+    assert run(mismatch, (), mutant_mode=True) == 0
+    # The mutated copy is separate from the imported implementation.
+    import shadow_stack.cache as cache_module
+
+    mutated = support.load_mutant_module(applies)
+    assert mutated.CACHE_SCHEMA_VERSION == "x"
+    assert cache_module.CACHE_SCHEMA_VERSION == "shadow-stack-step-cache-v1"
+    assert support.decode_itf({"#map": [[{"#tup": ["a", {"#bigint": "2"}]}, {"#set": [1]}]]}) == {
+        ("a", 2): frozenset({1})
+    }
+
+
+@pytest.mark.parametrize("reported", [[], ["lint"]])
+def test_incomplete_passing_receipt_is_not_recorded(tmp_path: Path, reported: list[str]) -> None:
+    guard = _loop_guard(tmp_path)
+    receipt = _run_level_receipt(
+        tmp_path,
+        "pass.json",
+        ok=True,
+        verdict="PASSED",
+        expected_targets=["lint", "test"] if reported else ["lint"],
+        gates=[{"gate": g, "ok": True, "verdict": "PASSED", "tree_clean": True} for g in reported],
+    )
+    decision = guard.record_attempt(task_id="bad", receipt_path=receipt, diff_text="")
+    assert decision.decision == "ESCALATE_MISSING_RECEIPT"
+    assert guard.load_state("bad")["attempts"] == []
+
+
+@pytest.mark.parametrize("corruption", ["utf8", "nesting", "integer", "run-error", "gate-message"])
+def test_corrupt_receipt_preserves_existing_attempts(tmp_path: Path, corruption: str) -> None:
+    guard = _loop_guard(tmp_path)
+    receipt = _run_level_receipt(tmp_path, "run.json", gates=[])
+    guard.record_attempt(task_id="decode", receipt_path=receipt, diff_text="")
+    before = guard.load_state("decode")
+    if corruption == "utf8":
+        receipt.write_bytes(b"\xff")
+    elif corruption == "nesting":
+        depth = sys.getrecursionlimit() + 1
+        receipt.write_text("[" * depth + "0" + "]" * depth)
+    elif corruption == "integer":
+        prior = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(640)
+            receipt.write_text("1" * 641)
+            decision = guard.record_attempt(task_id="decode", receipt_path=receipt, diff_text="")
+        finally:
+            sys.set_int_max_str_digits(prior)
+        assert decision.decision == "ESCALATE_MISSING_RECEIPT"
+        assert guard.load_state("decode") == before
+        return
+    else:
+        payload = json.loads(receipt.read_text())
+        if corruption == "run-error":
+            payload["error"] = "\ud800"
+        else:
+            payload["gates"] = [{"gate": "lint", "ok": False, "message": "\ud800"}]
+        receipt.write_text(json.dumps(payload))
+    decision = guard.record_attempt(task_id="decode", receipt_path=receipt, diff_text="")
+    assert decision.decision == "ESCALATE_MISSING_RECEIPT"
+    assert guard.load_state("decode") == before
+
+
+def test_write_replay_requires_correct_last_path(tmp_path: Path) -> None:
+    script, trace, _ = _SPEC_ADAPTERS[1]
+    data = json.loads((_REPO_ROOT / trace).read_text())
+    write = next(s for s in data["states"] if s["lastOp"] == "write")
+    write["lastPath"] = next(p for p, _ in write["files"]["#map"] if p != write["lastPath"])
+    path = tmp_path / "wrong-path.json"
+    path.write_text(json.dumps(data))
+    result = _run_adapter(script, path, mutant=False)
+    assert result.returncode == 1 and "changed paths do not match lastPath" in result.stderr
+
+
+@pytest.mark.parametrize("field", ["attempts", "totalContinues", "stagnantRun"])
+def test_doom_loop_replay_rejects_corrupt_history(tmp_path: Path, field: str) -> None:
+    script, trace, _ = _SPEC_ADAPTERS[0]
+    data = json.loads((_REPO_ROOT / trace).read_text())
+    last = data["states"][-1]
+    if field == "attempts":
+        last[field][0]["diff"] = "wrong"
+    else:
+        last[field]["#bigint"] = "999"
+    path = tmp_path / "wrong-history.json"
+    path.write_text(json.dumps(data))
+    result = _run_adapter(script, path, mutant=False)
+    assert result.returncode == 1 and "replay mismatch" in result.stderr
