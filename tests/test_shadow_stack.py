@@ -3144,3 +3144,13 @@ def test_relocated_link_checked_at_destination(
     )
     report = run_patch_guard(tmp_path, _GUARD_CFG, diff_text=diff)
     assert (destination, rule) in [(f.path, f.rule) for f in report.findings]
+
+
+def test_proposed_component_before_parent_step(tmp_path: Path) -> None:
+    entries = [
+        PatchEntry(path=path, candidates=(path,), is_symlink=True, symlink_target=target)
+        for path, target in [("component", "specs/child"), ("link", "component/../traces/t")]
+    ]
+    assert [(f.path, f.rule) for f in check_entries(tmp_path, _GUARD_CFG, entries)] == [
+        ("link", "frozen-path")
+    ]

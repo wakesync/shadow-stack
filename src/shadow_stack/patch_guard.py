@@ -857,57 +857,6 @@ def _structural_rule(candidate: str) -> tuple[PatchGuardRule, str] | None:
     return None
 
 
-def _expand_proposed_destinations(
-    candidate: str,
-    proposed_links: dict[str, tuple[str | None, ...]],
-    *,
-    _depth: int = 0,
-) -> tuple[bool, list[str]]:
-    """Expand `candidate` through any symlinks introduced in the same change set.
-
-    Returns (escapes_or_cycle, expanded_relative_paths).
-    """
-    if _depth > 16:
-        return True, []
-    parts = _path_parts(candidate)
-    if not parts or not proposed_links:
-        return False, []
-    prefix: list[str] = []
-    for idx, part in enumerate(parts):
-        prefix.append(part)
-        key = "/".join(prefix)
-        if key in proposed_links:
-            rest = "/".join(parts[idx + 1 :])
-            escaped = False
-            expanded: list[str] = []
-            parent = posixpath.dirname(key)
-            for target in proposed_links[key]:
-                if target is None or not target.strip() or "\0" in target or "\n" in target:
-                    escaped = True
-                    continue
-                unified = target.replace("\\", "/")
-                if unified.startswith("/") or _DRIVE_RE.match(unified):
-                    escaped = True
-                    continue
-                joined = posixpath.normpath(
-                    posixpath.join(parent, unified, rest)
-                    if rest
-                    else posixpath.join(parent, unified)
-                )
-                if joined == ".." or joined.startswith("../"):
-                    escaped = True
-                    continue
-                if joined not in ("", "."):
-                    expanded.append(joined)
-                    sub_esc, sub_paths = _expand_proposed_destinations(
-                        joined, proposed_links, _depth=_depth + 1
-                    )
-                    escaped = escaped or sub_esc
-                    expanded.extend(sub_paths)
-            return escaped, list(dict.fromkeys(expanded))
-    return False, []
-
-
 def _link_target_parts(real_root: Path, target: str | None) -> tuple[bool, list[str]] | None:
     """Split a symlink target into (is_root_relative, components). None when unusable."""
     if target is None or not target.strip() or "\0" in target or "\n" in target:
@@ -922,145 +871,53 @@ def _link_target_parts(real_root: Path, target: str | None) -> tuple[bool, list[
     return False, _path_parts(unified)
 
 
-def _resolve_fs_order(real_root: Path, parts: list[str]) -> list[str] | None:
-    """Fully resolve root-relative components the way the filesystem does.
-
-    Each symlink is expanded where it is met, before any later `..` is applied,
-    so `link/..` names the parent of the link's destination rather than the
-    directory holding the link. Returns None when resolution leaves the root,
-    meets an unusable target, or exceeds the hop budget (loop protection).
-    """
-    pending = list(reversed(parts))
-    stack: list[str] = []
-    hops = 0
+def _destinations(
+    root: Path, candidate: str, links: dict[str, tuple[str | None, ...]]
+) -> tuple[bool, set[str]]:
+    """Expand each component before consuming the next, including parent steps."""
+    results = {candidate}
+    pending = [([], _path_parts(candidate), 0)]
+    escaped = False
+    branches = 0
     while pending:
-        part = pending.pop()
-        if part == "..":
-            if not stack:
-                return None
-            stack.pop()
-            continue
-        nxt = real_root.joinpath(*stack, part)
-        if not nxt.is_symlink():
-            stack.append(part)
-            continue
-        hops += 1
-        if hops > _MAX_LINK_HOPS:
-            return None
-        split = _link_target_parts(real_root, _read_link(nxt))
-        if split is None:
-            return None
-        if split[0]:
-            stack = []
-        pending.extend(reversed(split[1]))
-    return stack
-
-
-def _resolve_disk_destination(
-    real_root: Path,
-    candidate: str,
-    proposed_links: dict[str, tuple[str | None, ...]] | None = None,
-) -> tuple[bool, str | None]:
-    """Resolve at most one on-disk symlink hop along `candidate`.
-
-    Single-hop resolution lets the caller interleave proposed link replacements
-    at every intermediate component instead of skipping them with realpath().
-    Components after the hop are applied in filesystem order: a `..` is taken
-    relative to the fully resolved location of what precedes it, never
-    collapsed lexically against a component that may itself be a symlink.
-    Returns (escapes_root, next_rel_posix_or_None).
-    """
-    parts = _path_parts(candidate)
-    if not parts:
-        return False, None
-    current = real_root
-    for idx, part in enumerate(parts):
-        nxt = current / part
-        if nxt.is_symlink():
-            split = _link_target_parts(real_root, _read_link(nxt))
-            if split is None:
-                return True, None
-            stack: list[str] = [] if split[0] else list(parts[:idx])
-            for item in (*split[1], *parts[idx + 1 :]):
-                if item != "..":
-                    stack.append(item)
-                    continue
-                if proposed_links and any(
-                    "/".join(stack[: end + 1]) in proposed_links for end in range(len(stack))
-                ):
-                    # A link changed by this same change set sits under the
-                    # `..`; its final parent cannot be pinned down safely.
-                    return True, None
-                resolved = _resolve_fs_order(real_root, stack)
-                if not resolved:
-                    return True, None
-                stack = resolved[:-1]
-            joined = "/".join(stack)
-            return False, (joined or None)
-        if not os.path.lexists(nxt):
-            return False, None
-        current = nxt
-    return False, None
-
-
-def _symlink_target_escapes(
-    link_path: str,
-    target: str | None,
-    *,
-    real_root: Path | None = None,
-    proposed_links: dict[str, tuple[str | None, ...]] | None = None,
-    _depth: int = 0,
-) -> str | None:
-    """Return a reason when a symlink's target leaves the repository root."""
-    if _depth > 16:
-        return "Symlink chain exceeded maximum resolution depth (fail-closed)"
-    if target is None or not target.strip() or "\0" in target or "\n" in target:
-        return "Symlink target is unreadable or malformed (fail-closed)"
-    unified = target.replace("\\", "/")
-    if unified.startswith("/") or _DRIVE_RE.match(unified):
-        return "Symlink target is an absolute path"
-    parent = posixpath.dirname(link_path.replace("\\", "/"))
-    joined = posixpath.normpath(posixpath.join(parent, unified))
-    if joined == ".." or joined.startswith("../"):
-        return "Symlink target resolves outside the repository root"
-    if proposed_links:
-        raw_parts = [p for p in posixpath.join(parent, unified).split("/") if p not in ("", ".")]
-        prefix_parts: list[str] = []
-        for idx, part in enumerate(raw_parts):
+        stack, parts, hops = pending.pop()
+        for i, part in enumerate(parts):
             if part == "..":
-                if not prefix_parts:
-                    return "Symlink target resolves outside the repository root"
-                prefix_parts.pop()
+                if not stack:
+                    escaped = True
+                    break
+                stack.pop()
                 continue
-            prefix_parts.append(part)
-            prefix_key = "/".join(prefix_parts)
-            if prefix_key in proposed_links:
-                rest = "/".join(raw_parts[idx + 1 :])
-                for hop in proposed_links[prefix_key]:
-                    hop_target = posixpath.join(hop, rest) if (hop and rest) else hop
-                    err = _symlink_target_escapes(
-                        prefix_key,
-                        hop_target,
-                        real_root=real_root,
-                        proposed_links=proposed_links,
-                        _depth=_depth + 1,
-                    )
-                    if err is not None:
-                        return err
-    if real_root is not None:
-        # Resolve components in filesystem order before collapsing '..' so an
-        # intermediate symlink followed by '..' cannot leave the repository.
-        raw_parts = [p for p in posixpath.join(parent, unified).split("/") if p not in ("", ".")]
-        current = real_root
-        for part in raw_parts:
-            if part == "..":
-                current = current.parent
-            else:
-                nxt = current / part
-                current = Path(os.path.realpath(nxt)) if os.path.lexists(nxt) else nxt
-            if current != real_root and not current.is_relative_to(real_root):
-                return "Symlink target resolves through an existing symlink outside the repository root"
-    return None
+            key = "/".join([*stack, part])
+            targets = links.get(key, ())
+            path = root / key
+            if path.is_symlink():
+                targets = tuple(dict.fromkeys((*targets, _read_link(path))))
+            if not targets:
+                stack.append(part)
+                continue
+            if ".." not in parts[i + 1 :]:
+                results.add("/".join([key, *parts[i + 1 :]]))
+            for target in targets:
+                split = _link_target_parts(root, target)
+                if (
+                    split is None
+                    or (split[0] and target in links.get(key, ()))
+                    or hops >= _MAX_LINK_HOPS
+                ):
+                    escaped = True
+                    continue
+                branches += 1
+                if branches > 256:
+                    return True, results
+                pending.append(
+                    ([] if split[0] else stack.copy(), split[1] + parts[i + 1 :], hops + 1)
+                )
+            break
+        else:
+            if stack:
+                results.add("/".join(stack))
+    return escaped, results
 
 
 def check_entries(
@@ -1119,57 +976,25 @@ def check_entries(
                 "resulting target cannot be determined (fail-closed)",
             )
             continue
-        reason = _symlink_target_escapes(
-            link_key, resulting, real_root=real_root, proposed_links=proposed_links
-        )
-        if reason is not None:
-            emit(link_key, "symlink-escape", reason)
 
     for entry in entries:
         for candidate in entry.candidates:
-            # Fixed-point resolution alternating on-disk and proposed symlinks with cycle cap.
-            destinations: list[str] = [candidate]
-            seen_dests: set[str] = {candidate}
-            queue: list[str] = [candidate]
-            steps = 0
-            while queue:
-                if steps >= 32:
+            structural = _structural_rule(candidate)
+            if structural is not None:
+                emit(candidate, *structural)
+                destinations = {candidate}
+            else:
+                escaped, destinations = _destinations(real_root, candidate, proposed_links)
+                if escaped:
                     emit(
                         candidate,
                         "symlink-escape",
-                        "Symlink chain exceeded maximum resolution depth (fail-closed)",
+                        "Link resolution escaped the root or could not be completed",
                     )
-                    break
-                steps += 1
-                cur_path = queue.pop(0)
-                cur_struct = _structural_rule(cur_path)
-                if cur_struct is not None:
-                    emit(candidate, cur_struct[0], cur_struct[1])
-                    continue
-                disk_esc, disk_rel = _resolve_disk_destination(real_root, cur_path, proposed_links)
-                if disk_esc:
-                    emit(
-                        candidate,
-                        "symlink-escape",
-                        "Path resolves through a symlink to a location outside the repository root",
-                    )
-                elif disk_rel is not None and disk_rel not in seen_dests:
-                    seen_dests.add(disk_rel)
-                    destinations.append(disk_rel)
-                    queue.append(disk_rel)
-                prop_esc, prop_dests = _expand_proposed_destinations(cur_path, proposed_links)
-                if prop_esc:
-                    emit(
-                        candidate,
-                        "symlink-escape",
-                        "Path resolves through a proposed symlink to a location outside the repository root",
-                    )
-                for p_dest in prop_dests:
-                    if p_dest not in seen_dests:
-                        seen_dests.add(p_dest)
-                        destinations.append(p_dest)
-                        queue.append(p_dest)
-            for check_path in destinations:
+            for check_path in sorted(destinations):
+                structural = _structural_rule(check_path)
+                if structural is not None:
+                    emit(candidate, *structural)
                 frozen_hit = _first_match(check_path, frozen)
                 if frozen_hit is not None and _first_match(check_path, allowed_frozen) is None:
                     emit(
@@ -1179,17 +1004,6 @@ def check_entries(
                         "(allow explicitly with --allow-frozen or patch_guard.allow_frozen)",
                     )
                     break
-
-        if entry.is_symlink and not entry.deleted:
-            for target in _entry_symlink_targets(entry):
-                reason = _symlink_target_escapes(
-                    entry.path,
-                    target,
-                    real_root=real_root,
-                    proposed_links=proposed_links,
-                )
-                if reason is not None:
-                    emit(entry.path, "symlink-escape", reason)
 
         if (
             entry.is_binary
