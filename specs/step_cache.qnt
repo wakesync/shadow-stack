@@ -8,7 +8,7 @@
 // Verify with:
 //   quint run --invariant=inv --max-samples=300 --max-steps=20 specs/step_cache.qnt
 // Regenerate the replayed trace with:
-//   quint run --invariant=inv --max-samples=300 --max-steps=20 --seed=15 --mbt --out-itf=specs/traces/step_cache.itf.json specs/step_cache.qnt
+//   quint run --invariant=inv --max-samples=300 --max-steps=60 --seed=15 --mbt --out-itf=specs/traces/step_cache.itf.json specs/step_cache.qnt
 //
 // The cache key is modelled as the gate name plus the content of every file its
 // input globs match (absent files included), which is exactly the information

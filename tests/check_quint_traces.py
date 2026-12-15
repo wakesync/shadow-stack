@@ -24,7 +24,7 @@ def main() -> None:
                 "quint",
                 "run",
                 "--invariant=inv",
-                "--max-steps=20",
+                f"--max-steps={60 if model == 'step_cache' else 20}",
                 "--max-samples=300",
                 f"--seed={seed}",
                 "--backend=rust",

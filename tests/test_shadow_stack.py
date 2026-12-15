@@ -1796,7 +1796,7 @@ assert.equal(decode({"#bigint": "9007199254740993"}), 9007199254740993n);
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SPEC_ADAPTERS = (
     ("tests/replay_doom_loop_adapter.py", "specs/traces/doom_loop.itf.json", 12),
-    ("tests/replay_step_cache_adapter.py", "specs/traces/step_cache.itf.json", 8),
+    ("tests/replay_step_cache_adapter.py", "specs/traces/step_cache.itf.json", 9),
 )
 
 

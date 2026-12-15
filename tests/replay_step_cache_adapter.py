@@ -69,6 +69,12 @@ _PUT_VERDICT_CHECK = (
 )
 MUTANTS: tuple[Mutant, ...] = (
     Mutant(
+        name="always-miss",
+        description="get() discards matching receipts",
+        module=_MODULE,
+        replacements=(("return parsed_dict", "return None", 1),),
+    ),
+    Mutant(
         name="caches-non-passing-verdict",
         description="put() accepts FAILED / INFRA_FAIL receipts that claim ok",
         module=_MODULE,
@@ -225,6 +231,7 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
 
         previous = {p: "v1" if p == "src/a.py" else ABSENT for p in ALLOWED_PATHS}
         _write_file(root, "src/a.py", "v1")
+        hits = misses = 0
         for idx, state in enumerate(states):
             files = cast(dict[str, str], state["files"])
             op = str(state["lastOp"])
@@ -273,6 +280,7 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                     f"state {idx}: get({gate}) hit={found is not None}, model {state['lastHit']}",
                 )
                 if found is not None:
+                    hits += 1
                     check(
                         found.get("run") == state["lastHitRun"] and found.get("gate") == gate,
                         f"state {idx}: get({gate}) returned run {found.get('run')}, "
@@ -285,6 +293,7 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                         f"state {idx}: get({gate}) served a non-passing receipt",
                     )
                 else:
+                    misses += 1
                     check(state["lastHitRun"] == NO_RUN, f"state {idx}: model run on a miss")
             else:
                 check(op in ("init", "write"), f"state {idx}: unknown lastOp {op!r}")
@@ -319,6 +328,8 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                 actual_head == expected_head,
                 f"state {idx}: head rows {actual_head} differ from model {expected_head}",
             )
+
+        check(hits >= 1 and misses >= 1, "trace must witness both a cache hit and a miss")
 
 
 def main(argv: list[str] | None = None) -> int:
