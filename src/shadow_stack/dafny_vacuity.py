@@ -3,9 +3,14 @@
 Missing bodies are found by parsing each declaration, loop and ``forall``
 statement header: every clause keyword is followed by one expression, read by
 the recursive-descent parser in ``dafny_expr``. After the last clause the next
-token decides: ``{`` opens the body, the start of another declaration (or a
-``;`` after a statement) means that there is no body, and anything else is a
-parse failure.
+token decides: ``{`` opens the body if it holds statements, the start of
+another declaration (or a ``;`` after a statement) means that there is no
+body, and anything else is a parse failure.
+
+This is a token-level approximation of the reference grammar and not an
+implementation of it. Where it follows the grammar and where it is stricter
+on purpose is listed below. It is never knowingly more lenient: whenever the
+two could disagree about a body, the scanner reports a missing body.
 
 Fail-closed parse policy: a header that does not parse is never resumed by
 guessing. A loop, a ``forall`` statement or a declaration of any kind (lemma,
@@ -34,24 +39,55 @@ Intentional fail-closed choices where token-level analysis is ambiguous:
   declaration are reported.
 * ``static`` trait members are concrete and need bodies like any other member.
 * A ``;`` after a clause (deprecated syntax) does not end a declaration header.
-* At the top level of a clause or guard a ``;`` continues a statement
-  expression (``K(); e``) as follows. In a declaration clause it continues
-  unless a clause, a body or the next declaration follows. After an expression
-  that is exactly a call (``K();``, ``a.K(x);``, also as the last part of a
-  lambda, quantifier, ``if`` or ``var`` expression) it ALWAYS continues, as in
-  the reference grammar, and is never the deprecated terminator of the
-  clause: ``decreases K(); {1}`` is a statement expression whose value is a
-  display, so it has no body, and the deprecated ``requires P(x); ensures Q``
-  does not parse and is reported. Drop that ``;`` or write ``(P(x));``. After
-  any other expression (``x > F(y);``) the ``;`` can end the clause. In a loop
-  guard or
-  the range of a ``forall`` statement it continues after a call. In a clause of
-  a loop or ``forall`` statement it continues only before a token that cannot
-  start a statement (a literal, ``!``, ``-``, ``|``, ...), because the next
-  statement could otherwise supply a body. Parenthesize other statement
-  expressions there: ``(K(); P(x))``. Inside brackets, after ``var``,
-  ``assert``, ``assume``, ``expect``, ``reveal`` and ``calc``, and before the
-  ``else`` of an ``if`` the grammar itself decides.
+* A brace after a header is a body only if it holds statements. The body of
+  a lemma, method, constructor, iterator, loop or ``forall`` statement is a
+  block of statements, so a brace whose whole content reads as one expression
+  or a list of expressions (``{1}``, ``{x}``, ``{1, 2}``, ``{a + b}``,
+  ``{K(); 1}``, a comprehension, a nested display) is reported as a missing
+  body, whatever precedes it. An empty ``{}`` and every block that does not
+  read as a display are bodies. Stricter than the grammar: a block that holds
+  nothing but empty blocks (``{ { } }``, ``{ K(); { } }``) also reads as a
+  display of empty sets and is reported. A ``match`` whose arms are all empty
+  or blocks of statements is accepted as a statement. The body of a function
+  or predicate is an expression and is not checked this way.
+* A ``;`` at the top level of a clause. Here the scanner FOLLOWS the reference
+  grammar, which parses clause expressions without statement expressions at
+  their top level: in a declaration clause the ``;`` is the deprecated
+  terminator of the clause after any expression, also after a call
+  (``requires Valid(); modifies Repr; ensures Valid(); { }`` is clean). A
+  comprehension without a term ends at that ``;`` too. Whether a brace after
+  the ``;`` is a body is decided at the brace, as above, so
+  ``decreases K(); {1}`` and ``decreases d.(i := 1).K(); {1}`` have no body.
+* Where the scanner is deliberately STRICTER than the reference grammar about
+  such a ``;``:
+
+  - After the ``;`` of a declaration clause, a token that cannot follow a
+    clause (anything but a clause, a body or the next declaration) or a brace
+    that does not end the declaration makes the scanner read on as a
+    statement expression ``K(); e``. The grammar rejects that source. The
+    scanner reports it unless a real body follows, and never takes the brace
+    in ``decreases K(); {1} + {2}`` for a body.
+  - In a function or predicate, a brace directly after ``K();`` (a ``;`` after
+    an expression that is exactly a call, on any receiver) is read as the
+    value of a statement expression and never as the body, because an
+    expression body cannot be told from a display. Drop that ``;``.
+  - In a clause of a loop, the ``;`` is the deprecated terminator only before
+    another clause, or before a block of statements when it does not follow a
+    call (``decreases 10 - i; { }`` is clean, ``invariant Valid(); { }`` is
+    reported). In a clause of a ``forall`` statement it is the terminator
+    only before another clause. Otherwise the ``;`` ends the statement, which
+    then has no body, unless the next token cannot start a statement (a
+    literal, ``!``, ``-``, ``|``, ...), where it continues a statement
+    expression. Drop the ``;`` or parenthesize: ``(K(); P(x))``.
+  - In a loop guard, the start and end value of a ``for`` loop and the range
+    of a ``forall`` statement, a ``;`` after a call or before a token that
+    cannot start a statement continues a statement expression
+    (``for i := K(); 3 to 8``). Any other ``;`` there ends the statement.
+
+  Inside an open construct (brackets, the arms of an ``if``, after ``var``,
+  ``assert``, ``assume``, ``expect``, ``reveal`` and ``calc``) the scanner
+  follows the grammar: a ``;`` continues the statement expression, so
+  ``requires if b then K(); true`` without ``else`` does not parse.
 * ``requires`` and ``reads`` directly after a parenthesized operand or a single
   name are lambda specifications if an ``=>`` follows them, and header clauses
   otherwise. A reserved word (``true``, ``false``, ``null``, ``this``, ...) is
@@ -321,6 +357,7 @@ TERMINATING_KEYWORDS = frozenset(
     if w.isalpha()
 )
 CONTEXTUAL_KEYWORDS = frozenset(_CONTEXTUAL) | _FOR_RANGE
+CLAUSE_KEYWORDS = frozenset(_CLAUSES)
 # A forall statement can only follow one of these tokens.
 _STATEMENT_START = {"{", "}", ";", ":", "=>"}
 # Longest first. Operators are joined only when their characters are adjacent.
@@ -477,6 +514,8 @@ def _ends_clause(tokens: list[Token], pairs: dict[int, int], i: int) -> bool:
     word = _at(tokens, i)
     if word == "var" or (word == "ghost" and _at(tokens, i + 1) == "var"):
         return not _is_let(tokens, pairs, i)
+    if word == "yield" and _at(tokens, i + 1) in _CLAUSES:
+        return True
     return word in _CLAUSES | {"", "{", "}", ";", "by"} or _starts_declaration(tokens, i)
 
 
@@ -503,13 +542,21 @@ def _modifiers(tokens: list[Token], start: int) -> set[str]:
 
 
 def _clauses(
-    parser: _expr.Parser, i: int, declaration: bool, guard: bool = False, calls: bool = True
+    parser: _expr.Parser,
+    i: int,
+    declaration: bool,
+    guard: bool = False,
+    calls: bool = True,
+    loop: bool = False,
+    expression_body: bool = False,
 ) -> tuple[int, bool, bool]:
     """Parse the clauses at `i`, after an optional `;` continuation of a guard.
 
     Returns the index after them, whether an `ensures` was read and whether a
     `;` ended the statement. Raises `ParseError` where an expression is not
-    well formed.
+    well formed. `loop` marks the clauses of a loop, where a `;` can end
+    the last clause in front of the body. `expression_body` marks a
+    declaration whose body is an expression (a function or a predicate).
     """
     tokens, pairs = parser.tokens, parser.pairs
     ensures = False
@@ -540,19 +587,28 @@ def _clauses(
             if word != ";":
                 break
             if declaration:
-                # After a statement-expression lead (an expression that is
-                # exactly a call) the `;` always separates it from its value:
-                # it never ends the clause, so a brace after it is a display
-                # and never a body. The other leads (`assert`, `reveal`,
-                # `calc`, ...) are read by the parser with their `;`. After
-                # any other expression the `;` is the deprecated terminator,
-                # unless a brace that does not end the declaration follows.
-                lead = i in parser.calls
+                # At the top level of a clause a `;` is the deprecated
+                # terminator whatever precedes it, also a call: the reference
+                # grammar reads no `K(); e` there. Whether the brace after it
+                # is a body is decided at the brace. Two readings are kept
+                # stricter than that. Before a token that cannot follow a
+                # clause, and before a brace that does not end the
+                # declaration, the `;` continues a statement expression, which
+                # is then parsed in full. In a function or predicate, whose
+                # body is an expression and cannot be told from a display, a
+                # brace directly after `K();` is read as the value of a
+                # statement expression and never as the body.
+                lead = expression_body and i in parser.calls and _at(tokens, i + 1) == "{"
                 display = i + 1 in pairs and not _ends_body(tokens, pairs[i + 1] + 1)
                 if not lead and _ends_clause(tokens, pairs, i + 1) and not display:
                     # Deprecated clause terminator.
                     i += 1
                     break
+            elif loop and not guard and _loop_body_follows(parser, i):
+                # Deprecated terminator of the last clause of a loop, before
+                # its body.
+                i += 1
+                break
             elif not (
                 _only_expression(tokens, i + 1) or (guard and calls and _at(tokens, i - 1) == ")")
             ):
@@ -568,6 +624,8 @@ def _clauses(
 def _declaration(parser: _expr.Parser, start: int) -> tuple[bool, int | None]:
     tokens, pairs = parser.tokens, parser.pairs
     kind = tokens[start].text
+    legacy = kind == "method" and _at(tokens, start - 1) in {"function", "predicate"}
+    expression_body = legacy or kind in {"function", "predicate"}
     required = kind == "lemma" or (kind == "method" and "ghost" in _modifiers(tokens, start))
     i = start + 1
     if _is_name(tokens, i) or (
@@ -593,7 +651,7 @@ def _declaration(parser: _expr.Parser, start: int) -> tuple[bool, int | None]:
                 raise _expr.ParseError(i + 1, "expected a result type")
             i = end
     while True:
-        i, ensures, _ = _clauses(parser, i, True)
+        i, ensures, _ = _clauses(parser, i, True, expression_body=expression_body)
         required |= ensures
         if _at(tokens, i) != ";":
             break
@@ -605,10 +663,86 @@ def _declaration(parser: _expr.Parser, start: int) -> tuple[bool, int | None]:
         if placeholder or _at(tokens, i + 1) == "case" or not _ends_body(tokens, end + 1):
             # Not a body that ends its declaration: the header was misread.
             return True, i
+        if not expression_body and not _statement_block(parser, i):
+            raise _expr.ParseError(i, EXPRESSION_BLOCK)
         return False, i
     if _at(tokens, i) in {"", "}"} or _starts_declaration(tokens, i):
         return required, None
     raise _expr.ParseError(i, "expected a clause, a body or the next declaration")
+
+
+def _loop_body_follows(parser: _expr.Parser, i: int) -> bool:
+    """Whether the `;` at `i` ends the last clause of a loop in front of its body.
+
+    It does after an expression that is not exactly a call, before a brace
+    that holds statements and is followed by the next statement or the end of
+    the enclosing block. After a call the `;` is still read as the start of a
+    statement expression, which keeps `invariant K(); {...}` reported.
+    """
+    tokens, pairs = parser.tokens, parser.pairs
+    if i in parser.calls or _at(tokens, i + 1) != "{" or i + 1 not in pairs:
+        return False
+    after = pairs[i + 1] + 1
+    follows = _at(tokens, after) in {"", "{", "}"} or (
+        tokens[after].kind == "word" and _at(tokens, after) not in {"in", "as", "is"}
+    )
+    return follows and _statement_block(parser, i + 1)
+
+
+# Why a brace after a header is not accepted as a statement body.
+EXPRESSION_BLOCK = "expected a statement block, found an expression in braces"
+
+
+def _statement_block(parser: _expr.Parser, i: int) -> bool:
+    """Whether the balanced brace at `i` opens a block of statements.
+
+    The body of a method-like declaration, of a loop and of a `forall`
+    statement is a block of statements. A brace whose whole content reads as
+    one expression or a list of expressions up to the closing brace (`{1}`,
+    `{x}`, `{1, 2}`, `{a + b}`, `{K(); 1}`, `{{1}}`, a comprehension) is an
+    expression in braces and never a body. An empty block is a body, and so
+    is every block that does not read that way: a statement ends in `;` or in
+    a block, or starts with a keyword that starts no expression, and none of
+    these is an element of a display.
+
+    One form reads both ways and is a statement here: a `match` whose arms
+    are all empty or blocks of statements (`match d { case A => {} }`), the
+    usual shape of a proof by cases. Deliberately strict: any other block
+    that holds nothing but empty blocks (`{ { } }`, `{ K(); { } }`) also reads
+    as a display of empty sets and is not accepted as a body.
+    """
+    end = parser.close(i)
+    if end == i + 1 or (_at(parser.tokens, i + 1) == "..." and end == i + 2):
+        return True
+    try:
+        parser.group(i)
+    except (_expr.ParseError, RecursionError):
+        return True
+    return _match_of_blocks(parser, i + 1, end)
+
+
+def _match_of_blocks(parser: _expr.Parser, i: int, end: int) -> bool:
+    """Whether the tokens from `i` to `end` are one `match` with no arm value."""
+    tokens, pairs = parser.tokens, parser.pairs
+    if _at(tokens, i) != "match":
+        return False
+    try:
+        j = parser.expression(i + 1, _expr.Context())
+    except (_expr.ParseError, RecursionError):
+        return False
+    if _at(tokens, j) == "{" and pairs.get(j) == end - 1:
+        j, end = j + 1, end - 1
+    if _at(tokens, j) != "case":
+        return False
+    while j < end and _at(tokens, j) == "case":
+        while _at(tokens, j) != "=>":
+            if j >= end or _at(tokens, j) in {"{", "}"}:
+                return False
+            j = pairs.get(j, j) + 1 if _at(tokens, j) in {"(", "["} else j + 1
+        j += 1
+        while j < end and _at(tokens, j) == "{" and _statement_block(parser, j):
+            j = pairs[j] + 1
+    return j == end
 
 
 # What may follow the last, untyped bound variable of a `forall` statement.
@@ -642,7 +776,8 @@ def _forall(parser: _expr.Parser, start: int, statement: bool) -> tuple[bool, in
         i, later, ended = _clauses(parser, i, False)
         ensures |= later
     if _at(tokens, i) == "{" and not ended:
-        parser.close(i)
+        if not _statement_block(parser, i):
+            raise _expr.ParseError(i, EXPRESSION_BLOCK)
         return False, i
     if ended or _at(tokens, i) in {"", "}"}:
         return ensures, None
@@ -663,6 +798,12 @@ def _loop(parser: _expr.Parser, start: int) -> tuple[bool, int | None]:
                 raise _expr.ParseError(i + 1, "expected a type")
             i = end
         i = parser.expression(parser.expect(i, ":="))
+        # The start value continues as a statement expression exactly where
+        # the end value and a `while` guard do.
+        while _at(tokens, i) == ";" and (
+            _only_expression(tokens, i + 1) or _at(tokens, i - 1) == ")"
+        ):
+            i = parser.expression(i + 1)
         if _at(tokens, i) not in _FOR_RANGE:
             raise _expr.ParseError(i, "expected 'to' or 'downto'")
         i = i + 2 if _at(tokens, i + 1) == "*" else parser.expression(i + 1)
@@ -680,12 +821,16 @@ def _loop(parser: _expr.Parser, start: int) -> tuple[bool, int | None]:
         guard = True
     ended = False
     if guard:
-        i, _, ended = _clauses(parser, i, False, guard=True)
+        i, _, ended = _clauses(parser, i, False, guard=True, loop=True)
     if not ended:
-        i, _, ended = _clauses(parser, i, False)
+        i, _, ended = _clauses(parser, i, False, loop=True)
     if _at(tokens, i) == "{" and not ended:
         parser.close(i)
-        if alternative or _at(tokens, i + 1) != "case":
+        if alternative and _at(tokens, i + 1) == "case":
+            return False, i
+        if _at(tokens, i + 1) != "case":
+            if not _statement_block(parser, i):
+                raise _expr.ParseError(i, EXPRESSION_BLOCK)
             return False, i
     return True, None
 
@@ -723,6 +868,12 @@ def bracket_pairs(tokens: list[Token]) -> dict[int, int]:
 def type_end(tokens: list[Token], pairs: dict[int, int], i: int, cautious: bool) -> int | None:
     """Return the index after the type starting at `i`, or None if none starts there."""
     return _type_end(tokens, pairs, i, cautious)
+
+
+def statement_block(text: str) -> bool:
+    """Whether `text`, a balanced `{...}`, is accepted as a block of statements."""
+    tokens = lex(text)
+    return _statement_block(_expr.Parser(tokens), 0)
 
 
 _SCANNED = _PROOFS | {"forall", "while", "for", "trait", "module"}

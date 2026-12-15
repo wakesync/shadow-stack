@@ -1267,8 +1267,17 @@ def test_display_after_a_final_statement_expression_is_not_a_body(
 ) -> None:
     source = f"{HELPERS}{header}\n  ensures false\n  {clause} {lead} {display}\n"
     line = HELPERS.count("\n") + 1
-    assert findings(source) == [("dafny-bodyless-proof", line)]
-    assert findings(source + "lemma G() { }\n") == [("dafny-bodyless-proof", line)]
+    # At the top level of a clause the `;` after a call is the deprecated
+    # terminator, as in the reference grammar, and the brace after it must be
+    # a block of statements to be a body. An empty `{}` is the empty body of a
+    # lemma, method or iterator: these twelve sources per clause were reported
+    # while the `;` after a call was read as a separator, and are valid Dafny
+    # with a real body. A function or predicate body is an expression, which
+    # cannot be told from a display, so there the brace is still not a body.
+    body = display == "{}" and not header.startswith(("function", "predicate"))
+    expected = [] if body else [("dafny-bodyless-proof", line)]
+    assert findings(source) == expected
+    assert findings(source + "lemma G() { }\n") == expected
     # With a body after the display the declaration is complete.
     assert findings(source + "{ }\n") == []
 
@@ -1287,18 +1296,32 @@ def test_display_after_a_final_statement_expression_is_not_a_body(
         "K(); @",
     ],
 )
-def test_semicolon_after_a_call_never_ends_a_clause(wrapper: str, tail: str) -> None:
+def test_semicolon_after_a_call_ends_a_clause_and_the_brace_decides(
+    wrapper: str, tail: str
+) -> None:
     clause = wrapper.replace("@", tail)
     line = HELPERS.count("\n") + 1
     flagged = [("dafny-bodyless-proof", line)]
-    for display in ["{1}", "{}"]:
-        source = f"{HELPERS}lemma L()\n  ensures false\n  decreases {clause}; {display}\n"
-        assert findings(source) == flagged, source
-        assert findings(source + "lemma G() { }\n") == flagged, source
-        assert findings(source + "{ }\n") == [], source
-    # The `;` is not the deprecated terminator, so a clause cannot follow it.
-    source = f"{HELPERS}lemma L()\n  requires {clause};\n  ensures 1 == 1\n{{ }}\n"
+    # A brace that holds an expression is never the body of a lemma.
+    source = f"{HELPERS}lemma L()\n  ensures false\n  decreases {clause}; {{1}}\n"
     assert findings(source) == flagged, source
+    assert findings(source + "lemma G() { }\n") == flagged, source
+    assert findings(source + "{ }\n") == [], source
+    # An empty block is. These sources were reported while the `;` after a
+    # call was read as the separator of a statement expression. The reference
+    # grammar reads no statement expression at the top level of a clause, so
+    # the `;` is the deprecated terminator and `{}` is a real, empty body.
+    source = f"{HELPERS}lemma L()\n  ensures false\n  decreases {clause}; {{}}\n"
+    assert findings(source) == [], source
+    assert findings(source + "lemma G() { }\n") == [], source
+    assert findings(source + "{ }\n") == [], source
+    # For the same reason a clause can follow the `;` (reported before).
+    source = f"{HELPERS}lemma L()\n  requires {clause};\n  ensures 1 == 1\n{{ }}\n"
+    assert findings(source) == [], source
+    # Without a body the declaration is reported as ever.
+    source = f"{HELPERS}lemma L()\n  requires {clause};\n  ensures 1 == 1\n"
+    assert findings(source) == flagged, source
+    assert findings(source + "lemma G() { }\n") == flagged, source
 
 
 @pytest.mark.parametrize(
@@ -1317,7 +1340,7 @@ def test_semicolon_after_a_call_never_ends_a_clause(wrapper: str, tail: str) -> 
     ],
 )
 def test_deprecated_semicolon_after_other_expressions(expression: str) -> None:
-    # After an expression that is not exactly a call the `;` ends the clause.
+    # After any expression the `;` at the top level of a clause ends the clause.
     source = f"lemma L()\n  requires {expression};\n  ensures 1 == 1;\n{{ }}\n"
     assert findings(source) == []
     source = f"lemma L()\n  requires {expression};\n  ensures false;\n"
@@ -1376,4 +1399,225 @@ def test_round_seven_forms_are_clean(source: str) -> None:
     ],
 )
 def test_round_seven_forms_without_a_body(source: str, expected: list[tuple[str, int]]) -> None:
+    assert findings(source) == expected
+
+
+STATEMENT_BLOCKS = [
+    "{}",
+    "{ }",
+    "{ ... }",
+    "{ K(); }",
+    "{ x := 1; }",
+    "{ x := 1; y := 2; }",
+    "{ a, b := b, a; }",
+    "{ x.f := 1; }",
+    "{ a[0] := 1; }",
+    "{ this.K(); }",
+    "{ x :| P(x); }",
+    "{ var x := 1; }",
+    "{ ghost var x := 1; }",
+    "{ var x :| P(x); }",
+    "{ var s := {1}; }",
+    "{ var a := new int[3]; }",
+    "{ r := {}; }",
+    "{ r := {1}; return; }",
+    "{ return {1}; }",
+    "{ x := *; }",
+    "{ assert P; }",
+    "{ assert {1} == {1}; }",
+    "{ assert P by { } }",
+    "{ assert P by { K(); } K(); }",
+    "{ assume x; }",
+    "{ expect x; }",
+    "{ reveal P(); }",
+    "{ print 1; }",
+    "{ return; }",
+    "{ break; }",
+    "{ yield; }",
+    "{ modify x; }",
+    "{ label L: x := 1; }",
+    "{ L: while true { } }",
+    "{ if x { } }",
+    "{ if x { } else { } }",
+    "{ if c { K(); } else if d { } else { K(); } }",
+    "{ if * { } }",
+    "{ if x :| P(x) { } }",
+    "{ while * { } }",
+    "{ while x > 0 invariant true decreases x { x := x - 1; } }",
+    "{ for i := 0 to 3 { } }",
+    "{ forall i | P(i) { K(); } }",
+    "{ forall i | P(i) ensures Q(i) { K(); } }",
+    "{ calc { 1; } }",
+    "{ calc { 1; == { K(); } 1; } }",
+    "{ calc { a; b; } K(); }",
+    "{ match x { case A => } }",
+    "{ match x { case A => K(); } }",
+    "{ match x { case A => K(); case B => } }",
+    "{ match x { case A => case B => K(); x := 1; } }",
+    "{ match x { case A => { K(); } case B => } }",
+    "{ match x { case A => {} case B(y) => {} } }",
+    "{ match x case A => {} case B => {} }",
+    "{ match x case A => K(); }",
+    "{ match x { case A(y) => var z := y; assert z == y; case B => } }",
+    "{ { K(); } }",
+    "{ assert P; { K(); } }",
+    "{ L(x - 1); }",
+    "{ x; }",
+    "{ ; }",
+]
+EXPRESSION_BLOCKS = [
+    "{1}",
+    "{x}",
+    "{1, 2}",
+    "{x, y}",
+    "{a + b}",
+    "{K(); 1}",
+    "{ (K(); 1) }",
+    "{ F(x) }",
+    "{ x := 1 }",
+    "{ this }",
+    "{ old(x) }",
+    "{ |s| }",
+    '{ "s" }',
+    "{ [1] }",
+    "{ map[1 := 2] }",
+    "{ {1} }",
+    "{ {}, {} }",
+    "{ x + {} }",
+    "{ K(); {1} }",
+    "{ set z | P(z) }",
+    "{ set z | P(z) :: z }",
+    "{ forall z :: P(z) }",
+    "{ z => z }",
+    "{ if c then 1 else 2 }",
+    "{ var v := 1; v }",
+    "{ assert P; 1 }",
+    "{ match x { case A => 1 } }",
+    "{ match x { case A => {1} } }",
+    "{ match x { case A => {} case B => 1 } }",
+    "{ match x { case A => {} } + 1 }",
+    # Deliberately strict: nothing but empty blocks also reads as a display.
+    "{ { } }",
+    "{ K(); { } }",
+    "{ match x { } }",
+]
+# Header, rule, line and what closes the enclosing block.
+BLOCK_HEADERS = [
+    ("lemma L()\n  ensures false\n", "dafny-bodyless-proof", 1, ""),
+    ("lemma L()\n  ensures false\n  decreases 1;\n", "dafny-bodyless-proof", 1, ""),
+    ("lemma L()\n  ensures false\n  requires Valid();\n", "dafny-bodyless-proof", 1, ""),
+    ("method M() returns (r: set<int>)\n  modifies Repr;\n", "dafny-bodyless-proof", 1, ""),
+    ("ghost method M()\n", "dafny-bodyless-proof", 1, ""),
+    ("iterator I()\n  yield ensures Valid();\n", "dafny-bodyless-proof", 1, ""),
+    ("class C {\n  constructor ()\n    ensures Valid();\n", "dafny-bodyless-proof", 2, "}\n"),
+    ("method M() {\n  while x > 0\n", "dafny-bodyless-loop", 2, "}\n"),
+    ("method M() {\n  while x > 0\n    decreases x;\n", "dafny-bodyless-loop", 2, "}\n"),
+    ("method M() {\n  for i := 0 to 3\n    invariant x > 0\n", "dafny-bodyless-loop", 2, "}\n"),
+    ("lemma L() {\n  forall i: int\n    ensures false\n", "dafny-bodyless-forall", 2, "}\n"),
+    ("lemma L() {\n  forall i: int | i > 0\n", "dafny-bodyless-forall", 2, "}\n"),
+]
+
+
+def test_statement_block_classification() -> None:
+    for block in STATEMENT_BLOCKS:
+        assert dafny_vacuity.statement_block(block), block
+    for block in EXPRESSION_BLOCKS:
+        assert not dafny_vacuity.statement_block(block), block
+
+
+@pytest.mark.parametrize(("header", "rule", "line", "close"), BLOCK_HEADERS)
+def test_only_a_statement_block_is_a_body(header: str, rule: str, line: int, close: str) -> None:
+    for block in STATEMENT_BLOCKS:
+        if "yield" in block and not header.startswith("iterator"):
+            continue
+        source = f"{header}{block}\n{close}"
+        assert [hit for hit in findings(source) if hit[0].startswith("dafny-bodyless")] == [], (
+            source
+        )
+    for block in EXPRESSION_BLOCKS:
+        source = f"{header}{block}\n{close}"
+        assert (rule, line) in findings(source), source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "method M() requires Valid(); modifies Repr; ensures Valid(); { }",
+        "method M()\n  requires Valid();\n  modifies Repr;\n  ensures Valid();\n{ }\n",
+        "lemma L() requires Valid(); ensures Q {}",
+        "lemma L(x: int) ensures F<int, bool>(x); {}",
+        "method M() modifies Repr; {}",
+        "method M() modifies this, Repr; decreases |Repr|, 1; { }",
+        "class C {\n  ghost var Repr: set<object>\n"
+        "  ghost predicate Valid() reads this, Repr { true }\n"
+        "  constructor ()\n    ensures Valid();\n  { Repr := {this}; }\n"
+        "  method M()\n    requires Valid();\n    modifies Repr;\n    ensures Valid();\n  { }\n"
+        "}\n",
+        "iterator I(c: C)\n  requires c.Valid();\n  modifies c.Repr;\n"
+        "  yield requires c.Valid();\n  yield ensures c.Valid();\n  ensures c.Valid();\n"
+        "{ yield; }\n",
+        "class C {\n  constructor (x: int)\n    requires P(x);\n    modifies this;\n"
+        "    ensures Valid();\n  { }\n}\n",
+        "function F(): int\n  requires Valid();\n  reads Repr;\n{ 1 }\n",
+        "function F(): int\n  reads Repr;\n  requires Valid()\n{ 1 }\n",
+        "predicate P()\n  requires Valid();\n  ensures P() == true\n{ true }\n",
+        "method M(S: set<object>)\n  modifies set o: object | o in S; ensures 1 == 1 { }\n",
+        "method M(S: set<object>)\n  modifies set o: object | o in S;\n{ }\n",
+        "method M(S: set<object>)\n  modifies (set o: object | o in S); ensures 1 == 1 { }\n",
+        "method M() {\n  while i < 10\n    decreases 10 - i;\n  { }\n}\n",
+        "method M() {\n  while i < 10\n    invariant i <= 10;\n    decreases 10 - i;\n"
+        "  { i := i + 1; }\n  K();\n}\n",
+        "method M() {\n  while i < 10\n    invariant Valid();\n    decreases 10 - i;\n"
+        "  { i := i + 1; }\n}\n",
+        "method M() {\n  for i := 0 to 3\n    invariant x > 0;\n  { x := x + 1; }\n}\n",
+        "lemma K() {}\nmethod M() {\n  for i := K(); 3 to 8 {}\n}\n",
+        "lemma K() {}\nmethod M() {\n  for i := K(); K(); 3 to 8 { K(); }\n}\n",
+        "lemma K() {}\nmethod M() {\n  for i := a.K(1); x downto 0 { }\n}\n",
+        "lemma K() {}\nmethod M() {\n  for i: int := K(); 3 to K(); 8 { }\n}\n",
+    ],
+)
+def test_deprecated_semicolons_in_old_style_headers_are_clean(source: str) -> None:
+    assert findings(source) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # Without a body the old-style headers are reported as ever.
+        (
+            "method M()\n  requires Valid();\n  modifies Repr;\n  ensures Valid();\n",
+            [("dafny-bodyless-proof", 1)],
+        ),
+        ("lemma L() requires Valid(); ensures Q;\nlemma G() {}\n", [("dafny-bodyless-proof", 1)]),
+        (
+            "method M() {\n  while i < 10\n    decreases 10 - i;\n}\n",
+            [("dafny-bodyless-loop", 2)],
+        ),
+        (
+            "method M() {\n  while i < 10\n    decreases 10 - i;\n  K();\n}\n",
+            [("dafny-bodyless-loop", 2)],
+        ),
+        (
+            "lemma K() {}\nmethod M() {\n  for i := K(); 3 to 8\n}\n",
+            [("dafny-bodyless-loop", 3)],
+        ),
+        ("method M() {\n  for i := K(); 3 {}\n}\n", [("dafny-bodyless-loop", 2)]),
+        # Stricter than the reference grammar, on purpose.
+        # A call before the `;` that ends the last clause of a loop.
+        (
+            "method M() {\n  while i < 10\n    invariant Valid();\n  { i := i + 1; }\n}\n",
+            [("dafny-bodyless-loop", 2)],
+        ),
+        # A `;` that ends the last clause of a forall statement.
+        (
+            "lemma L() {\n  forall i: int\n    ensures P(i);\n  { K(); }\n}\n",
+            [("dafny-bodyless-forall", 2)],
+        ),
+        # A call before the `;` directly in front of the body of a function.
+        ("function F(): int\n  ensures Valid(); { 1 }\n", [("dafny-bodyless-proof", 1)]),
+        # Inside an open construct a `;` still continues a statement expression.
+        ("method M() requires if 1 == 1 then K(); true { }", [("dafny-bodyless-proof", 1)]),
+    ],
+)
+def test_deprecated_semicolon_limits(source: str, expected: list[tuple[str, int]]) -> None:
     assert findings(source) == expected

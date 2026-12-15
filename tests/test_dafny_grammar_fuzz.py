@@ -28,7 +28,15 @@ The generator only writes forms whose reading does not depend on the choices
 listed in the ``dafny_vacuity`` module docstring: a comprehension without a
 term is parenthesized unless a ``var`` delimits it, the bitwise ``|`` is
 parenthesized inside a range, and the start value of a ``for`` loop is
-parenthesized when it is a statement expression.
+parenthesized when it is a statement expression. After a call the value of a
+statement expression is never an empty brace, which is an empty body.
+
+A second seeded test, ``test_deprecated_semicolon_fuzz``, ends every clause of
+every header with the deprecated ``;``, after generated expressions and after
+calls on every kind of receiver, and then puts a block of statements, an
+expression in braces or nothing after it. It also writes unparenthesized
+statement expressions as the start value of ``for`` loops. Its fail-closed
+exceptions are listed in ``SEMICOLON_EXCEPTIONS``.
 """
 
 import random
@@ -61,6 +69,71 @@ BITOR = "\x00"
 # This is the complete list. In particular a declaration header of any kind
 # has no exception: with a body it is clean in every position.
 EXCEPTIONS = frozenset({("forall-clause", "open-statement"), ("loop-clause", "open-statement")})
+
+# The fail-closed exceptions of the deprecated `;` that ends the LAST clause in
+# front of a real body: (header position, what precedes the `;`) pairs that
+# are still reported. Everywhere else such a header is clean.
+#
+# * In a clause of a `forall` statement no `;` is accepted before the body.
+# * In a clause of a loop, and in a clause of a function or predicate (whose
+#   body is an expression and cannot be told from a display), a `;` directly
+#   after a call is not accepted before the body. Drop the `;`.
+#
+# This is the complete list. A lemma, method, constructor or iterator has no
+# exception: any clause may end in `;`, also after a call.
+SEMICOLON_EXCEPTIONS = frozenset(
+    {("forall-clause", "any"), ("loop-clause", "call"), ("expression-body-clause", "call")}
+)
+# Cases per clause form in `test_deprecated_semicolon_fuzz`.
+SEMICOLON_PER_FORM = 8
+FOR_START_CASES = 150
+# Calls on every kind of receiver. `@` is replaced by a generated expression.
+RECEIVER_CALLS = [
+    "K()",
+    "c.K(@)",
+    "a[@].K()",
+    "(@).K()",
+    "F(@).K()",
+    "this.K()",
+    "x.(f := @).g.K()",
+    "d.(i := 1).K()",
+    "old(@).K()",
+    "K<int>(@)",
+    "a.K<int, bool>(@)",
+    "F<int>(x).K(@)",
+    "F(@)(@)",
+]
+# Bodies that are blocks of statements, and braces that hold an expression.
+STATEMENT_BODIES = [
+    "{ }",
+    "{}",
+    "{ K(); }",
+    "{ x := 1; }",
+    "{ var s := {1}; assert s == {1}; }",
+    "{ if x > 0 { K(); } else { } }",
+    "{ assert P(x) by { K(); } }",
+    "{ match x { case A => K(); case B => } }",
+    "{ match x { case A => {} case B => {} } }",
+    "{ forall z | P(z) ensures Q(z) { K(); } }",
+    "{ calc { 1; == { K(); } 1; } }",
+    "{ while x > 0 { x := x - 1; } }",
+    "{ return; }",
+    "{ ... }",
+]
+EXPRESSION_BODIES = [
+    "{1}",
+    "{x}",
+    "{1, 2}",
+    "{a + b}",
+    "{{}}",
+    "{K(); 1}",
+    "{set z | P(z)}",
+    "{set z | P(z) :: z}",
+    "{map z | P(z) :: z}",
+    "{if b then 1 else 2}",
+    "{var v := 1; v}",
+    "{match x { case _ => 1 }}",
+]
 
 # Tokens that start an expression and can never start a statement.
 EXPRESSION_ONLY = {"true", "false", "null", "fresh", "unchanged", "allocated", "exists"} | {
@@ -347,6 +420,9 @@ class Generator:
             )
             # After a call the `;` belongs to the scan, which sees a brace next.
             call = lead in {"K();", "c.K(x);"}
+            if call and display == "{}":
+                # After a call an empty brace is the empty body of a method.
+                display = "{1}"
             return Expr(f"{lead} {display}", open="statement" if call else None)
         items = f"{self.expression(d).text}, {self.expression(d).text}"
         return Expr(pick.choice([f"[{items}]", f"{{{items}}}", f"({items})"]), True)
@@ -711,3 +787,108 @@ def test_grammar_fuzz() -> None:
     }
     assert exceptions["declaration"] == exceptions["loop-guard"] == exceptions["forall-range"] == 0
     assert 0 < sum(exceptions.values()) < CASES // 20, exceptions
+
+
+def receiver_call(generator: Generator, used: Counter[str]) -> str:
+    """A call on a random receiver with generated arguments, counted in `used`."""
+    call = generator.random.choice(RECEIVER_CALLS)
+    used[call] += 1
+    while "@" in call:
+        call = call.replace("@", emit(generator.inner(1).text), 1)
+    return call
+
+
+def test_deprecated_semicolon_fuzz() -> None:
+    generator = Generator(SEED + 2)
+    pick = generator.random
+    wrong: list[str] = []
+    exceptions: Counter[str] = Counter()
+    receivers: Counter[str] = Counter()
+    cases = 0
+
+    def check(source: str, expected: Hits) -> None:
+        nonlocal cases
+        cases += 1
+        if missing_bodies(source) != expected:
+            wrong.append(source)
+
+    def clause_text(turn: int, parenthesize: bool) -> tuple[str, bool]:
+        """A clause expression, and whether it is exactly a call."""
+        if turn % 2 == 0:
+            return receiver_call(generator, receivers), True
+        e = generator.expression(3)
+        text = emit(e.text)
+        return (f"({text})" if parenthesize or e.open else text), False
+
+    for _kind, (prefix, signature, clauses, body, member) in DECLARATIONS.items():
+        flagged = [(PROOF, prefix.count("\n") + 1)]
+        close = "\n}\n" if member else "\n"
+        statements = body == "{ }"
+        for clause in clauses:
+            for _name, before, after in clause_forms(clause):
+                for turn in range(SEMICOLON_PER_FORM):
+                    text, call = clause_text(turn, parenthesize=not statements)
+                    last = f"{prefix}{signature}\n  ensures false\n  {before}{text}{after};"
+                    inner = f"{prefix}{signature}\n  {before}{text}{after};\n  ensures false;"
+                    for header in [last, inner]:
+                        # Without a body the header is always reported.
+                        ends = MEMBER if member else NEXT
+                        check(header + ends[turn % len(ends)], flagged)
+                    if statements:
+                        for header in [last, inner]:
+                            block = pick.choice(STATEMENT_BODIES)
+                            check(f"{header}\n{block}{close}", [])
+                            check(f"{header} {block}{close}", [])
+                            block = pick.choice(EXPRESSION_BODIES)
+                            check(f"{header}\n{block}{close}", flagged)
+                            check(f"{header} {block}{close}", flagged)
+                    else:
+                        excepted = call and not after
+                        exceptions["expression-body-clause"] += excepted
+                        check(f"{last} {body}{close}", flagged if excepted else [])
+                        check(f"{inner}\n{body}{close}", [])
+    for loop in ["while x > 0", "for i := 0 to 3"]:
+        for clause in ["invariant", "decreases", "modifies"]:
+            for _name, before, after in clause_forms(clause):
+                for turn in range(SEMICOLON_PER_FORM):
+                    text, call = clause_text(turn, parenthesize=True)
+                    header = f"method M() {{\n  {loop}\n    {before}{text}{after};"
+                    excepted = call and not after
+                    exceptions["loop-clause"] += excepted
+                    block = pick.choice(STATEMENT_BODIES)
+                    for end in ["\n}\n", "\n  K();\n}\n", "\n  x := 1;\n}\n"]:
+                        check(f"{header}\n  {block}{end}", [(LOOP, 2)] if excepted else [])
+                        check(f"{header}\n  {pick.choice(EXPRESSION_BODIES)}{end}", [(LOOP, 2)])
+                        check(header + end, [(LOOP, 2)])
+                    # Before another clause the `;` is always accepted.
+                    check(f"{header}\n    invariant 1 == 1\n  {block}\n}}\n", [])
+    for head in ["forall i: int | i > 0", "forall i, j", "forall (i, j)"]:
+        for turn in range(SEMICOLON_PER_FORM):
+            text, _call = clause_text(turn, parenthesize=True)
+            header = f"lemma L() {{\n  {head}\n    ensures {text};"
+            exceptions["forall-clause"] += 1
+            check(f"{header}\n  {pick.choice(STATEMENT_BODIES)}\n}}\n", [(FORALL, 2)])
+            check(f"{header}\n  {pick.choice(EXPRESSION_BODIES)}\n}}\n", [(FORALL, 2)])
+            check(f"{header}\n}}\n", [(FORALL, 2)])
+    # Unparenthesized statement expressions as the start value of a `for` loop.
+    for _turn in range(FOR_START_CASES):
+        leads = "".join(
+            f"{receiver_call(generator, receivers)}; " for _ in range(pick.randint(1, 2))
+        )
+        value = generator.expression(2)
+        text = f"({emit(value.text)})" if value.open == "statement" else emit(value.text)
+        variable = pick.choice(["i", "i: int", "i: T<A>"])
+        bound = pick.choice(["to 3", "downto 0", "to *", "to K(); 3"])
+        header = f"method M() {{\n  for {variable} := {leads}{text} {bound}"
+        block = pick.choice(STATEMENT_BODIES)
+        check(f"{header} {block}\n}}\n", [])
+        check(f"{header}\n    invariant 1 == 1\n  {block}\n  K();\n}}\n", [])
+        check(f"{header}\n}}\n", [(LOOP, 2)])
+        check(f"{header} {pick.choice(EXPRESSION_BODIES)}\n}}\n", [(LOOP, 2)])
+        check(f"method M() {{\n  for {variable} := {leads}{text} {block}\n}}\n", [(LOOP, 2)])
+    assert not wrong, f"{len(wrong)} of {cases} headers misjudged, first:\n{wrong[0]}"
+    assert cases >= 5000
+    assert set(receivers) == set(RECEIVER_CALLS)
+    assert min(receivers.values()) >= 10, receivers
+    assert set(exceptions) == {position for position, _lead in SEMICOLON_EXCEPTIONS}
+    assert all(exceptions.values()), exceptions

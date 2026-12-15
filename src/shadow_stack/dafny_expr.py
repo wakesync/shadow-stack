@@ -7,12 +7,19 @@ returns the index of the first token after the expression or raises
 ``ParseError``. It never guesses: a caller that cannot parse a header must treat
 the header as unverified.
 
-Three context flags mirror the flags of the reference grammar:
+The parser is an approximation over tokens. It does not implement the
+reference grammar: it tracks no precedence and no types, and it accepts some
+ill-formed input (any sequence of operands and binary operators, any tokens
+between ``case`` and ``=>``). What it must get right, and what the tests pin,
+is the END of every well-formed expression. Its context flags are modelled on
+the flags that the reference grammar passes down while parsing an expression:
 
 * ``semi``: a ``;`` continues a statement expression (``K(); e``). It is set
   inside brackets and in the condition and the ``then`` arm of an ``if``, where
-  the end of the expression is delimited anyway, and is left to the caller at
-  the top level.
+  the end of the expression is delimited anyway. At the top level it is left
+  to the caller, because the reference grammar reads no statement expression
+  at the top level of a specification clause: there a ``;`` is the deprecated
+  terminator. A ``;`` never continues in front of a clause keyword.
 * ``terminated``: a ``;`` ends this expression, as it does for the value of a
   ``var`` and the condition of an ``assert``. A range that ends such an
   expression (``var s := set i | P(i); s``) therefore stops at the ``;``.
@@ -32,6 +39,7 @@ from __future__ import annotations
 from typing import NamedTuple, NoReturn
 
 from shadow_stack.dafny_vacuity import (
+    CLAUSE_KEYWORDS,
     TERMINATING_KEYWORDS,
     Token,
     bracket_pairs,
@@ -59,6 +67,9 @@ class Context(NamedTuple):
 
 
 _BRACKETED = Context(semi=True)
+# After a `;` these never start the value of a statement expression: the `;`
+# ends what precedes it (a statement, or a clause in the deprecated syntax).
+_AFTER_LAST_SEMICOLON = CLAUSE_KEYWORDS | {"", ")", "]", "}"}
 _CLOSE = {"(": ")", "[": "]", "{": "}"}
 _BINARY = {
     "<==>",
@@ -109,8 +120,8 @@ class Parser:
         self.tokens = tokens
         self.pairs = bracket_pairs(tokens) if pairs is None else pairs
         # End indices of the expressions that are exactly a call (`K()`,
-        # `a.K(x)`). Only after such an expression does the reference grammar
-        # read a `;` as the separator of a statement expression.
+        # `a.K(x)`, a call on any receiver). The scanner uses them for its
+        # deliberately strict readings of a `;` in front of a brace.
         self.calls: set[int] = set()
 
     def at(self, i: int) -> str:
@@ -146,7 +157,7 @@ class Parser:
         ctx = ctx or Context()
         start = i
         i = self.chain(i, ctx)
-        while ctx.semi and self.at(i) == ";" and self.at(i + 1) not in {"", ")", "]", "}"}:
+        while ctx.semi and self.at(i) == ";" and self.at(i + 1) not in _AFTER_LAST_SEMICOLON:
             start = i + 1
             i = self.chain(start, ctx)
         if self.at(i) == ";" and self.is_call(start, i):
@@ -156,11 +167,13 @@ class Parser:
     def is_call(self, i: int, end: int) -> bool:
         """Whether the tokens from `i` to `end` are one operand that ends in arguments.
 
-        `old(x)`, `fresh(x)` and the like are built-in operands and not calls.
+        `old(x)`, `fresh(x)` and the like are built-in operands and not calls,
+        but a call on any receiver is one: `old(x).K()`, `d.(f := 1).K()`,
+        `a[0].K()`, `(e).K()`, `F(x).K()`.
         """
-        if self.at(i) in _BUILT_IN_OPERANDS:
-            return False
         j = self.pairs.get(i, i) + 1 if self.at(i) in _CLOSE else i + 1
+        if self.at(i) in _BUILT_IN_OPERANDS and j in self.pairs:
+            j = self.pairs[j] + 1
         arguments = False
         while j < end:
             word = self.at(j)
@@ -169,6 +182,9 @@ class Parser:
                 j = self.pairs[j] + 1
             elif word == "." and j + 1 < end and self.tokens[j + 1].kind == "word":
                 j += 2
+                arguments = False
+            elif word == "." and self.at(j + 1) == "(" and j + 1 in self.pairs:
+                j = self.pairs[j + 1] + 1  # A datatype update.
                 arguments = False
             elif word == "<" and (after := self.type_arguments(j)) is not None:
                 j = after
@@ -467,6 +483,10 @@ class Parser:
         j = self.domain(i + 1, semi=not ended, terminated=ended)
         if self.at(j) != "::":
             if word in {"set", "iset"}:
+                if not ended and not ctx.semi:
+                    # Without a term nothing delimits the range, so at the top
+                    # level a `;` ends it, as it ends the clause.
+                    return self.domain(i + 1, semi=False, terminated=True)
                 return j
             self.fail(j, "expected '::'")
         j = self.expression(j + 1, ctx)

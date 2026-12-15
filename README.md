@@ -224,7 +224,25 @@ Globs are anchored at the repository root: `*` and `?` stay within one path segm
 
 ### Dafny policy
 
-The vacuity gate checks Dafny tokens even without a local solver. It rejects `assume`, verification bypass attributes, replaceable modules and missing proof, loop and `forall` statement bodies. Direct non-static trait members may omit proof bodies. Where tokens alone are ambiguous the check reports a missing body, so parenthesize a type test or conversion such as `(x as T<A, B>)` that ends a comma-separated clause. Headers are parsed, not guessed: each clause expression is read by a recursive-descent expression parser, and a parse failure fails closed. A loop, a `forall` statement or a declaration of any kind (lemma, method, function, predicate, constructor, iterator) whose header does not parse is reported as missing its body even when a body follows. A seeded grammar fuzz test checks that generated headers without a body are always reported and that their twins with a body are clean. Its one documented exception is an unparenthesized statement expression such as `K(); P(x)` at the end of a loop or `forall` statement clause, which is reported: write `(K(); P(x))`. In a declaration clause a `;` after an expression that is exactly a call always continues a statement expression, as in the reference grammar, so the deprecated `requires P(x); ensures Q` is reported as well: drop the `;`. In `[vacuity]`, `dafny_allowed_abstract_modules = ["Contracts.API"]` exempts only missing bodies in the named abstract module, not nested modules or other rules. The default list is empty.
+The vacuity gate checks Dafny tokens even without a local solver. It rejects `assume`, verification bypass attributes, replaceable modules and missing proof, loop and `forall` statement bodies. Direct non-static trait members may omit proof bodies. Where tokens alone are ambiguous the check reports a missing body, so parenthesize a type test or conversion such as `(x as T<A, B>)` that ends a comma-separated clause. Headers are parsed, not guessed: each clause expression is read by a recursive-descent expression parser, and a parse failure fails closed. A loop, a `forall` statement or a declaration of any kind (lemma, method, function, predicate, constructor, iterator) whose header does not parse is reported as missing its body even when a body follows.
+
+The scanner is a token-level approximation of the Dafny reference grammar, not an implementation of it. It follows the grammar in these points:
+
+- At the top level of a `requires`, `ensures`, `decreases`, `reads` or `modifies` clause of a declaration, a `;` is the deprecated clause terminator after any expression, also after a call. `method M() requires Valid(); modifies Repr; ensures Valid(); { }` is clean.
+- Inside an open construct (parentheses, an `if` arm, a `var`, a `match` arm) a `;` continues a statement expression such as `K(); e`.
+- The body of a lemma, method, constructor, iterator, loop or `forall` statement is a block of statements. A brace that holds an expression (`{1}`, `{x}`, `{1, 2}`, `{a + b}`, a comprehension) is never a body, so `decreases K(); {1}` is reported.
+
+It is deliberately stricter than the grammar in these points, which are all reported as missing bodies:
+
+- A block that holds nothing but empty blocks, such as `{ { } }`, also reads as a display and is not accepted as a body.
+- In a function or predicate, whose body is an expression, a `;` directly after a call in front of the body (`ensures Valid(); { 1 }`): drop the `;`.
+- In a loop clause, a `;` directly after a call in front of the body (`invariant Valid(); { }`), and in a `forall` statement clause any `;` in front of the body: drop the `;`.
+- An unparenthesized statement expression such as `K(); P(x)` at the end of a loop or `forall` statement clause: write `(K(); P(x))`.
+- A type test or conversion with several type arguments at the end of a comma-separated clause, as described above.
+
+Two seeded grammar fuzz tests check that generated headers without a body are always reported and that their twins with a real body are clean, apart from these documented exceptions.
+
+In `[vacuity]`, `dafny_allowed_abstract_modules = ["Contracts.API"]` exempts only missing bodies in the named abstract module, not nested modules or other rules. The default list is empty.
 
 Set `dafny_audit = true` to also run `dafny audit` on each matched file using the CLI on `PATH`. A missing CLI, a nonzero exit or a 30-second timeout fails the gate. This optional exit-status check does not interpret audit reports or replace proof verification.
 
