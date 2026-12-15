@@ -330,6 +330,8 @@ class _Section:
     added_lines: int = 0
     has_hunks: bool = False
     has_context: bool = False
+    single_creation: bool = False
+    new_file: bool = False
     single_replacement: bool = False
     removed_text: str | None = None
     new_no_newline: bool = False
@@ -379,7 +381,14 @@ def _section_to_entry(section: _Section) -> tuple[PatchEntry | None, PatchGuardF
 
     is_symlink = section.new_mode == SYMLINK_MODE and not section.deleted
     target: str | None = None
-    if is_symlink:
+    if (
+        is_symlink
+        and section.new_file
+        and section.old_name is None
+        and section.single_creation
+        and section.new_no_newline
+        and not section.is_binary
+    ):
         target = section.added_text
     # Without mode metadata a content patch may be rewriting an existing
     # symlink. Its new target is only knowable when the hunks replace the whole
@@ -490,6 +499,9 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
             old_left = int(match.group(1)) if match.group(1) is not None else 1
             new_left = int(match.group(2)) if match.group(2) is not None else 1
             i += 1
+            cur.single_creation = not cur.has_hunks and bool(
+                re.match(r"^@@ -0,0 \+1(?:,1)? @@", line)
+            )
             cur.single_replacement = not cur.has_hunks and bool(
                 re.match(r"^@@ -1(?:,1)? \+1(?:,1)? @@", line)
             )
@@ -542,6 +554,7 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
         if cur is not None and cur.git and not cur.has_file_header:
             recognized = True
             if line.startswith("new file mode "):
+                cur.new_file = True
                 cur.new_mode = line[len("new file mode ") :].strip()
             elif line.startswith("new mode "):
                 cur.new_mode = line[len("new mode ") :].strip()
@@ -960,6 +973,19 @@ def check_entries(
         for entry in entries
         if entry.is_symlink and not entry.deleted
     }
+
+    for entry in entries:
+        if (
+            entry.is_symlink
+            and entry.replacement_target is not None
+            and entry.removed_target is not None
+        ):
+            source = entry.move[0] if entry.move else entry.path
+            if (
+                _structural_rule(source) is None
+                and _read_link(real_root / source) == entry.removed_target
+            ):
+                proposed_links[entry.path] = (entry.replacement_target,)
 
     # A diff without mode metadata can still rewrite a path that is a symlink
     # on disk. The link that results from the patch is what must be validated,

@@ -3212,3 +3212,17 @@ def test_trusted_policy_and_head_bound_approval(
     assert cli_main(args) == 0
     _git(repo, "commit", "--allow-empty", "-qm", "advance head")
     assert cli_main(args) == 1
+
+
+def test_explicit_link_requires_whole_preimage(tmp_path: Path) -> None:
+    link = tmp_path / "link"
+    diff = (
+        "diff --git a/link b/link\nindex 1111111..2222222 120000\n"
+        "--- a/link\n+++ b/link\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n"
+        "+new\n\\ No newline at end of file\n"
+    )
+    link.symlink_to("old")
+    assert not _rules(tmp_path, diff)
+    link.unlink()
+    link.symlink_to("old\nmore")
+    assert "symlink-escape" in _rules(tmp_path, diff)
