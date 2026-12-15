@@ -115,9 +115,7 @@ Words that Dafny reserves only in context (``least``, ``greatest``,
 from __future__ import annotations
 
 import re
-import sys
-from collections.abc import Generator, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
@@ -777,85 +775,80 @@ def _statement_block(parser: _expr.Parser, i: int) -> bool:
     try:
         try:
             parser.group(i)
+        except _expr.NestingError:
+            return False
         except _expr.ParseError:
             return True
-        return _ends_in_match_of_blocks(parser, i + 1, end)
-    except RecursionError:
+        return _statement_sequence(parser, i + 1, end)
+    except (_expr.ParseError, RecursionError):
         # Nothing was learned about the block, so it is not known to be a body.
         return False
 
 
 # Keywords that start a statement which is also read inside an expression.
-_STATEMENT_KEYWORDS = _STATEMENT_EXPRESSIONS | {"calc", "var", "ghost", "match"}
+_STATEMENT_KEYWORDS = _STATEMENT_EXPRESSIONS | {"calc", "var", "ghost", ":-"}
 _BINDING_OPERATORS = {":=", ":|", ":-"}
 
 
-def _ends_in_match_of_blocks(parser: _expr.Parser, i: int, end: int) -> bool:
-    """Whether a `match` with no arm value starts a statement and ends the block.
-
-    The block from `i` to `end` has been read as an expression. A statement
-    starts at its first token, after every `;` at its top level and after the
-    block that ends an `assert ... by` or a `calc`. Everything in front of the
-    `match` must be a statement as well: one that starts with a statement
-    keyword, a call, or an update whose left-hand sides are plain names,
-    fields and elements. An expression that is no statement (`1;`, `x;`,
-    `if c then a else K();`, `x == var y := 1;`) leaves the block an
-    expression in braces.
-    """
-    tokens, pairs = parser.tokens, parser.pairs
-    start = i
-    binding = False
-    plain = True
+def _statement_sequence(parser: _expr.Parser, i: int, end: int) -> bool:
+    """Disambiguate a display by consuming complete statements up to a final match."""
+    at = parser.at
     while i < end:
-        word = tokens[i].text
-        if i == start and word == "match" and _match_of_blocks(parser, i, end):
-            return True
-        binding |= plain and word in _BINDING_OPERATORS
-        plain &= binding or word in {".", ",", "(", "["} or parser.is_identifier(i)
-        closed = ""
-        if word in _CLOSE and i in pairs:
-            attribute = word == "{" and _at(tokens, i + 1) == ":"
-            i = pairs[i]
-            closed = "" if attribute else tokens[i].text
-        first = tokens[start].text
-        block = closed == "}" and first in {"assert", "calc"} and _at(tokens, i + 1) != ";"
-        if block or (word == ";" and not closed):
-            if not (
-                first in _STATEMENT_KEYWORDS
-                or first == ":-"
-                or (word == ";" and parser.is_call(start, i))
-                or (binding and parser.is_identifier(start))
-            ):
+        if at(i) == "match":
+            i = _match_end(parser, i, end)
+            if i == end:
+                return True
+            if at(i) == ";":
+                i += 1
+        elif at(i) in _STATEMENT_KEYWORDS:
+            i = parser.statement_end(i)
+        else:
+            start = i
+            if parser.is_identifier(i):
+                i = parser.suffixes(i + 1)
+            elif at(i) in _CLOSE:
+                i = parser.suffixes(parser.group(i))
+            else:
                 return False
-            start = i + 1
-            binding = False
-            plain = True
-        i += 1
+            if at(i) == ";" and parser.is_call(start, i):
+                i += 1
+                continue
+            if not parser.is_identifier(start):
+                return False
+            while at(i) == "," and parser.is_identifier(i + 1):
+                i = parser.suffixes(i + 2)
+            if at(i) not in _BINDING_OPERATORS:
+                return False
+            i = parser.expression(i + 1, _expr.Context(semi=False))
+            while at(i) == ",":
+                i = parser.expression(i + 1, _expr.Context(semi=False))
+            i = parser.expect(i, ";")
     return False
 
 
-def _match_of_blocks(parser: _expr.Parser, i: int, end: int) -> bool:
-    """Whether the tokens from `i` to `end` are one `match` with no arm value."""
-    tokens, pairs = parser.tokens, parser.pairs
-    if _at(tokens, i) != "match":
-        return False
-    try:
-        j = parser.expression(i + 1, _expr.Context())
-    except _expr.ParseError:
-        return False
-    if _at(tokens, j) == "{" and pairs.get(j) == end - 1:
-        j, end = j + 1, end - 1
-    if _at(tokens, j) != "case":
-        return False
-    while j < end and _at(tokens, j) == "case":
-        while _at(tokens, j) != "=>":
-            if j >= end or _at(tokens, j) in {"{", "}"}:
-                return False
-            j = pairs.get(j, j) + 1 if _at(tokens, j) in {"(", "["} else j + 1
+def _match_end(parser: _expr.Parser, i: int, end: int) -> int:
+    """Consume a match with only empty arms or statement blocks."""
+    at = parser.at
+    j = parser.expression(i + 1, _expr.Context(semi=False))
+    braced = at(j) == "{"
+    if braced:
+        end = parser.close(j)
         j += 1
-        while j < end and _at(tokens, j) == "{" and _statement_block(parser, j):
-            j = pairs[j] + 1
-    return j == end
+    if at(j) != "case":
+        parser.fail(j, "expected case")
+    while j < end and at(j) == "case":
+        while at(j) != "=>":
+            if j >= end or at(j) in {"{", "}", ",", ";", ""}:
+                parser.fail(j, "expected case pattern")
+            j = parser.close(j) + 1 if at(j) in {"(", "["} else j + 1
+        j += 1
+        while j < end and at(j) == "{":
+            if not _statement_block(parser, j):
+                parser.fail(j, "expected statement block")
+            j = parser.close(j) + 1
+    if j != end:
+        parser.fail(j, "unexpected arm value")
+    return j + int(braced)
 
 
 # What may follow the last, untyped bound variable of a `forall` statement.
@@ -992,32 +985,8 @@ def statement_block(text: str) -> bool:
 _SCANNED = _PROOFS | {"forall", "while", "for", "trait", "module"}
 
 
-# Frames that the recursive-descent parser may use while one file is scanned.
-# A long run of statements (`assert a; assert b; ...`) is read as one chain of
-# statement expressions, a few frames each, so the interpreter default is too
-# low for long proofs. Beyond this bound a header or a block is unreadable and
-# is reported.
-_PARSER_FRAMES = 20_000
-
-
-@contextmanager
-def _parser_frames() -> Generator[None]:
-    """Give the parser room for long proofs, and restore the limit afterwards."""
-    limit = sys.getrecursionlimit()
-    sys.setrecursionlimit(max(limit, _PARSER_FRAMES))
-    try:
-        yield
-    finally:
-        sys.setrecursionlimit(limit)
-
-
 def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tuple[Rule, int]]:
     """Report policy violations in line order. Exceptions apply only to missing bodies."""
-    with _parser_frames():
-        return _scan(text, allowed_abstract_modules)
-
-
-def _scan(text: str, allowed_abstract_modules: tuple[str, ...]) -> list[tuple[Rule, int]]:
     hits: list[tuple[int, Rule]] = []
     raw = list(tokenize(text))
     if raw and raw[-1].kind == "malformed":

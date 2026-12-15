@@ -32,6 +32,26 @@ the flags that the reference grammar passes down while parsing an expression:
 A brace is consumed only where an operand is expected (a display, a ``match``
 block, a ``calc`` or ``by`` block). No operator starts with a brace, so the
 parser always stops in front of a brace that follows a complete expression.
+
+Nesting is bounded explicitly, with no dependence on the stack of the
+interpreter and no state outside the parser:
+
+* Brackets. A bracketed list with more than ``MAX_NESTING`` levels of brackets
+  inside it does not parse. Below that bound the depth of the brackets costs
+  no stack: before a list with ``_SEGMENT`` or more levels inside it is read,
+  every such list inside it is read on its own, innermost first, and its end
+  is kept. A list depends on nothing but its tokens, so reading it ahead
+  cannot change the result.
+* Expressions that end with another expression (the ``else`` arm of an ``if``,
+  what follows ``assert e;``, ``var x := e;``, ``reveal``, ``calc`` and
+  ``:-``, the body of ``x => e`` and the term of a quantifier) are read in a
+  loop. A long proof or a long ``else if`` chain is not nested.
+* Everything else that nests without brackets (the condition and the ``then``
+  arm of an ``if``, a cardinality, the arms of a ``match``, ...) counts
+  against ``MAX_OPEN`` expressions that may be open at once.
+
+Exceeding a bound raises ``NestingError``, a ``ParseError``: nothing is known
+about such source, and callers fail closed.
 """
 
 from __future__ import annotations
@@ -55,6 +75,10 @@ class ParseError(Exception):
         self.index = index
 
 
+class NestingError(ParseError):
+    """The tokens are nested too deeply to be read. Nothing is known about them."""
+
+
 class Context(NamedTuple):
     semi: bool = False
     bar: bool = True
@@ -66,6 +90,14 @@ class Context(NamedTuple):
     terminated: bool = False
 
 
+# Levels of brackets inside a bracketed list that are read. More do not parse.
+MAX_NESTING = 512
+# Expressions that may be open at once. A level of brackets opens one, and the
+# brackets alone never open more than `_SEGMENT` of them.
+MAX_OPEN = 64
+# A list with this many levels of brackets inside it is read ahead of time.
+_SEGMENT = 16
+_TOP = Context()
 _BRACKETED = Context(semi=True)
 # After a `;` these never start the value of a statement expression: the `;`
 # ends what precedes it (a statement, or a clause in the deprecated syntax).
@@ -123,6 +155,24 @@ class Parser:
         # `a.K(x)`, a call on any receiver). The scanner uses them for its
         # deliberately strict readings of a `;` in front of a brace.
         self.calls: set[int] = set()
+        # Levels of brackets inside each balanced bracket, computed on demand.
+        self._heights: dict[int, int] | None = None
+        # Where a list that was read ahead ends, or why it does not parse.
+        self._lists: dict[int, int | ParseError] = {}
+        # Expressions that are open, and the start of an expression that ends
+        # the one being read (see `_then`).
+        self._open = 0
+        self._next = -1
+
+    def statement_end(self, i: int) -> int:
+        """Read just the statement prefix of a statement expression."""
+        try:
+            end = self.primary(i, _TOP)
+            if self._next != end:
+                self.fail(i, "expected a statement")
+            return end
+        finally:
+            self._next = -1
 
     def at(self, i: int) -> str:
         return self.tokens[i].text if 0 <= i < len(self.tokens) else ""
@@ -154,14 +204,36 @@ class Parser:
 
     def expression(self, i: int, ctx: Context | None = None) -> int:
         """Parse one expression at `i`, with `S; e` continuations where allowed."""
-        ctx = ctx or Context()
-        start = i
-        i = self.chain(i, ctx)
-        while ctx.semi and self.at(i) == ";" and self.at(i + 1) not in _AFTER_LAST_SEMICOLON:
-            start = i + 1
-            i = self.chain(start, ctx)
+        ctx = ctx or _TOP
+        if self._open >= MAX_OPEN:
+            raise NestingError(i, "expression is nested too deeply")
+        self._open += 1
+        try:
+            start = i
+            while True:
+                i = self.chain(start, ctx)
+                if self._next >= 0:
+                    # The expression ends with the one that starts here.
+                    start, self._next = self._next, -1
+                elif ctx.semi and self.at(i) == ";" and self.at(i + 1) not in _AFTER_LAST_SEMICOLON:
+                    start = i + 1
+                else:
+                    break
+        finally:
+            self._open -= 1
         if self.at(i) == ";" and self.is_call(start, i):
             self.calls.add(i)
+        return i
+
+    def _then(self, i: int) -> int:
+        """End the operand being read with the expression at `i`, in the same context.
+
+        The expression is not parsed here. The index goes back to `expression`,
+        which reads it next in its loop, so a chain of such endings
+        (`assert a; assert b; ...`, `if a then b else if c then d else ...`)
+        is not nested.
+        """
+        self._next = i
         return i
 
     def is_call(self, i: int, end: int) -> bool:
@@ -204,7 +276,7 @@ class Parser:
         if self.at(i) in {"&&", "||"}:
             i += 1
         i = self.unary(i, ctx)
-        while True:
+        while self._next < 0:
             word = self.at(i)
             if word in {"as", "is"}:
                 end = type_end(self.tokens, self.pairs, i + 1, ctx.cautious)
@@ -219,7 +291,8 @@ class Parser:
                     j = self.group(j + 1)  # A prefix equality.
                 i = self.unary(j, ctx)
             else:
-                return i
+                break
+        return i
 
     def adjacent(self, i: int) -> bool:
         a, b = self.tokens[i], self.tokens[i + 1]
@@ -252,7 +325,7 @@ class Parser:
             j = self.expression(guard or i + 1, arm)
             j = self.expect(j, "then")
             j = self.expression(j, arm)
-            return self.expression(self.expect(j, "else"), ctx)
+            return self._then(self.expect(j, "else"))
         if word == "match":
             return self.match(i, ctx)
         if word == "var" or (word == "ghost" and self.at(i + 1) == "var"):
@@ -271,7 +344,7 @@ class Parser:
                 if self.at(j) in {"", "{", "}"}:
                     self.fail(j, "expected ';'")
                 j = self.close(j) + 1 if self.at(j) in _CLOSE else j + 1
-            return self.expression(j + 1, ctx)
+            return self._then(j + 1)
         if word == "calc":
             j = self.attributes(i + 1)
             if self.at(j) in _CALC_OPERATORS:
@@ -280,14 +353,16 @@ class Parser:
                     j = self.group(j + 1)
             if self.at(j) != "{":
                 self.fail(j, "expected a calc block")
-            return self.expression(self.close(j) + 1, ctx)
+            return self._then(self.close(j) + 1)
         if word in _NOT_OPERANDS:
             self.fail(i, "expected an operand")
         if ctx.lam and self.at(i + 1) == "=>":
-            return self.expression(i + 2, ctx)
+            return self._then(i + 2)
         if ctx.lam and word not in _NOT_VARIABLES and self.at(i + 1) in _LAMBDA_AFTER_PARAMETERS:
             try:
                 return self.lambda_tail(i + 1, ctx)
+            except NestingError:
+                raise
             except ParseError:
                 pass  # A name followed by a header clause.
         return self.suffixes(i + 1)
@@ -316,6 +391,8 @@ class Parser:
             if ctx.lam and self.at(end + 1) in _LAMBDA_AFTER_PARAMETERS:
                 try:
                     return self.lambda_tail(end + 1, ctx)
+                except NestingError:
+                    raise
                 except ParseError:
                     pass  # A parenthesized operand followed by a header clause.
             return self.suffixes(self.group(i))
@@ -330,7 +407,7 @@ class Parser:
             return i + 2
         if word == ":-":
             j = self.expression(i + 1, ctx._replace(semi=False, terminated=True))
-            return self.expression(self.expect(j, ";"), ctx)
+            return self._then(self.expect(j, ";"))
         self.fail(i, "expected an operand")
 
     def lambda_tail(self, i: int, ctx: Context) -> int:
@@ -340,9 +417,48 @@ class Parser:
             i = i + 2 if self.at(i + 1) == "*" else self.expression(i + 1, spec)
         return self.expression(self.expect(i, "=>"), ctx)
 
+    def heights(self) -> dict[int, int]:
+        """Map every balanced opening bracket to the levels of brackets inside it."""
+        if self._heights is None:
+            heights: dict[int, int] = {}
+            pairs = self.pairs
+            opened: list[int] = []
+            for i in range(len(self.tokens)):
+                if i in pairs:
+                    opened.append(i)
+                    heights[i] = 0
+                elif opened and pairs[opened[-1]] == i:
+                    inner = heights[opened.pop()] + 1
+                    if opened and heights[opened[-1]] < inner:
+                        heights[opened[-1]] = inner
+            self._heights = heights
+        return self._heights
+
     def group(self, i: int) -> int:
         """Parse the bracketed list opening at `i` and return the index after it."""
         end = self.close(i)
+        heights = self._heights or self.heights()
+        if heights.get(i, 0) < _SEGMENT:
+            return self._list(i, end)
+        known = self._lists.get(i)
+        if known is None:
+            if heights[i] > MAX_NESTING:
+                raise NestingError(i, "brackets are nested too deeply")
+            # Innermost first: a bracket closes before the ones around it.
+            inside = [j for j in range(i + 1, end) if heights.get(j, 0) >= _SEGMENT]
+            inside.sort(key=self.pairs.__getitem__)
+            for j in [*inside, i]:
+                if j not in self._lists:
+                    try:
+                        self._lists[j] = self._list(j, self.pairs[j])
+                    except ParseError as error:
+                        self._lists[j] = error.with_traceback(None)
+            known = self._lists[i]
+        if isinstance(known, ParseError):
+            raise known.with_traceback(None)
+        return known
+
+    def _list(self, i: int, end: int) -> int:
         separators = _SEPARATORS[self.tokens[i].text]
         j = i + 1
         while j < end:
@@ -441,7 +557,7 @@ class Parser:
         j = self.expression(self.attributes(j + 1), value)
         while self.at(j) == ",":
             j = self.expression(j + 1, value)
-        return self.expression(self.expect(j, ";"), ctx)
+        return self._then(self.expect(j, ";"))
 
     def domain(
         self,
@@ -494,8 +610,10 @@ class Parser:
                     return self.domain(i + 1, semi=False, terminated=True)
                 return j
             self.fail(j, "expected '::'")
+        if word not in {"map", "imap"}:
+            return self._then(j + 1)
         j = self.expression(j + 1, ctx)
-        if word in {"map", "imap"} and self.at(j) == ":=":
+        if self.at(j) == ":=":
             j = self.expression(j + 1, ctx)
         return j
 
@@ -514,7 +632,7 @@ class Parser:
                 j += 1
         else:
             j = self.expect(j, ";")
-        return self.expression(j, ctx)
+        return self._then(j)
 
 
 def parse_expression(tokens: list[Token], start: int) -> int:
@@ -522,4 +640,6 @@ def parse_expression(tokens: list[Token], start: int) -> int:
     try:
         return Parser(tokens).expression(start)
     except RecursionError:
-        raise ParseError(start, "expression is nested too deeply") from None
+        # Not reached while the bounds above hold. Kept so that running out of
+        # stack for any other reason is still a parse failure.
+        raise NestingError(start, "expression is nested too deeply") from None

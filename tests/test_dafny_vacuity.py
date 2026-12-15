@@ -1628,7 +1628,7 @@ def bodyless(text: str) -> list[tuple[str, int]]:
     return [hit for hit in findings(text) if hit[0].startswith("dafny-bodyless")]
 
 
-# Nesting depths: read in full, read with the raised frame limit, and too deep.
+# Nesting depths: within and beyond the parser budget.
 DEPTHS = [50, 200, 1000, 5000]
 # Header up to the nesting (`NEST`), the finding, and what closes the enclosing block.
 NESTED_HEADERS = [
@@ -1712,6 +1712,9 @@ def test_long_bodies_are_read(statement: str) -> None:
 MATCH_OF_BLOCKS = "match b { case true => {} case false => {} }"
 # What may precede a `match` statement in a body.
 BEFORE_MATCH = [
+    "assert {1} == {1};",
+    "assert {1} == {1} by { K(); }",
+    "match b { case _ => {} };",
     "",
     "assert true;",
     "assert P(b) by { K(); }",
@@ -1776,6 +1779,10 @@ def test_match_statement_at_any_statement_start(before: str) -> None:
 # What is no statement, so that a block that continues with a `match` of empty
 # blocks stays an expression in braces.
 NOT_STATEMENTS = [
+    "match b { case _ => 1 };",
+    "match b { case _ => {} }, K();",
+    "match b { case A => {} case B => 1 };",
+    "match b { case _ => {} } + K();",
     "1;",
     "x;",
     "(K());",
@@ -1888,3 +1895,17 @@ def test_match_that_is_no_statement_is_not_a_body(body: str) -> None:
 )
 def test_state_labels_and_attributes(source: str, expected: list[tuple[str, int]]) -> None:
     assert findings(source) == expected
+
+
+@pytest.mark.parametrize("depth", [250, 3000, 20000])
+def test_local_nesting_budget(depth: int) -> None:
+    nested = "(" * depth + "1" + ")" * depth
+    head = "lemma L() ensures false "
+    missing = [("dafny-bodyless-proof", 1)]
+    limit = sys.getrecursionlimit()
+    with patch.object(sys, "setrecursionlimit", side_effect=AssertionError):
+        assert bodyless(head + "{" + nested + "}") == missing
+        assert bodyless(head + "decreases " + nested + " {}") == ([] if depth == 250 else missing)
+        assert bodyless(head + "{ " + "assert true; " * depth + "}") == []
+        assert bodyless(head + "{ " + "| " * depth + "1" + " |" * depth + " }") == missing
+    assert sys.getrecursionlimit() == limit
