@@ -3126,9 +3126,9 @@ def test_ci_workflow_supplies_a_trusted_patch_guard_base() -> None:
     assert "fetch-depth: 0" in workflow
     assert "github.event.pull_request.base.sha" in workflow
     assert "github.event.before" in workflow
-    assert 'echo "SHADOW_STACK_PATCH_GUARD_BASE=$base" >> "$GITHUB_ENV"' in workflow
+    assert 'echo "SHADOW_STACK_PATCH_GUARD_BASE=$DIFF_BASE" >> "$GITHUB_ENV"' in workflow
     # The base step must come before the gates run and must be able to fail.
-    assert workflow.index("SHADOW_STACK_PATCH_GUARD_BASE=$base") < workflow.index(
+    assert workflow.index("SHADOW_STACK_PATCH_GUARD_BASE=$DIFF_BASE") < workflow.index(
         "shadow-stack gate all"
     )
     assert "exit 1" in workflow
@@ -3234,3 +3234,16 @@ def test_literal_backslash_links_fail_closed(tmp_path: Path) -> None:
     (tmp_path / "alias").symlink_to(name)
     assert "invalid-path" in _rules(tmp_path, _plain_diff(f"a/{name}/x", f"b/{name}/x"))
     assert "symlink-escape" in _rules(tmp_path, _plain_diff("a/alias/x", "b/alias/x"))
+
+
+def test_diverged_pr_ignores_base_only_frozen_edit(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    _git(tmp_path, "branch", "feature")
+    (tmp_path / "specs/traces/t.itf.json").write_text("{}\n")
+    _git(tmp_path, "commit", "-am", "Update trace")
+    _git(tmp_path, "checkout", "feature")
+    (tmp_path / "src/app.py").write_text("x = 2\n")
+    _git(tmp_path, "commit", "-am", "Update app")
+    base = _git(tmp_path, "merge-base", "main", "HEAD").strip()
+    report = run_patch_guard(tmp_path, _GUARD_CFG, base=base)
+    assert report.verdict == "PASSED" and report.files_checked == 1

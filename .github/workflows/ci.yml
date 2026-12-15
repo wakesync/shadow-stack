@@ -40,7 +40,12 @@ jobs:
             echo "::error::No trusted base commit is available for patch guard (fail-closed)"
             exit 1
           fi
-          echo "SHADOW_STACK_PATCH_GUARD_BASE=$base" >> "$GITHUB_ENV"
+          DIFF_BASE="$base"
+          if [ "$EVENT_NAME" = pull_request ]; then
+            DIFF_BASE="$(git merge-base "$base" HEAD)"
+          fi
+          echo "POLICY_SHA=$base" >> "$GITHUB_ENV"
+          echo "SHADOW_STACK_PATCH_GUARD_BASE=$DIFF_BASE" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -57,10 +62,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          base="$SHADOW_STACK_PATCH_GUARD_BASE"
+          DIFF_BASE="$SHADOW_STACK_PATCH_GUARD_BASE"
           checker="$RUNNER_TEMP/guard-checker"
-          if git cat-file -e "$base:src/shadow_stack/patch_guard.py"; then
-            git worktree add --detach "$checker" "$base"
+          if git cat-file -e "$POLICY_SHA:src/shadow_stack/patch_guard.py"; then
+            git worktree add --detach "$checker" "$POLICY_SHA"
           elif { [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$PR_NUMBER" = 3 ]; } ||
                { [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; }; then
             git worktree add --detach "$checker" HEAD
@@ -70,7 +75,7 @@ jobs:
           fi
           cd "$checker"
           python -IBS -c 'import sys; sys.path.insert(0, "src"); from shadow_stack.cli import main; sys.exit(main())' \
-            --root "$GITHUB_WORKSPACE" patch-guard --base "$base" --policy-config "$checker/shadow-stack.toml"
+            --root "$GITHUB_WORKSPACE" patch-guard --base "$DIFF_BASE" --policy-config "$checker/shadow-stack.toml"
       - uses: astral-sh/setup-uv@v5
       - name: Install Python and locked dev dependencies
         run: uv sync --locked
