@@ -24,8 +24,9 @@ Intentional fail-closed choices where token-level analysis is ambiguous:
   ``e as T<A, B> {`` is read as comparisons. Scalar built-in types never take
   type arguments. Parenthesize the type test or conversion to disambiguate.
 * A ``forall`` at statement position (after ``{``, ``}``, ``;``, a label or a
-  case arrow inside a method-like body) is a statement even if a ``::`` follows
-  its bound variables. Elsewhere a ``::`` there makes it an expression.
+  case arrow inside a method-like body) with a ``::`` after its bound variables
+  is a statement if a clause follows its term, and is then reported unless a
+  body follows. Elsewhere a ``::`` there makes it an expression.
 * A brace after the last clause is the body only if it ends its declaration:
   ``{ case`` and a brace that is followed by anything other than the next
   declaration are reported.
@@ -507,7 +508,9 @@ def _clauses(
             if word != ";":
                 break
             if declaration:
-                if _ends_clause(tokens, pairs, i + 1):
+                # A brace that does not end the declaration is a display.
+                display = i + 1 in pairs and not _ends_body(tokens, pairs[i + 1] + 1)
+                if _ends_clause(tokens, pairs, i + 1) and not display:
                     # Deprecated clause terminator.
                     i += 1
                     break
@@ -586,6 +589,9 @@ def _forall(parser: _expr.Parser, start: int, statement: bool) -> tuple[bool, in
             if not statement:
                 return False, None
             i = parser.expression(i + 1)
+            if _at(tokens, i) not in _CLAUSES:
+                # A quantifier after all: no clause can make it an obligation.
+                return False, None
         i, ensures, ended = _clauses(parser, i, False, guard=True, calls=not term)
     else:
         ensures = False
@@ -622,7 +628,8 @@ def _loop(parser: _expr.Parser, start: int) -> tuple[bool, int | None]:
         # The guard inherited by a refinement, or a nondeterministic guard.
         i += 1
         guard = False
-    elif _at(tokens, i) in _CLAUSES | {"{"}:
+    elif _at(tokens, i) in _CLAUSES or (_at(tokens, i) == "{" and _at(tokens, i + 1) == "case"):
+        # An alternative loop. Any other brace here starts a guard expression.
         alternative = True
         guard = False
     else:

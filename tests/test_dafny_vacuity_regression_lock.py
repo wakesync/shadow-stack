@@ -1248,9 +1248,16 @@ LATER_NEGATIVES: list[tuple[str, tuple[str, ...], Hits]] = [
         (),
         [("dafny-bodyless-forall", 2)],
     ),
+    # Found by the grammar fuzz test: a display as a loop guard is not a body.
+    ("method M() {\n  while {}\n    invariant 1 == 1\n}\n", (), [("dafny-bodyless-loop", 2)]),
+    (
+        "method M() {\n  while {1} == {1}\n    invariant 1 == 1\n  K();\n}\n",
+        (),
+        [("dafny-bodyless-loop", 2)],
+    ),
 ]
 # The number of later entries when the lock was last extended. It never decreases.
-LATER_NEGATIVES_MINIMUM = 2
+LATER_NEGATIVES_MINIMUM = 4
 
 
 def _digest(cases: list[Case]) -> str:
