@@ -243,7 +243,9 @@ module doom_loop {
     // failing gate entries at all. It is then charged to a run-level marker.
     // It is drawn through its own branch of `roll` so that simulation visits
     // run-level failures often enough to reach their breakers.
-    nondet gates = GATES.powerset().exclude(Set(Set())).oneOf()
+    nondet gateChoice = 0.to(2).oneOf()
+    // Use a stable enumeration of every nonempty gate subset for seeded replay.
+    val gates = [Set("test"), Set("lint"), GATES][gateChoice]
     nondet err = ERRORS.oneOf()
     nondet runMarker = RUN_MARKERS.oneOf()
     nondet runErr = RUN_ERRORS.oneOf()
