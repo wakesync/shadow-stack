@@ -116,7 +116,11 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         if not receipt_file.is_file():
             print(f"receipt verification FAILED: file not found: {receipt_file}")
             return 1
-        data: Any = json.loads(receipt_file.read_text(encoding="utf-8"))
+        try:
+            data: Any = json.loads(receipt_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"receipt verification FAILED: unreadable receipt: {exc}")
+            return 1
         if not isinstance(data, dict):
             print("receipt verification FAILED: root is not a JSON object")
             return 1
@@ -192,8 +196,10 @@ def _cmd_drift(args: argparse.Namespace) -> int:
                 print(f"{spec_rel}: missing covered_files")
                 continue
             matched = expand_input_globs(cfg.root, header.covered_patterns)
-            digest = compute_covered_digest(cfg.root, matched) if matched else ""
-            print(f"{spec_rel}: {digest}")
+            if not matched:
+                print(f"{spec_rel}: covered_files matched 0 files")
+                continue
+            print(f"{spec_rel}: {compute_covered_digest(cfg.root, matched)}")
         return 0
 
     findings = run_spec_drift_check(cfg.root, cfg.spec_drift)
@@ -317,11 +323,15 @@ def _cmd_loop(args: argparse.Namespace) -> int:
             if args.receipt
             else (cfg.root / cfg.receipts_dir / "latest.json")
         )
-        diff_text = (
-            Path(args.diff_file).read_text(encoding="utf-8", errors="replace")
-            if args.diff_file
-            else _git_diff_text(cfg.root)
-        )
+        try:
+            diff_text = (
+                Path(args.diff_file).read_text(encoding="utf-8", errors="replace")
+                if args.diff_file
+                else _git_diff_text(cfg.root)
+            )
+        except OSError as exc:
+            print(f"loop record: cannot read diff file: {exc}", file=sys.stderr)
+            return 1
         decision = guard.record_attempt(
             task_id=args.task,
             receipt_path=receipt_path,

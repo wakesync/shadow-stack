@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -330,6 +331,18 @@ def resolve_execution_order(gates: dict[str, GateSpec], targets: list[str]) -> l
     return ordered
 
 
+def compile_denylist(patterns: tuple[str, ...]) -> list[tuple[str, re.Pattern[str]]]:
+    compiled_denylist: list[tuple[str, re.Pattern[str]]] = []
+    for raw_pattern in patterns:
+        try:
+            compiled_denylist.append((raw_pattern, re.compile(raw_pattern)))
+        except (re.error, OverflowError) as exc:
+            raise ConfigError(
+                f"hygiene.denylist entry {raw_pattern!r} is not a valid regular expression: {exc}"
+            ) from exc
+    return compiled_denylist
+
+
 def load_config(
     root: Path, config_path: Path | None = None, *, require_patch_guard: bool = False
 ) -> ShadowStackConfig:
@@ -390,12 +403,8 @@ def load_config(
             f"gates.{gate_name}.timeout_seconds",
             default_timeout,
         )
-        allow_cache = gate_body.get("allow_cache", True)
-        required = gate_body.get("required", True)
-        if not isinstance(allow_cache, bool):
-            raise ConfigError(f"gates.{gate_name}.allow_cache must be a boolean")
-        if not isinstance(required, bool):
-            raise ConfigError(f"gates.{gate_name}.required must be a boolean")
+        allow_cache = _as_bool(gate_body.get("allow_cache"), f"gates.{gate_name}.allow_cache", True)
+        required = _as_bool(gate_body.get("required"), f"gates.{gate_name}.required", True)
         raw_env = _as_table(gate_body.get("env", {}), f"gates.{gate_name}.env")
         if not all(isinstance(v, str) for v in raw_env.values()):
             raise ConfigError(f"gates.{gate_name}.env must be a string-to-string table")
@@ -418,11 +427,15 @@ def load_config(
         exclude=_as_str_tuple(
             raw_hygiene.get("exclude", list(HygieneConfig.exclude)), "hygiene.exclude"
         ),
-        forbid_secrets=bool(raw_hygiene.get("forbid_secrets", True)),
-        forbid_home_paths=bool(raw_hygiene.get("forbid_home_paths", True)),
-        forbid_em_dash=bool(raw_hygiene.get("forbid_em_dash", True)),
+        forbid_secrets=_as_bool(raw_hygiene.get("forbid_secrets"), "hygiene.forbid_secrets", True),
+        forbid_home_paths=_as_bool(
+            raw_hygiene.get("forbid_home_paths"), "hygiene.forbid_home_paths", True
+        ),
+        forbid_em_dash=_as_bool(raw_hygiene.get("forbid_em_dash"), "hygiene.forbid_em_dash", True),
         denylist=_as_str_tuple(raw_hygiene.get("denylist", []), "hygiene.denylist"),
     )
+
+    compile_denylist(hygiene.denylist)
 
     raw_vacuity = _as_table(raw.get("vacuity", {}), "[vacuity]")
     vacuity = VacuityConfig(
@@ -442,9 +455,15 @@ def load_config(
             raw_vacuity.get("test_globs", list(VacuityConfig.test_globs)),
             "vacuity.test_globs",
         ),
-        require_spec_headers=bool(raw_vacuity.get("require_spec_headers", True)),
-        forbid_zero_tests=bool(raw_vacuity.get("forbid_zero_tests", True)),
-        forbid_test_only=bool(raw_vacuity.get("forbid_test_only", True)),
+        forbid_test_only=_as_bool(
+            raw_vacuity.get("forbid_test_only"), "vacuity.forbid_test_only", True
+        ),
+        require_spec_headers=_as_bool(
+            raw_vacuity.get("require_spec_headers"), "vacuity.require_spec_headers", True
+        ),
+        forbid_zero_tests=_as_bool(
+            raw_vacuity.get("forbid_zero_tests"), "vacuity.forbid_zero_tests", True
+        ),
     )
 
     raw_drift = _as_table(raw.get("spec_drift", {}), "[spec_drift]")
@@ -453,7 +472,7 @@ def load_config(
             raw_drift.get("spec_globs", list(SpecDriftConfig.spec_globs)),
             "spec_drift.spec_globs",
         ),
-        strict=bool(raw_drift.get("strict", True)),
+        strict=_as_bool(raw_drift.get("strict"), "spec_drift.strict", True),
     )
 
     raw_loop = _as_table(raw.get("doom_loop", {}), "[doom_loop]")
@@ -526,7 +545,11 @@ def load_config(
                 command=tuple(cast(list[str], cmd_parts)),
                 mutant_env_var=str(item.get("mutant_env_var", "REPLAY_MUTANT")),
                 mutant_env_value=str(item.get("mutant_env_value", "1")),
-                require_mutant_fail=bool(item.get("require_mutant_fail", True)),
+                require_mutant_fail=_as_bool(
+                    item.get("require_mutant_fail"),
+                    f"replay.adapters[{idx}].require_mutant_fail",
+                    True,
+                ),
                 timeout_seconds=_as_positive_float(
                     item.get("timeout_seconds"),
                     f"replay.adapters[{idx}].timeout_seconds",
@@ -563,7 +586,11 @@ def load_config(
                     f"replay.log_checkers[{idx}].timeout_seconds",
                     120.0,
                 ),
-                allow_empty_logs=bool(item.get("allow_empty_logs", False)),
+                allow_empty_logs=_as_bool(
+                    item.get("allow_empty_logs"),
+                    f"replay.log_checkers[{idx}].allow_empty_logs",
+                    False,
+                ),
             )
         )
 
