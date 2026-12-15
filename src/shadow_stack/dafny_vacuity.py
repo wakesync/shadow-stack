@@ -30,6 +30,16 @@ Intentional fail-closed choices where token-level analysis is ambiguous:
 * A brace that is followed by anything other than the end of its declaration is
   an expression, and two adjacent operands end the construct being checked.
 * ``static`` trait members are concrete and need bodies like any other member.
+* When a header scan stops at a token that cannot start the next declaration
+  (the scan lost track of the expression), any later ``ensures`` clause of the
+  same header still makes the declaration or ``forall`` statement reported, even
+  if a body follows. Losing track never hides an obligation.
+* A ``;`` after a clause (deprecated syntax) does not end a declaration header.
+
+Only reserved words end a header scan, and only where a declaration can start:
+after a complete operand, outside any bracket and not as a member name after
+``.``. Words that Dafny reserves only in context (``least``, ``greatest``,
+``replaceable``, ``to``, ``downto``, ...) are identifiers everywhere else.
 """
 
 from __future__ import annotations
@@ -224,30 +234,32 @@ _DECLARATIONS = _PROOFS | {
     "var",
     "import",
     "export",
-    "field",
 }
 _CLAUSES = {"requires", "ensures", "reads", "modifies", "decreases", "invariant"}
-_MODIFIERS = {"ghost", "static", "opaque", "twostate", "least", "greatest", "inductive"}
-_CLAUSE_END = (
-    _CLAUSES
-    | _DECLARATIONS
-    | _MODIFIERS
-    | {"", "{", "}", ";", "by", "abstract", "replaceable", "include"}
-)
-# Only these may follow the closing brace of a declaration body.
-_BODY_END = _CLAUSE_END - _CLAUSES - {"{"}
+_MODIFIERS = {"ghost", "static", "opaque", "twostate"}
+# Reserved words that can start a declaration.
+_DECLARATION_START = _DECLARATIONS | _MODIFIERS | {"abstract", "include"}
+# Not reserved: a keyword only directly before one of the listed words, and an
+# ordinary identifier anywhere else.
+_CONTEXTUAL = {
+    "least": {"predicate", "lemma"},
+    "greatest": {"predicate", "lemma"},
+    "inductive": {"predicate", "lemma"},
+    "replaceable": {"module"},
+}
+# Not reserved: range keywords in a `for` header only.
+_FOR_RANGE = {"to", "downto"}
 # Statements that cannot continue an expression in any position.
 _TERMINATORS = {"return", "while", "for", "print", "break", "continue"}
 # Keywords that sit between two operands or header parts.
-_INFIX = {"in", "!in", "then", "else", "to", "downto", "case", "returns", "yields", "yield"}
+_INFIX = {"in", "!in", "then", "else", "case", "returns", "yields", "yield"}
 _BINDERS = {"forall", "exists", "set", "iset", "map", "imap"}
 _STATEMENT_EXPRESSIONS = {"assert", "assume", "expect", "reveal"}
 # Keywords that can only start an operand.
 _PREFIX = _BINDERS | _STATEMENT_EXPRESSIONS | {"if", "match", "new", "multiset", "calc"}
 _NOT_TYPES = (
     _CLAUSES
-    | _DECLARATIONS
-    | _MODIFIERS
+    | _DECLARATION_START
     | _TERMINATORS
     | _INFIX
     | _STATEMENT_EXPRESSIONS
@@ -257,6 +269,16 @@ _NOT_TYPES = (
 _SCALAR_TYPE = re.compile(r"int|real|bool|char|nat|string|object\??|ORDINAL|bv[0-9]+")
 _ARROWS = {"->", "-->", "~>"}
 _LIST_CLAUSES = {"decreases", "reads", "modifies"}
+# The operator that may sit between `calc` and its block.
+_CALC_OPERATORS = {"==", "!=", "<", ">", "<=", ">=", "<==>", "==>", "<=="}
+# Every word that can end or redirect a header scan. All must be reserved words,
+# because an identifier with one of these names would otherwise hide a clause.
+TERMINATING_KEYWORDS = frozenset(
+    w
+    for w in _DECLARATION_START | _CLAUSES | _TERMINATORS | _INFIX | _PREFIX | {"by", "is", "as"}
+    if w.isalpha()
+)
+CONTEXTUAL_KEYWORDS = frozenset(_CONTEXTUAL) | _FOR_RANGE
 # A forall statement can only follow one of these tokens.
 _STATEMENT_START = {"{", "}", ";", ":", "=>"}
 # Longest first. Operators are joined only when their characters are adjacent.
@@ -272,6 +294,7 @@ _OPERATORS = (
     ":=",
     "::",
     ":|",
+    ":-",
     "=>",
     "->",
     "~>",
@@ -375,10 +398,25 @@ def _type_parameters_end(tokens: list[Token], pairs: dict[int, int], i: int) -> 
     return None
 
 
+def _starts_declaration(tokens: list[Token], i: int) -> bool:
+    """Whether the token at `i` can begin a declaration. A member name cannot."""
+    if _at(tokens, i - 1) == ".":
+        return False
+    word = _at(tokens, i)
+    return word in _DECLARATION_START or _at(tokens, i + 1) in _CONTEXTUAL.get(word, ())
+
+
+def _ends_body(tokens: list[Token], i: int) -> bool:
+    """Whether the token at `i` may follow the closing brace of a declaration body."""
+    return _at(tokens, i) in {"", "}", ";", "by"} or _starts_declaration(tokens, i)
+
+
 def _modifiers(tokens: list[Token], start: int) -> set[str]:
     i = start - 1
     # Legacy `function method` and `predicate method` are one declaration.
     if tokens[start].text == "method" and _at(tokens, i) in {"function", "predicate"}:
+        i -= 1
+    if tokens[start].text in _CONTEXTUAL.get(_at(tokens, i), ()):
         i -= 1
     found: set[str] = set()
     while _at(tokens, i) in _MODIFIERS:
@@ -392,7 +430,8 @@ def _body(
 ) -> tuple[bool, int | None]:
     """Return whether a required body is missing, and the body brace if present.
 
-    `statement` marks a `forall` known to be at statement position.
+    `statement` marks a `forall` known to be at statement position. Both results
+    are set when the scan lost track before a brace that looks like the body.
     """
     kind = tokens[start].text
     declaration = kind in _PROOFS
@@ -422,7 +461,10 @@ def _body(
     while i < len(tokens):
         t = tokens[i]
         word = t.text
-        if word in _CLAUSES and _at(tokens, i - 1) != ".":
+        if t.kind == "word" and _at(tokens, i - 1) == ".":
+            # A member name, whatever its spelling.
+            operand = True
+        elif word in _CLAUSES:
             clause = word
             required |= word == "ensures"
             operand = False
@@ -431,11 +473,20 @@ def _body(
         elif word == ";" and lets:
             lets -= 1
             operand = False
+        elif word == ";" and (declaration or _at(tokens, i + 1) in _CLAUSES):
+            # Deprecated clause terminator: the header continues with another
+            # clause, its body or the next declaration.
+            operand = True
+            context.clear()
+            clause = ""
         elif word in {";", "}", ")", "]"} or word in _TERMINATORS:
             break
+        elif word == "ghost" and not operand and _at(tokens, i + 1) == "var":
+            # `ghost var x := e; rest` is the same let expression as `var`.
+            pass
         elif word == "var" and not operand and (clause or not declaration):
             lets += 1
-        elif word in _DECLARATIONS:
+        elif operand and _starts_declaration(tokens, i):
             break
         elif word == "by" and lets and _at(tokens, i + 1) == "{" and i + 1 in pairs:
             # The proof block of an assert-by statement expression.
@@ -456,7 +507,7 @@ def _body(
                 context.pop()
                 expression = True
             elif (_at(tokens, i + 1) == "case" and not alternative) or (
-                declaration and _at(tokens, end + 1) not in _BODY_END
+                declaration and not _ends_body(tokens, end + 1)
             ):
                 expression = True
             if not expression:
@@ -499,8 +550,9 @@ def _body(
         elif word in _INFIX:
             if word == "case" and context and context[-1] == "match":
                 context.pop()
-            # `to` and `downto` are ordinary identifiers outside loop headers.
-            operand = word in {"to", "downto"} and not operand
+            operand = False
+        elif word in _FOR_RANGE and kind == "for" and operand:
+            operand = False
         elif word in _PREFIX:
             if operand:
                 break
@@ -511,8 +563,19 @@ def _body(
                 context.append("match")
             elif word in _STATEMENT_EXPRESSIONS:
                 lets += 1
-            elif word == "calc" and _at(tokens, following) == "{" and following in pairs:
-                i = pairs[following]
+            elif word == "calc":
+                # `calc [op] { steps }` is a statement: its value is what follows.
+                if _at(tokens, following) in _CALC_OPERATORS:
+                    following += 1
+                    if _at(tokens, following) == "#" and following + 1 in pairs:
+                        following = pairs[following + 1] + 1
+                if _at(tokens, following) == "{" and following in pairs:
+                    i = pairs[following]
+        elif word == ":-":
+            # `:- e; rest` is a statement expression unless it completes a binding.
+            if not operand:
+                lets += 1
+            operand = False
         elif t.kind == "symbol":
             operand = False
         elif operand:
@@ -521,7 +584,45 @@ def _body(
         else:
             operand = True
         i += 1
-    return required, None
+    if kind in {"while", "for"}:
+        return True, None
+    later, body = _lost_tail(tokens, pairs, i, declaration, statement)
+    return required or later, body
+
+
+def _lost_tail(
+    tokens: list[Token], pairs: dict[int, int], i: int, declaration: bool, statement: bool
+) -> tuple[bool, int | None]:
+    """Look for an `ensures` and a body after a header scan stopped at `i`.
+
+    Stops at once where the header really ends, so this only reads further when
+    the scan stopped inside an expression it could not follow.
+    """
+    ensures = False
+    body = None
+    while i < len(tokens):
+        word = tokens[i].text
+        # A let expression is not the field declaration it resembles.
+        let = word == "var" or (word == "ghost" and _at(tokens, i + 1) == "var")
+        if word in {"}", ")", "]"} or (_starts_declaration(tokens, i) and not let):
+            break
+        if not declaration and (
+            word == ";" or word in _TERMINATORS or (word == "::" and not statement)
+        ):
+            break
+        if word == "ensures" and _at(tokens, i - 1) != ".":
+            ensures = True
+        elif word in _CLOSE:
+            if i not in pairs:
+                break
+            if declaration and word == "{" and _ends_body(tokens, pairs[i] + 1):
+                body = i
+            i = pairs[i]
+        i += 1
+    return ensures, body
+
+
+_SCANNED = _PROOFS | {"forall", "while", "for", "trait", "module"}
 
 
 def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tuple[Rule, int]]:
@@ -542,6 +643,9 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
             modules.pop()
         word = t.text
         following = _at(tokens, i + 1)
+        if word in _SCANNED and _at(tokens, i - 1) == ".":
+            # A member name never starts a declaration or statement.
+            continue
         if word == "{":
             braces.append(i)
         elif word == "}" and braces:
@@ -571,7 +675,7 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
             hits.append((t.line, Rule.ASSUME_FALSE if following == "false" else Rule.ASSUME))
         elif word == "ensures" and following == "true":
             after = _at(tokens, i + 2)
-            if after in _CLAUSE_END:
+            if after in _CLAUSES | {"{"} or _ends_body(tokens, i + 2):
                 hits.append((t.line, Rule.ENSURES_TRUE))
         elif word == "decreases" and following == "*":
             hits.append((t.line, Rule.DECREASES_STAR))

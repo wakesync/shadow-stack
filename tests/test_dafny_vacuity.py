@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from shadow_stack import dafny_vacuity
 from shadow_stack.config import ConfigError, VacuityConfig, load_config
 from shadow_stack.vacuity import check_dafny_spec, run_vacuity_check
 
@@ -402,6 +403,16 @@ TAILS = [
     "decreases {}, |{}|",
     "reads {}",
     "modifies {}",
+    "requires calc == { 1; 1; } true",
+    "requires ghost var x := 1; x == 1",
+    "requires var a, b := 1, 2; a < b",
+    "requires c.field",
+    "requires field > 0",
+    "ensures calc ==> { true; { assert 1 == 1; } true; } s == {}",
+    "ensures ghost var t := {}; t == {}",
+    "ensures var a, b := {}, {1}; a < b",
+    "ensures c.field == {}",
+    "ensures field > 0 || s > {}",
 ]
 ENSURES_TAILS = [tail for tail in TAILS if tail.startswith("ensures")]
 LOOP_TAILS = [tail.replace("ensures", "invariant") for tail in ENSURES_TAILS]
@@ -488,3 +499,293 @@ def test_tails_never_hide_a_missing_forall_body(bound: str, tail: str) -> None:
     assert findings(source + ";\n  assert 1 == 2;\n}") == [("dafny-bodyless-forall", 2)]
     assert findings(source + "\n}") == [("dafny-bodyless-forall", 2)]
     assert findings(source + " { }\n}") == []
+
+
+CALC_AND_LET_CLAUSES = [
+    "calc == { 1; 1; } true",
+    "calc < { 1; 2; } true",
+    "calc <= { 1; 1; } true",
+    "calc ==> { true; true; } true",
+    "calc <==> { true; true; } true",
+    "calc != { 1; 2; } true",
+    "calc {:split false} == { 1; 1; } true",
+    "calc ==#[k] { 1; 1; } true",
+    "calc { 1; { assert 1 == 1; } 1; } true",
+    "calc == { 1; == { L(); } 1; <= { assert {} == {}; } 2; } true",
+    "ghost var x := 1; x == 1",
+    "var x :| x > 0; x > 0",
+    "ghost var x :| x in {1}; x == 1",
+    "var a, b := 1, 2; a < b",
+    "ghost var a, b := {}, {1}; a < b",
+    "var x: set<int> := {}; ghost var y := x; y == {}",
+    "var x :- F(); x > 0",
+]
+
+
+@pytest.mark.parametrize(
+    ("source", "rule", "line"),
+    [
+        (
+            "method Bad()\n  requires calc == { 1; 1; } true\n  ensures false\n",
+            "dafny-bodyless-proof",
+            1,
+        ),
+        (
+            "lemma Bad() {\n  forall i: int | calc == { 1; 1; } true\n    ensures false;\n}\n",
+            "dafny-bodyless-forall",
+            2,
+        ),
+        (
+            "method Bad()\n  requires ghost var x := 1; x == 1\n  ensures false\n",
+            "dafny-bodyless-proof",
+            1,
+        ),
+        (
+            "function F(field: int): int requires field > 0 ensures false\n",
+            "dafny-bodyless-proof",
+            1,
+        ),
+        (
+            "predicate P(c: C) reads c requires c.field ensures false\n",
+            "dafny-bodyless-proof",
+            1,
+        ),
+        (
+            "method M(field: int) {\n  forall x: int | x < field ensures false;\n}\n",
+            "dafny-bodyless-forall",
+            2,
+        ),
+        ("function F(): int requires true; ensures false\n", "dafny-bodyless-proof", 1),
+        ("predicate P(c: C) reads c; ensures false\n", "dafny-bodyless-proof", 1),
+        ("function F(): int requires true; ensures false;\n", "dafny-bodyless-proof", 1),
+        (
+            "function F(): int\n  requires true;\n  ensures false;\n\nlemma Good() { }\n",
+            "dafny-bodyless-proof",
+            1,
+        ),
+        (
+            "class C { var x: int\n  function F(): int reads this; ensures false\n"
+            "  var y: int\n}\n",
+            "dafny-bodyless-proof",
+            2,
+        ),
+        ("lemma L() requires true; ensures false;\n", "dafny-bodyless-proof", 1),
+        ("ghost method M() requires true;\n", "dafny-bodyless-proof", 1),
+        (
+            "method M(c: C) {\n  forall x: int | x < c.method ensures false;\n}\n",
+            "dafny-bodyless-forall",
+            2,
+        ),
+        (
+            "method M(field: int) {\n  while field > 0 invariant false\n  assert false;\n}\n",
+            "dafny-bodyless-loop",
+            2,
+        ),
+        # A scan that cannot follow a clause must not hide the clauses after it.
+        ("method Bad()\n  requires a b\n  ensures false\n", "dafny-bodyless-proof", 1),
+        ("method Bad()\n  requires a b\n  ensures false\n{ }\n", "dafny-bodyless-proof", 1),
+    ],
+)
+def test_keyword_position_bypasses(source: str, rule: str, line: int) -> None:
+    assert findings(source) == [(rule, line)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "lemma GoodCalc()\n  requires calc == { 1; 1; } true\n{}\n",
+        "lemma GoodLet()\n  requires ghost var x := 1; x == 1\n{}\n",
+        "lemma L(field: int) requires field > 0 ensures field > 0 { }\n",
+        "method M() { var field := 1; while field > 0 invariant field >= 0"
+        " { field := field - 1; } }\n",
+        "function F(): int requires true; ensures F() == 1; { 1 }\n",
+        "predicate P(c: C) reads c; { 1 == 1 }\nfunction G(): int requires true;\n",
+        "lemma L() requires true; ensures 1 == 1; { }\nlemma N() { }\n",
+        "class C { var field: int\n ghost var least: int\n"
+        " lemma L() requires field > least ensures this.field > this.least { } }\n",
+        "method M(to: int, downto: int) { var greatest := to;\n"
+        " for i := downto to greatest invariant i <= to { }\n"
+        " for i := to downto downto { } }\n",
+        "method M() { calc <= { 1; { assert 1 == 1; } 2; } calc ==> { true; true; } }\n",
+        "function F(): Option<int> { var x :- G(); Some(x) }\n",
+    ],
+)
+def test_keyword_position_clean(source: str) -> None:
+    assert findings(source) == []
+
+
+@pytest.mark.parametrize("clause", CALC_AND_LET_CLAUSES)
+def test_calc_and_let_clauses(clause: str) -> None:
+    for header in ["method Bad()", "lemma Bad()", "function F(): int"]:
+        source = f"{header}\n  requires {clause}\n  ensures false\n"
+        assert findings(source) == [("dafny-bodyless-proof", 1)]
+        assert findings(source + "\nlemma Good() { }\n") == [("dafny-bodyless-proof", 1)]
+        assert findings(f"{header}\n  requires {clause}\n  ensures 1 == 1\n{{ }}\n") == []
+    forall = f"lemma Bad() {{\n  forall i: int | {clause}\n    ensures false"
+    assert findings(forall + ";\n}\n") == [("dafny-bodyless-forall", 2)]
+    assert findings(forall + "\n}\n") == [("dafny-bodyless-forall", 2)]
+    assert findings(forall + " { }\n}\n") == []
+    loop = f"method M() {{\n  while {clause}\n    invariant false"
+    assert findings(loop + "\n  assert false;\n}\n") == [("dafny-bodyless-loop", 2)]
+    assert findings(loop + " { }\n}\n") == []
+
+
+@pytest.mark.parametrize("tail", ["requires true;", "reads c;", "requires true; reads c;"])
+@pytest.mark.parametrize(
+    "header", ["function F(c: C): int", "predicate P(c: C)", "ghost function G(c: C): int"]
+)
+def test_terminated_clauses_never_hide_a_missing_body(header: str, tail: str) -> None:
+    source = f"{header}\n  {tail}"
+    assert findings(source + "\n") == []
+    for ensures in [" ensures false", "\n  ensures false;", " decreases 0; ensures false"]:
+        for end in ["\n", "\nlemma Good() { }\n", "\nconst K := 1\n"]:
+            assert findings(source + ensures + end) == [("dafny-bodyless-proof", 1)]
+        assert findings(source + ensures + " { F(c) }\n") == []
+
+
+# Reserved words of Dafny 4.x. `arrayN` and `bvN` type names are reserved as well.
+RESERVED = {
+    "abstract",
+    "allocated",
+    "as",
+    "assert",
+    "assume",
+    "bool",
+    "break",
+    "by",
+    "calc",
+    "case",
+    "char",
+    "class",
+    "codatatype",
+    "const",
+    "constructor",
+    "continue",
+    "datatype",
+    "decreases",
+    "else",
+    "ensures",
+    "exists",
+    "expect",
+    "export",
+    "extends",
+    "false",
+    "for",
+    "forall",
+    "fresh",
+    "function",
+    "ghost",
+    "if",
+    "imap",
+    "import",
+    "in",
+    "include",
+    "int",
+    "invariant",
+    "is",
+    "iset",
+    "iterator",
+    "label",
+    "lemma",
+    "map",
+    "match",
+    "method",
+    "modifies",
+    "modify",
+    "module",
+    "multiset",
+    "nameonly",
+    "nat",
+    "new",
+    "newtype",
+    "null",
+    "object",
+    "old",
+    "opaque",
+    "opened",
+    "ORDINAL",
+    "predicate",
+    "print",
+    "provides",
+    "reads",
+    "real",
+    "refines",
+    "requires",
+    "return",
+    "returns",
+    "reveal",
+    "reveals",
+    "seq",
+    "set",
+    "static",
+    "string",
+    "then",
+    "this",
+    "trait",
+    "true",
+    "twostate",
+    "type",
+    "unchanged",
+    "var",
+    "while",
+    "witness",
+    "yield",
+    "yields",
+}
+# Words with a meaning only in one syntactic position, and other plausible names.
+IDENTIFIERS = sorted(
+    dafny_vacuity.CONTEXTUAL_KEYWORDS
+    | {"field", "older", "extern", "axiom", "least", "greatest", "to", "downto", "hide"}
+)
+
+
+def test_only_reserved_words_end_a_header() -> None:
+    assert not dafny_vacuity.TERMINATING_KEYWORDS - RESERVED
+    assert not dafny_vacuity.CONTEXTUAL_KEYWORDS & RESERVED
+    assert not RESERVED & set(IDENTIFIERS)
+
+
+@pytest.mark.parametrize(
+    "name", sorted(set(IDENTIFIERS) | (dafny_vacuity.TERMINATING_KEYWORDS - RESERVED))
+)
+def test_identifiers_never_hide_a_missing_body(name: str) -> None:
+    proof = ("dafny-bodyless-proof", 1)
+    for source in [
+        f"function F({name}: int): int requires {name} > 0 ensures false\n",
+        f"lemma L({name}: int) requires {name} > 0 ensures false\n\nlemma Good() {{ }}\n",
+        f"method M({name}: int)\n  requires {name} > 0\n  ensures false\nmethod N() {{ }}\n",
+        f"predicate P(c: C) reads c requires c.{name} ensures false\n",
+        f"lemma L(c: C) ensures false requires c.{name}\n",
+        f"lemma L(c: C) ensures false requires c.{name} > {name}\nconst K := 1\n",
+        f"twostate lemma {name}({name}: int) ensures {name} == 0 decreases {name}\n",
+    ]:
+        assert findings(source) == [proof]
+    for source in [
+        f"method M({name}: int) {{\n  forall x: int | x < {name} ensures false;\n}}\n",
+        f"method M(c: C) {{\n  forall x: int | x < c.{name} ensures false;\n}}\n",
+        f"method M(c: C) {{\n  forall {name}: int | {name} < c.{name}\n    ensures false\n}}\n",
+    ]:
+        assert findings(source) == [("dafny-bodyless-forall", 2)]
+    loop = f"method M({name}: int) {{\n  while {name} > 0 invariant c.{name} > 0\n}}\n"
+    assert findings(loop) == [("dafny-bodyless-loop", 2)]
+    for source in [
+        f"lemma L({name}: int) requires {name} > 0 ensures {name} > 0 {{ }}\n",
+        f"lemma L(c: C) requires c.{name} > 0 ensures c.{name} > 0 {{ }}\nlemma N() {{ }}\n",
+        f"function {name}({name}: int): int requires {name} > 0 {{ {name} }}\n",
+        f"method M() {{ var {name} := 1; while {name} > 0 invariant {name} >= 0"
+        f" {{ {name} := {name} - 1; }} }}\n",
+        f"lemma L({name}: int) {{ forall x: int | x < {name} ensures x < {name} {{ }} }}\n",
+    ]:
+        assert findings(source) == []
+
+
+@pytest.mark.parametrize("word", sorted(RESERVED & {"method", "function", "lemma", "predicate"}))
+def test_declaration_keywords_as_member_names_never_hide_a_missing_body(word: str) -> None:
+    # Reserved words cannot be identifiers, but a scan must not trust that.
+    for name in [word, "module", "class", "trait", "type", "const", "var", "import"]:
+        source = f"predicate P(c: C) reads c requires c.{name} ensures false\n"
+        assert findings(source) == [("dafny-bodyless-proof", 1)]
+        source = f"function F(x: int): int requires (c.{name}) > 0 ensures false\n"
+        assert findings(source) == [("dafny-bodyless-proof", 1)]
+        source = f"method M(c: C) {{\n  while c.{name} > 0 invariant false\n}}\n"
+        assert findings(source) == [("dafny-bodyless-loop", 2)]
