@@ -51,6 +51,7 @@ PatchGuardRule = Literal[
 
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 GIT_TIMEOUT_SECONDS = 60.0
+BASE_ENV_VAR = "SHADOW_STACK_PATCH_GUARD_BASE"
 SYMLINK_MODE = "120000"
 _SNIFF_CHUNK = 65536
 _MAX_LINK_HOPS = 40
@@ -1189,6 +1190,21 @@ def check_entries(
     return findings
 
 
+def _env_base() -> str | None:
+    for name in (BASE_ENV_VAR, "GITHUB_BASE_SHA"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return None
+
+
+def _running_in_ci() -> bool:
+    return any(
+        os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no")
+        for name in ("CI", "GITHUB_ACTIONS")
+    )
+
+
 def run_patch_guard(
     root: Path,
     cfg: PatchGuardConfig,
@@ -1213,12 +1229,20 @@ def run_patch_guard(
     else:
         effective_base = base
         if effective_base is None:
-            env_base = (
-                os.environ.get("SHADOW_STACK_PATCH_GUARD_BASE", "").strip()
-                or os.environ.get("GITHUB_BASE_SHA", "").strip()
-            )
-            effective_base = env_base or None
+            effective_base = _env_base()
         source = f"git:{effective_base}" if effective_base is not None else "git:working-tree"
+        if effective_base is None and _running_in_ci():
+            # A clean CI checkout has no working-tree changes, so comparing HEAD
+            # with itself would pass without inspecting any committed change.
+            return PatchGuardReport(
+                verdict="INFRA_FAIL",
+                source=source,
+                files_checked=0,
+                error=(
+                    "No base commit supplied in CI (fail-closed); pass --base or set "
+                    f"{BASE_ENV_VAR} to the trusted base commit"
+                ),
+            )
         try:
             entries = collect_git_entries(
                 resolved_root, effective_base, include_untracked=cfg.include_untracked

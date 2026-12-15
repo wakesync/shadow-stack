@@ -49,7 +49,7 @@ forbid_binary = true
 include_untracked = true
 ```
 
-Globs are anchored at the repository root: `*` and `?` stay within one path segment, `**` crosses directories, and a trailing `/` covers a whole directory. Matching is case-insensitive. Frozen-path matching is lexical, so freeze the real location of a file rather than an in-repo symlink alias to it. An intentional frozen edit is allowed for one run with `--allow-frozen <glob>`. Exit code is `0` only for a clean change set; violations and collection errors (not a git work tree, unknown base ref, unreadable diff) both exit `1`.
+Globs are anchored at the repository root: `*` and `?` stay within one path segment, `**` crosses directories, and a trailing `/` covers a whole directory. Matching is case-insensitive. Frozen-path matching is lexical, so freeze the real location of a file rather than an in-repo symlink alias to it. An intentional frozen edit is allowed for one run with `--allow-frozen <glob>`. In CI (`CI` or `GITHUB_ACTIONS` set) a clean checkout has nothing to compare against HEAD, so the guard requires a base: pass `--base` or export `SHADOW_STACK_PATCH_GUARD_BASE` with the trusted base commit, otherwise the run is an `INFRA_FAIL`. Outside CI the default stays working tree vs HEAD. Exit code is `0` only for a clean change set; violations and collection errors (not a git work tree, unknown base ref, unreadable diff) both exit `1`.
 
 ## Dogfooding
 

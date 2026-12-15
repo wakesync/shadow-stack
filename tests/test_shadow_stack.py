@@ -2053,6 +2053,17 @@ _GUARD_CFG = PatchGuardConfig(
 )
 
 
+_BASE_ENV_NAMES = ("SHADOW_STACK_PATCH_GUARD_BASE", "GITHUB_BASE_SHA", "CI", "GITHUB_ACTIONS")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_patch_guard_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Tests build their own throwaway repositories, so the base commit and CI
+    # markers of the surrounding run must not leak into them.
+    for name in _BASE_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+
 def _git(root: Path, *args: str) -> str:
     proc = subprocess.run(
         [
@@ -3013,3 +3024,105 @@ def test_diff_file_existing_symlink_with_undeterminable_target_fails_closed(
         "rename from link\nrename to link2\n",
     )
     assert same_depth.verdict == "PASSED", same_depth.findings
+
+
+def _committed_frozen_edit_repo(tmp_path: Path) -> tuple[Path, str]:
+    """A clean checkout whose HEAD commit edited a frozen trace and a workflow."""
+    repo = tmp_path / "repo"
+    (repo / "specs" / "traces").mkdir(parents=True)
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / "specs" / "traces" / "t.itf.json").write_text("{}\n", encoding="utf-8")
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+    (repo / "shadow-stack.toml").write_text(
+        '[project]\nname = "demo"\n\n[patch_guard]\n'
+        'frozen_paths = ["specs/traces/**", ".github/workflows/**"]\n',
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / "specs" / "traces" / "t.itf.json").write_text('{"tampered": true}\n', encoding="utf-8")
+    (repo / ".github" / "workflows" / "ci.yml").write_text("name: weakened\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "change")
+    return repo, base
+
+
+@pytest.mark.parametrize("marker", ["CI", "GITHUB_ACTIONS"])
+def test_patch_guard_fails_closed_in_ci_without_a_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str
+) -> None:
+    repo, base = _committed_frozen_edit_repo(tmp_path)
+
+    # Outside CI a clean tree compared with HEAD is a legitimate local run.
+    local = run_patch_guard(repo, _GUARD_CFG)
+    assert local.verdict == "PASSED"
+    assert local.files_checked == 0
+
+    monkeypatch.setenv(marker, "true")
+    blind = run_patch_guard(repo, _GUARD_CFG)
+    assert blind.verdict == "INFRA_FAIL"
+    assert blind.ok is False
+    assert "No base commit supplied in CI" in blind.error
+
+    # With the trusted base the committed frozen edits are inspected.
+    monkeypatch.setenv("SHADOW_STACK_PATCH_GUARD_BASE", base)
+    seen = run_patch_guard(repo, _GUARD_CFG)
+    assert seen.verdict == "FAILED"
+    assert {(f.path, f.rule) for f in seen.findings} == {
+        ("specs/traces/t.itf.json", "frozen-path"),
+        (".github/workflows/ci.yml", "frozen-path"),
+    }
+
+    # An explicit --base works the same way, and a file-scoped allowance only
+    # clears the path it names.
+    monkeypatch.delenv("SHADOW_STACK_PATCH_GUARD_BASE")
+    flagged = run_patch_guard(
+        repo, _GUARD_CFG, base=base, allow_frozen=("specs/traces/t.itf.json",)
+    )
+    assert [(f.path, f.rule) for f in flagged.findings] == [
+        (".github/workflows/ci.yml", "frozen-path")
+    ]
+
+    # A base that does not exist in the checkout is an error, not a pass.
+    monkeypatch.setenv("SHADOW_STACK_PATCH_GUARD_BASE", "0" * 40)
+    assert run_patch_guard(repo, _GUARD_CFG).verdict == "INFRA_FAIL"
+
+    # Falsy CI markers do not count as CI.
+    monkeypatch.delenv("SHADOW_STACK_PATCH_GUARD_BASE")
+    monkeypatch.setenv(marker, "false")
+    assert run_patch_guard(repo, _GUARD_CFG).verdict == "PASSED"
+
+
+def test_patch_guard_cli_exits_nonzero_in_ci_without_a_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, base = _committed_frozen_edit_repo(tmp_path)
+    monkeypatch.setenv("CI", "true")
+
+    assert cli_main(["--root", str(repo), "patch-guard"]) == 1
+    assert "INFRA_FAIL" in capsys.readouterr().out
+
+    monkeypatch.setenv("SHADOW_STACK_PATCH_GUARD_BASE", base)
+    assert cli_main(["--root", str(repo), "patch-guard"]) == 1
+    out = capsys.readouterr().out
+    assert "FAILED" in out
+    assert "frozen-path" in out
+
+
+def test_ci_workflow_supplies_a_trusted_patch_guard_base() -> None:
+    workflow = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+    ).read_text(encoding="utf-8")
+    assert "fetch-depth: 0" in workflow
+    assert "github.event.pull_request.base.sha" in workflow
+    assert "github.event.before" in workflow
+    assert 'echo "SHADOW_STACK_PATCH_GUARD_BASE=$base" >> "$GITHUB_ENV"' in workflow
+    # The base step must come before the gates run and must be able to fail.
+    assert workflow.index("SHADOW_STACK_PATCH_GUARD_BASE=$base") < workflow.index(
+        "shadow-stack gate all"
+    )
+    assert "exit 1" in workflow

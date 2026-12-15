@@ -10,6 +10,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve trusted patch-guard base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+          else
+            case "$PUSH_BEFORE_SHA" in
+              "" | 0000000000000000000000000000000000000000) ;;
+              *)
+                if git merge-base --is-ancestor "$PUSH_BEFORE_SHA" HEAD 2>/dev/null; then
+                  base="$PUSH_BEFORE_SHA"
+                fi
+                ;;
+            esac
+            if [ -z "$base" ]; then
+              base="$(git rev-parse --verify --quiet 'HEAD~1^{commit}' || true)"
+            fi
+          fi
+          if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::error::No trusted base commit is available for patch guard (fail-closed)"
+            exit 1
+          fi
+          echo "SHADOW_STACK_PATCH_GUARD_BASE=$base" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
