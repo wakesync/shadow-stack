@@ -14,11 +14,11 @@ Shadow Stack is a living catalog of deterministic coding primitives that reduce 
 | ITF trace replay + `REPLAY_MUTANT=1` gate | Vibestack, Steward | Model-to-code divergence and checks that can never fail | `shadow-stack replay` |
 | Production log-trace invariant checker | SwarmLab, Steward | Real-world budget/timing/state violations missed by synthetic traces | `shadow-stack replay` |
 | Anti-doom-loop circuit breaker | Shadow Stack | Infinite retry loops on same error, identical diffs twice, stagnant failures, same-family self-review | `shadow-stack loop` |
+| Patch guard | Shadow Stack | Path traversal, symlink escapes outside the repo, unintended binary blobs, and edits to frozen oracle/verifier paths | `shadow-stack patch-guard` |
 | Mode-routed short playbooks | Poteto `pstack` | Context bloat and unfocused agent improvisation | `AGENTS.md`, `playbooks/` |
 
 ## Queued Next
 
 - Optional TypeScript Smithers sidecar bridge (`@smthrs/targets` + `@smthrs/step-cache` native execution) for repos already running Node/Effect.
 - Per-language replay adapter packs (TypeScript/Bun, Go, Rust, Solidity/Foundry).
-- Patch guard primitive (reject path traversal, symlink escapes, binary diffs, and edits to frozen oracle/verifier paths).
 - Cross-run regression ledger for benchmarked software factory metrics.

@@ -144,6 +144,17 @@ class DoomLoopConfig:
 
 
 @dataclass(frozen=True)
+class PatchGuardConfig:
+    """Configuration for the patch guard (structural diff safety checks)."""
+
+    frozen_paths: tuple[str, ...] = ()
+    allow_frozen: tuple[str, ...] = ()
+    allow_binary_globs: tuple[str, ...] = ()
+    forbid_binary: bool = True
+    include_untracked: bool = True
+
+
+@dataclass(frozen=True)
 class ReplayAdapterConfig:
     """One language-agnostic ITF trace replay adapter + mutant proof check."""
 
@@ -193,6 +204,7 @@ class ShadowStackConfig:
     spec_drift: SpecDriftConfig = field(default_factory=SpecDriftConfig)
     doom_loop: DoomLoopConfig = field(default_factory=DoomLoopConfig)
     replay: ReplayConfig = field(default_factory=ReplayConfig)
+    patch_guard: PatchGuardConfig = field(default_factory=PatchGuardConfig)
 
 
 def _as_table(raw: Any, field_name: str) -> dict[str, Any]:
@@ -241,6 +253,26 @@ def _as_positive_int(raw: Any, field_name: str, default: int) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
         raise ConfigError(f"{field_name} must be a positive integer")
     return raw
+
+
+def _as_bool(raw: Any, field_name: str, default: bool) -> bool:
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ConfigError(f"{field_name} must be a boolean")
+    return raw
+
+
+def _as_glob_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
+    items = _as_str_tuple(raw, field_name)
+    if any(not item.strip() for item in items):
+        raise ConfigError(f"{field_name} must not contain empty patterns")
+    return items
+
+
+_PATCH_GUARD_KEYS: frozenset[str] = frozenset(
+    {"frozen_paths", "allow_frozen", "allow_binary_globs", "forbid_binary", "include_untracked"}
+)
 
 
 def _validate_dag(gates: dict[str, GateSpec]) -> None:
@@ -298,7 +330,9 @@ def resolve_execution_order(gates: dict[str, GateSpec], targets: list[str]) -> l
     return ordered
 
 
-def load_config(root: Path, config_path: Path | None = None) -> ShadowStackConfig:
+def load_config(
+    root: Path, config_path: Path | None = None, *, require_patch_guard: bool = False
+) -> ShadowStackConfig:
     """Load and strictly validate shadow-stack.toml from disk."""
     resolved_root = root.resolve()
     cfg_file = (
@@ -446,6 +480,25 @@ def load_config(root: Path, config_path: Path | None = None) -> ShadowStackConfi
         state_dir=str(raw_loop.get("state_dir", ".runs/doom-loop")),
     )
 
+    if require_patch_guard and "patch_guard" not in raw:
+        raise ConfigError("Trusted config does not contain [patch_guard]")
+    raw_guard = _as_table(raw.get("patch_guard", {}), "[patch_guard]")
+    unknown_guard_keys = sorted(set(raw_guard) - _PATCH_GUARD_KEYS)
+    if unknown_guard_keys:
+        # A misspelled frozen_paths key must never silently disable the guard.
+        raise ConfigError(f"[patch_guard] has unknown keys: {unknown_guard_keys}")
+    patch_guard = PatchGuardConfig(
+        frozen_paths=_as_glob_tuple(raw_guard.get("frozen_paths", []), "patch_guard.frozen_paths"),
+        allow_frozen=_as_glob_tuple(raw_guard.get("allow_frozen", []), "patch_guard.allow_frozen"),
+        allow_binary_globs=_as_glob_tuple(
+            raw_guard.get("allow_binary_globs", []), "patch_guard.allow_binary_globs"
+        ),
+        forbid_binary=_as_bool(raw_guard.get("forbid_binary"), "patch_guard.forbid_binary", True),
+        include_untracked=_as_bool(
+            raw_guard.get("include_untracked"), "patch_guard.include_untracked", True
+        ),
+    )
+
     raw_replay = _as_table(raw.get("replay", {}), "[replay]")
 
     adapters: list[ReplayAdapterConfig] = []
@@ -529,4 +582,5 @@ def load_config(root: Path, config_path: Path | None = None) -> ShadowStackConfi
         spec_drift=spec_drift,
         doom_loop=doom_loop,
         replay=ReplayConfig(adapters=tuple(adapters), log_checkers=tuple(log_checkers)),
+        patch_guard=patch_guard,
     )

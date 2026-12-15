@@ -36,6 +36,13 @@ max_consecutive_same_test_fail = 3
 reviewer_families = ["anthropic", "openai", "google"]
 state_dir = ".runs/doom-loop"
 
+[patch_guard]
+frozen_paths = ["specs/traces/**", ".github/workflows/**"]
+allow_frozen = []
+allow_binary_globs = []
+forbid_binary = true
+include_untracked = true
+
 [[replay.adapters]]
 name = "gate-lifecycle-itf"
 trace_glob = "specs/traces/gate_lifecycle.itf.json"
@@ -73,6 +80,11 @@ allow_empty_logs = true
 [gates.hygiene]
 commands = [["uv", "run", "--locked", "shadow-stack", "hygiene"]]
 inputs = ["src/**/*", "tests/**/*", "specs/**/*", "playbooks/**/*", "shadow-stack.toml", "pyproject.toml", "*.md"]
+timeout_seconds = 60
+
+[gates.patch_guard]
+commands = [["uv", "run", "--locked", "shadow-stack", "patch-guard"]]
+allow_cache = false
 timeout_seconds = 60
 
 [gates.vacuity]

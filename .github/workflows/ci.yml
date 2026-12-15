@@ -10,6 +10,42 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Resolve trusted patch-guard base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+          else
+            test "$(git rev-parse HEAD)" = "$PUSH_AFTER_SHA"
+            if [ "$PUSH_BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              # No previous default-branch tree exists on initial creation.
+              test "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"
+              base="$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD)"
+            else
+              base="$PUSH_BEFORE_SHA"
+            fi
+          fi
+          if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::error::No trusted base commit is available for patch guard (fail-closed)"
+            exit 1
+          fi
+          DIFF_BASE="$base"
+          if [ "$EVENT_NAME" = pull_request ]; then
+            DIFF_BASE="$(git merge-base "$base" HEAD)"
+          fi
+          echo "POLICY_SHA=$base" >> "$GITHUB_ENV"
+          echo "SHADOW_STACK_PATCH_GUARD_BASE=$DIFF_BASE" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -17,12 +53,51 @@ jobs:
         run: |
           npm install --global @informalsystems/quint@0.33.1
           test "$(quint --version)" = 0.33.1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inspect candidate with the trusted checker before installing candidate code
+        env:
+          # Approval binds to the exact HEAD commit being checked, so a value
+          # set for a pull request head does not carry over to the commit that
+          # lands on main. After merging a change to a frozen path, the push
+          # run on main fails closed until a maintainer either sets the
+          # variable to MERGE_COMMIT_SHA:path1,path2 and re-runs it, or clears
+          # the variable and lets the next push that leaves frozen paths
+          # untouched pass on its own. A value naming any other commit grants
+          # nothing. See "Approving frozen-path changes" in README.md.
+          SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # Last main commit without a patch guard. The push bootstrap below is
+          # valid only for the single push that moves main off this commit.
+          TRANSITION_BASE_SHA: 3c580c1f3798bd54f87a36da6e249c7f53f33938
+        run: |
+          set -euo pipefail
+          DIFF_BASE="$SHADOW_STACK_PATCH_GUARD_BASE"
+          checker="$RUNNER_TEMP/guard-checker"
+          if git cat-file -e "$POLICY_SHA:src/shadow_stack/patch_guard.py"; then
+            git worktree add --detach "$checker" "$POLICY_SHA"
+          elif { [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$PR_NUMBER" = 3 ]; } ||
+               { [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ] &&
+                 [ "$POLICY_SHA" = "$TRANSITION_BASE_SHA" ]; }; then
+            # The candidate checks itself only here. Any later base that lacks
+            # the checker (for example a push that deletes it) fails closed.
+            git worktree add --detach "$checker" HEAD
+          else
+            echo '::error::No trusted patch guard available'
+            exit 1
+          fi
+          cd "$checker"
+          python -IBS -c 'import sys; sys.path.insert(0, "src"); from shadow_stack.cli import main; sys.exit(main())' \
+            --root "$GITHUB_WORKSPACE" patch-guard --base "$DIFF_BASE" --policy-config "$checker/shadow-stack.toml"
       - uses: astral-sh/setup-uv@v5
       - name: Install Python and locked dev dependencies
         run: uv sync --locked
       - name: Doctor check
         run: uv run --locked shadow-stack doctor
       - name: Run all fail-closed gates
+        env:
+          SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
         run: uv run --locked shadow-stack gate all --no-cache
       - name: Verify emitted latest receipt
         run: uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json

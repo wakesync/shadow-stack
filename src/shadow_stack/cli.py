@@ -14,6 +14,7 @@ from shadow_stack.cache import expand_input_globs
 from shadow_stack.config import ConfigError, load_config
 from shadow_stack.doom_loop import DoomLoopGuard, select_next_reviewer_family
 from shadow_stack.hygiene import run_hygiene_check
+from shadow_stack.patch_guard import run_patch_guard
 from shadow_stack.replay import run_all_replays
 from shadow_stack.runner import run_gates, verify_receipt
 from shadow_stack.scaffold import init_repo, run_doctor
@@ -220,6 +221,71 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+def _cmd_patch_guard(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    policy = args.policy_config or args.config
+    cfg = load_config(
+        root, Path(policy) if policy else None, require_patch_guard=bool(args.policy_config)
+    )
+    if args.diff_file is not None and args.base is not None:
+        print("patch-guard: INFRA_FAIL (--diff-file and --base are mutually exclusive)")
+        return 1
+
+    diff_text: str | None = None
+    if args.diff_file is not None:
+        try:
+            raw = (
+                sys.stdin.buffer.read()
+                if args.diff_file == "-"
+                else Path(args.diff_file).read_bytes()
+            )
+        except OSError as exc:
+            print(f"patch-guard: INFRA_FAIL (cannot read diff file: {exc.strerror})")
+            return 1
+        diff_text = raw.decode("utf-8", errors="surrogateescape")
+
+    report = run_patch_guard(
+        cfg.root,
+        cfg.patch_guard,
+        base=args.base,
+        diff_text=diff_text,
+        diff_label="diff:stdin" if args.diff_file == "-" else "diff-file",
+        allow_frozen=tuple(args.allow_frozen or ()),
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "verdict": report.verdict,
+                    "ok": report.ok,
+                    "source": report.source,
+                    "files_checked": report.files_checked,
+                    "error": report.error,
+                    "findings": [
+                        {"path": f.path, "rule": f.rule, "message": f.message}
+                        for f in report.findings
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0 if report.ok else 1
+
+    if report.verdict == "INFRA_FAIL":
+        print(f"patch-guard: INFRA_FAIL ({report.error})")
+        return 1
+    if report.ok:
+        print(f"patch-guard: PASSED ({report.files_checked} file(s) checked, 0 violations)")
+        return 0
+    print(
+        f"patch-guard: FAILED ({len(report.findings)} violation(s) "
+        f"across {report.files_checked} file(s))"
+    )
+    for item in report.findings:
+        print(f"  {item.path!r} [{item.rule}] {item.message}")
+    return 1
+
+
 def _cmd_loop(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     cfg = load_config(root, Path(args.config) if args.config else None)
@@ -353,6 +419,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep = sub.add_parser("replay", help="Run ITF trace replay adapters and log-trace checkers.")
     p_rep.add_argument("--skip-mutant", action="store_true", help="Skip REPLAY_MUTANT check")
     p_rep.set_defaults(func=_cmd_replay)
+
+    p_pg = sub.add_parser(
+        "patch-guard",
+        help="Reject traversal, symlink escapes, binary diffs, and frozen-path edits.",
+    )
+    p_pg.add_argument(
+        "--base",
+        default=None,
+        help="Compare the working tree against the tree at <ref> instead of HEAD",
+    )
+    p_pg.add_argument(
+        "--diff-file",
+        default=None,
+        help="Inspect a unified diff file instead of the git working tree ('-' for stdin)",
+    )
+    p_pg.add_argument(
+        "--allow-frozen",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="Explicitly allow edits to a frozen path glob for this run (repeatable)",
+    )
+    p_pg.add_argument(
+        "--policy-config",
+        help="Load policy from this trusted config instead of the candidate config",
+    )
+    p_pg.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_pg.set_defaults(func=_cmd_patch_guard)
 
     p_loop = sub.add_parser("loop", help="Anti-doom-loop state machine and reviewer rotation.")
     loop_sub = p_loop.add_subparsers(dest="loop_cmd", required=True)
