@@ -96,6 +96,7 @@ class PatchEntry:
     is_binary: bool = False
     is_symlink: bool = False
     symlink_target: str | None = None
+    symlink_targets: tuple[str | None, ...] = ()
     deleted: bool = False
 
 
@@ -316,7 +317,8 @@ class _Section:
 
 def _section_to_entry(section: _Section) -> tuple[PatchEntry | None, PatchGuardFinding | None]:
     raw = section.raw_names()
-    if not section.header_ok or not raw:
+    unreconciled_git = section.git and section.header_names is None and not section.rename_names
+    if not section.header_ok or not raw or unreconciled_git:
         return None, PatchGuardFinding(
             path=f"<diff line {section.line_no}>",
             rule="malformed-diff",
@@ -389,6 +391,23 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
         if line.startswith("*** ") and i + 1 < n and lines[i + 1].startswith("--- "):
             malformed(i + 1, "Context-format diffs are not supported; use unified diffs")
             i += 2
+            continue
+
+        if line.startswith(
+            ("diff --cc ", "diff --combined ", "Index: ", "=== modified file", "Only in ")
+        ):
+            malformed(i + 1, "Unsupported diff format or unaccounted change header (fail-closed)")
+            i += 1
+            continue
+
+        if line.startswith("+++ "):
+            malformed(i + 1, "Unexpected '+++' file header without a preceding '---' header")
+            i += 1
+            continue
+
+        if line.startswith("--- ") and (i + 1 >= n or not lines[i + 1].startswith("+++ ")):
+            malformed(i + 1, "Unmatched '---' file header without a following '+++' header")
+            i += 1
             continue
 
         if line.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
@@ -516,10 +535,14 @@ def _git_ok(root: Path, args: list[str]) -> bytes:
 
 
 def _file_has_nul(path: Path) -> bool:
-    """Return True when a regular file contains a NUL byte anywhere."""
+    """Return True when a regular file contains a NUL byte anywhere. Fail closed on read error."""
     try:
-        if not stat.S_ISREG(path.lstat().st_mode):
-            return False
+        st = path.lstat()
+    except OSError as exc:
+        raise PatchGuardError(f"Cannot stat '{path.name}' for binary inspection: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
         with path.open("rb") as handle:
             while True:
                 chunk = handle.read(_SNIFF_CHUNK)
@@ -527,8 +550,16 @@ def _file_has_nul(path: Path) -> bool:
                     return False
                 if b"\0" in chunk:
                     return True
-    except OSError:
-        return False
+    except OSError as exc:
+        raise PatchGuardError(f"Cannot read '{path.name}' for binary inspection: {exc}") from exc
+
+
+def _blob_has_nul(root: Path, sha: str, rel: str) -> bool:
+    """Inspect a staged regular-file git blob for NUL bytes independently of .gitattributes."""
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha) or set(sha) == {"0"}:
+        raise PatchGuardError(f"Invalid staged blob sha for '{rel}': {sha!r}")
+    out = _git_ok(root, ["cat-file", "blob", sha])
+    return b"\0" in out
 
 
 def _read_link(path: Path) -> str | None:
@@ -548,33 +579,25 @@ def _read_blob_text(root: Path, sha: str) -> str | None:
     return os.fsdecode(out)
 
 
+def _entry_symlink_targets(entry: PatchEntry) -> tuple[str | None, ...]:
+    if not entry.is_symlink:
+        return ()
+    return entry.symlink_targets if entry.symlink_targets else (entry.symlink_target,)
+
+
 def _merge_entries(first: PatchEntry, second: PatchEntry) -> PatchEntry:
-    """Combine working-tree and index views of one path, keeping the stricter facts."""
-    if first.is_symlink and second.is_symlink and first.symlink_target != second.symlink_target:
-        # Two different targets: keep whichever one escapes, or fail closed on unreadable.
-        bad = next(
-            (
-                e
-                for e in (first, second)
-                if _symlink_target_escapes(e.path, e.symlink_target) is not None
-            ),
-            first,
-        )
-        return PatchEntry(
-            path=bad.path,
-            candidates=bad.candidates,
-            is_binary=first.is_binary or second.is_binary,
-            is_symlink=True,
-            symlink_target=bad.symlink_target,
-            deleted=False,
-        )
-    link = first if first.is_symlink else second
+    """Combine working-tree and index views of one path, preserving every symlink target."""
+    combined_targets = tuple(
+        dict.fromkeys((*_entry_symlink_targets(first), *_entry_symlink_targets(second)))
+    )
+    is_symlink = first.is_symlink or second.is_symlink
     return PatchEntry(
         path=first.path,
         candidates=first.candidates,
         is_binary=first.is_binary or second.is_binary,
-        is_symlink=first.is_symlink or second.is_symlink,
-        symlink_target=link.symlink_target,
+        is_symlink=is_symlink,
+        symlink_target=combined_targets[0] if combined_targets else None,
+        symlink_targets=combined_targets,
         deleted=first.deleted and second.deleted,
     )
 
@@ -664,11 +687,16 @@ def collect_git_entries(
             target: str | None = None
             if is_symlink:
                 target = _read_blob_text(root, new_sha) if staged else _read_link(full)
-            # git's own binary verdict can be overridden by .gitattributes, so the
-            # working-tree content is always sniffed independently as well.
-            is_binary = not is_symlink and (
-                rel in binary_paths or (not deleted and not staged and _file_has_nul(full))
-            )
+            # git's own binary verdict can be overridden by .gitattributes, so both
+            # working-tree files and staged regular-file blobs are sniffed independently.
+            is_regular_mode = new_mode in ("100644", "100755")
+            content_has_nul = False
+            if not deleted and not is_symlink:
+                if staged and is_regular_mode:
+                    content_has_nul = _blob_has_nul(root, new_sha, rel)
+                elif not staged:
+                    content_has_nul = _file_has_nul(full)
+            is_binary = not is_symlink and (rel in binary_paths or content_has_nul)
             entry = PatchEntry(
                 path=rel,
                 candidates=(rel,),
@@ -680,31 +708,29 @@ def collect_git_entries(
             previous = by_path.get(rel)
             by_path[rel] = entry if previous is None else _merge_entries(previous, entry)
 
-    entries: list[PatchEntry] = list(by_path.values())
-    seen: set[str] = set(by_path)
-
     if include_untracked:
         others = _git_ok(root, ["ls-files", "--others", "--exclude-standard", "-z"])
         for raw_path in others.split(b"\0"):
             if not raw_path:
                 continue
             rel = os.fsdecode(raw_path).rstrip("/")
-            if not rel or rel in seen:
+            if not rel:
                 continue
-            seen.add(rel)
             full = root / rel
             is_symlink = full.is_symlink()
-            entries.append(
-                PatchEntry(
-                    path=rel,
-                    candidates=(rel,),
-                    is_binary=not is_symlink and _file_has_nul(full),
-                    is_symlink=is_symlink,
-                    symlink_target=_read_link(full) if is_symlink else None,
-                )
+            untracked_entry = PatchEntry(
+                path=rel,
+                candidates=(rel,),
+                is_binary=not is_symlink and _file_has_nul(full),
+                is_symlink=is_symlink,
+                symlink_target=_read_link(full) if is_symlink else None,
+            )
+            previous = by_path.get(rel)
+            by_path[rel] = (
+                untracked_entry if previous is None else _merge_entries(previous, untracked_entry)
             )
 
-    return sorted(entries, key=lambda e: e.path)
+    return sorted(by_path.values(), key=lambda e: e.path)
 
 
 # --------------------------------------------------------------------------
@@ -733,17 +759,109 @@ def _structural_rule(candidate: str) -> tuple[PatchGuardRule, str] | None:
     return None
 
 
-def _disk_escape(real_root: Path, candidate: str) -> bool:
-    """True when writing `candidate` would pass through a symlink leaving the root."""
-    probe = real_root.joinpath(*_path_parts(candidate))
-    while probe != real_root and not os.path.lexists(probe):
-        probe = probe.parent
-    resolved = Path(os.path.realpath(probe))
-    return resolved != real_root and not resolved.is_relative_to(real_root)
+def _expand_proposed_destinations(
+    candidate: str,
+    proposed_links: dict[str, tuple[str | None, ...]],
+    *,
+    _depth: int = 0,
+) -> tuple[bool, list[str]]:
+    """Expand `candidate` through any symlinks introduced in the same change set.
+
+    Returns (escapes_or_cycle, expanded_relative_paths).
+    """
+    if _depth > 16:
+        return True, []
+    parts = _path_parts(candidate)
+    if not parts or not proposed_links:
+        return False, []
+    prefix: list[str] = []
+    for idx, part in enumerate(parts):
+        prefix.append(part)
+        key = "/".join(prefix)
+        if key in proposed_links:
+            rest = "/".join(parts[idx + 1 :])
+            escaped = False
+            expanded: list[str] = []
+            parent = posixpath.dirname(key)
+            for target in proposed_links[key]:
+                if target is None or not target.strip() or "\0" in target or "\n" in target:
+                    escaped = True
+                    continue
+                unified = target.replace("\\", "/")
+                if unified.startswith("/") or _DRIVE_RE.match(unified):
+                    escaped = True
+                    continue
+                joined = posixpath.normpath(
+                    posixpath.join(parent, unified, rest)
+                    if rest
+                    else posixpath.join(parent, unified)
+                )
+                if joined == ".." or joined.startswith("../"):
+                    escaped = True
+                    continue
+                if joined not in ("", "."):
+                    expanded.append(joined)
+                    sub_esc, sub_paths = _expand_proposed_destinations(
+                        joined, proposed_links, _depth=_depth + 1
+                    )
+                    escaped = escaped or sub_esc
+                    expanded.extend(sub_paths)
+            return escaped, list(dict.fromkeys(expanded))
+    return False, []
 
 
-def _symlink_target_escapes(link_path: str, target: str | None) -> str | None:
+def _resolve_disk_destination(real_root: Path, candidate: str) -> tuple[bool, str | None]:
+    """Resolve at most one on-disk symlink hop along `candidate`.
+
+    Single-hop resolution lets the caller interleave proposed link replacements
+    at every intermediate component instead of skipping them with realpath().
+    Returns (escapes_root, next_rel_posix_or_None).
+    """
+    parts = _path_parts(candidate)
+    if not parts:
+        return False, None
+    current = real_root
+    for idx, part in enumerate(parts):
+        nxt = current / part
+        if nxt.is_symlink():
+            target = _read_link(nxt)
+            if target is None or not target.strip() or "\0" in target or "\n" in target:
+                return True, None
+            unified = target.replace("\\", "/")
+            rest = "/".join(parts[idx + 1 :])
+            if unified.startswith("/") or _DRIVE_RE.match(unified):
+                target_path = Path(unified)
+                resolved = target_path.joinpath(*parts[idx + 1 :]) if rest else target_path
+                try:
+                    rel_path = resolved.relative_to(real_root)
+                except ValueError:
+                    return True, None
+                rel = rel_path.as_posix()
+                return False, (None if rel == "." else rel)
+            parent = "/".join(parts[:idx])
+            joined = posixpath.normpath(
+                posixpath.join(parent, unified, rest) if rest else posixpath.join(parent, unified)
+            )
+            if joined == ".." or joined.startswith("../"):
+                return True, None
+            return False, (None if joined in ("", ".") else joined)
+        if not os.path.lexists(nxt):
+            return False, None
+        current = nxt
+    return False, None
+
+
+def _symlink_target_escapes(
+    link_path: str,
+    target: str | None,
+    *,
+    real_root: Path | None = None,
+    proposed_links: dict[str, tuple[str | None, ...]] | None = None,
+    _depth: int = 0,
+) -> str | None:
     """Return a reason when a symlink's target leaves the repository root."""
+    if _depth > 16:
+        return "Symlink chain exceeded maximum resolution depth (fail-closed)"
     if target is None or not target.strip() or "\0" in target or "\n" in target:
         return "Symlink target is unreadable or malformed (fail-closed)"
     unified = target.replace("\\", "/")
@@ -753,6 +871,43 @@ def _symlink_target_escapes(link_path: str, target: str | None) -> str | None:
     joined = posixpath.normpath(posixpath.join(parent, unified))
     if joined == ".." or joined.startswith("../"):
         return "Symlink target resolves outside the repository root"
+    if proposed_links:
+        raw_parts = [p for p in posixpath.join(parent, unified).split("/") if p not in ("", ".")]
+        prefix_parts: list[str] = []
+        for idx, part in enumerate(raw_parts):
+            if part == "..":
+                if not prefix_parts:
+                    return "Symlink target resolves outside the repository root"
+                prefix_parts.pop()
+                continue
+            prefix_parts.append(part)
+            prefix_key = "/".join(prefix_parts)
+            if prefix_key in proposed_links:
+                rest = "/".join(raw_parts[idx + 1 :])
+                for hop in proposed_links[prefix_key]:
+                    hop_target = posixpath.join(hop, rest) if (hop and rest) else hop
+                    err = _symlink_target_escapes(
+                        prefix_key,
+                        hop_target,
+                        real_root=real_root,
+                        proposed_links=proposed_links,
+                        _depth=_depth + 1,
+                    )
+                    if err is not None:
+                        return err
+    if real_root is not None:
+        # Resolve components in filesystem order before collapsing '..' so an
+        # intermediate symlink followed by '..' cannot leave the repository.
+        raw_parts = [p for p in posixpath.join(parent, unified).split("/") if p not in ("", ".")]
+        current = real_root
+        for part in raw_parts:
+            if part == "..":
+                current = current.parent
+            else:
+                nxt = current / part
+                current = Path(os.path.realpath(nxt)) if os.path.lexists(nxt) else nxt
+            if current != real_root and not current.is_relative_to(real_root):
+                return "Symlink target resolves through an existing symlink outside the repository root"
     return None
 
 
@@ -778,30 +933,77 @@ def check_entries(
             emitted.add(key)
             findings.append(PatchGuardFinding(path=path, rule=rule, message=message))
 
+    proposed_links: dict[str, tuple[str | None, ...]] = {
+        entry.path.replace("\\", "/"): _entry_symlink_targets(entry)
+        for entry in entries
+        if entry.is_symlink and not entry.deleted
+    }
+
     for entry in entries:
         for candidate in entry.candidates:
-            structural = _structural_rule(candidate)
-            if structural is not None:
-                emit(candidate, structural[0], structural[1])
-            elif _disk_escape(real_root, candidate):
-                emit(
-                    candidate,
-                    "symlink-escape",
-                    "Path resolves through a symlink to a location outside the repository root",
-                )
-            frozen_hit = _first_match(candidate, frozen)
-            if frozen_hit is not None and _first_match(candidate, allowed_frozen) is None:
-                emit(
-                    candidate,
-                    "frozen-path",
-                    f"Edit touches frozen path pattern '{frozen_hit}' "
-                    "(allow explicitly with --allow-frozen or patch_guard.allow_frozen)",
-                )
+            # Fixed-point resolution alternating on-disk and proposed symlinks with cycle cap.
+            destinations: list[str] = [candidate]
+            seen_dests: set[str] = {candidate}
+            queue: list[str] = [candidate]
+            steps = 0
+            while queue:
+                if steps >= 32:
+                    emit(
+                        candidate,
+                        "symlink-escape",
+                        "Symlink chain exceeded maximum resolution depth (fail-closed)",
+                    )
+                    break
+                steps += 1
+                cur_path = queue.pop(0)
+                cur_struct = _structural_rule(cur_path)
+                if cur_struct is not None:
+                    emit(candidate, cur_struct[0], cur_struct[1])
+                    continue
+                disk_esc, disk_rel = _resolve_disk_destination(real_root, cur_path)
+                if disk_esc:
+                    emit(
+                        candidate,
+                        "symlink-escape",
+                        "Path resolves through a symlink to a location outside the repository root",
+                    )
+                elif disk_rel is not None and disk_rel not in seen_dests:
+                    seen_dests.add(disk_rel)
+                    destinations.append(disk_rel)
+                    queue.append(disk_rel)
+                prop_esc, prop_dests = _expand_proposed_destinations(cur_path, proposed_links)
+                if prop_esc:
+                    emit(
+                        candidate,
+                        "symlink-escape",
+                        "Path resolves through a proposed symlink to a location outside the repository root",
+                    )
+                for p_dest in prop_dests:
+                    if p_dest not in seen_dests:
+                        seen_dests.add(p_dest)
+                        destinations.append(p_dest)
+                        queue.append(p_dest)
+            for check_path in destinations:
+                frozen_hit = _first_match(check_path, frozen)
+                if frozen_hit is not None and _first_match(check_path, allowed_frozen) is None:
+                    emit(
+                        candidate,
+                        "frozen-path",
+                        f"Edit touches frozen path pattern '{frozen_hit}' "
+                        "(allow explicitly with --allow-frozen or patch_guard.allow_frozen)",
+                    )
+                    break
 
         if entry.is_symlink and not entry.deleted:
-            reason = _symlink_target_escapes(entry.path, entry.symlink_target)
-            if reason is not None:
-                emit(entry.path, "symlink-escape", reason)
+            for target in _entry_symlink_targets(entry):
+                reason = _symlink_target_escapes(
+                    entry.path,
+                    target,
+                    real_root=real_root,
+                    proposed_links=proposed_links,
+                )
+                if reason is not None:
+                    emit(entry.path, "symlink-escape", reason)
 
         if (
             entry.is_binary
@@ -839,10 +1041,17 @@ def run_patch_guard(
         source = diff_label
         entries, parse_findings = parse_unified_diff(diff_text)
     else:
-        source = f"git:{base}" if base is not None else "git:working-tree"
+        effective_base = base
+        if effective_base is None:
+            env_base = (
+                os.environ.get("SHADOW_STACK_PATCH_GUARD_BASE", "").strip()
+                or os.environ.get("GITHUB_BASE_SHA", "").strip()
+            )
+            effective_base = env_base or None
+        source = f"git:{effective_base}" if effective_base is not None else "git:working-tree"
         try:
             entries = collect_git_entries(
-                resolved_root, base, include_untracked=cfg.include_untracked
+                resolved_root, effective_base, include_untracked=cfg.include_untracked
             )
         except PatchGuardError as exc:
             return PatchGuardReport(

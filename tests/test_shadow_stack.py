@@ -2421,9 +2421,58 @@ def test_patch_guard_symlink_escape_in_diff_and_on_disk(tmp_path: Path) -> None:
     (repo / "real").mkdir()
     (repo / "alias").symlink_to(repo / "real", target_is_directory=True)
     assert _rules(repo, _plain_diff("a/alias/f.txt", "b/alias/f.txt"), cfg) == set()
-    # ...but it cannot be used to reach a frozen path under another name. This is the
-    # documented limit of lexical matching, so the alias itself must be frozen to matter;
-    # the escape rule above is what stops aliases that leave the repository.
+    # In-repo symlink aliases into .git/ or a frozen directory are resolved and rejected.
+    (repo / ".git").mkdir(exist_ok=True)
+    (repo / "git_alias").symlink_to(repo / ".git", target_is_directory=True)
+    assert "git-internal" in _rules(
+        repo, _plain_diff("a/git_alias/config", "b/git_alias/config"), cfg
+    )
+    (repo / "specs" / "traces").mkdir(parents=True, exist_ok=True)
+    (repo / "trace_alias").symlink_to(repo / "specs" / "traces", target_is_directory=True)
+    assert "frozen-path" in _rules(
+        repo, _plain_diff("a/trace_alias/t.itf.json", "b/trace_alias/t.itf.json"), _GUARD_CFG
+    )
+    # Proposed symlinks whose targets traverse an escaping symlink (including with '..') are rejected.
+    assert "symlink-escape" in _rules(repo, link_diff("hop", "vendor/secret.txt"), cfg)
+    assert "symlink-escape" in _rules(repo, link_diff("hop_up", "vendor/../ok.txt"), cfg)
+    # Multi-hop proposed symlink chain inside a single patch must flag both hop1 and hop2.
+    chain = link_diff("hop1", "hop2") + link_diff("hop2", "../outside/secret.txt")
+    chain_findings = {
+        (f.rule, f.path) for f in run_patch_guard(repo, cfg, diff_text=chain).findings
+    }
+    assert ("symlink-escape", "hop1") in chain_findings
+    assert ("symlink-escape", "hop2") in chain_findings
+    # A write through a proposed symlink alias to a frozen file must flag the write path.
+    file_only_cfg = PatchGuardConfig(frozen_paths=("specs/traces/t.itf.json",))
+    proposed_alias = link_diff("p_alias", "specs/traces") + _plain_diff(
+        "a/p_alias/t.itf.json", "b/p_alias/t.itf.json"
+    )
+    alias_findings = {
+        (f.rule, f.path)
+        for f in run_patch_guard(repo, file_only_cfg, diff_text=proposed_alias).findings
+    }
+    assert ("frozen-path", "p_alias/t.itf.json") in alias_findings
+    # Alternating on-disk symlink -> proposed symlink -> frozen file must be caught.
+    (repo / "sub").mkdir(exist_ok=True)
+    (repo / "disk_hop").symlink_to(repo / "sub", target_is_directory=True)
+    mixed_chain = link_diff("sub/p_alias", "../specs/traces") + _plain_diff(
+        "a/disk_hop/p_alias/t.itf.json", "b/disk_hop/p_alias/t.itf.json"
+    )
+    mixed_findings = {
+        (f.rule, f.path)
+        for f in run_patch_guard(repo, file_only_cfg, diff_text=mixed_chain).findings
+    }
+    assert ("frozen-path", "disk_hop/p_alias/t.itf.json") in mixed_findings
+    # Replacing an intermediate on-disk symlink in the same patch must also be caught.
+    (repo / "sub" / "mid_link").symlink_to(repo / "real", target_is_directory=True)
+    replace_mid = link_diff("sub/mid_link", "../specs/traces") + _plain_diff(
+        "a/disk_hop/mid_link/t.itf.json", "b/disk_hop/mid_link/t.itf.json"
+    )
+    replace_findings = {
+        (f.rule, f.path)
+        for f in run_patch_guard(repo, file_only_cfg, diff_text=replace_mid).findings
+    }
+    assert ("frozen-path", "disk_hop/mid_link/t.itf.json") in replace_findings
 
 
 def test_patch_guard_git_working_tree_and_base(tmp_path: Path) -> None:
@@ -2487,18 +2536,58 @@ def test_patch_guard_git_working_tree_and_base(tmp_path: Path) -> None:
     assert {f.rule for f in run_patch_guard(repo, _GUARD_CFG).findings} == {"binary-diff"}
     allow_bin = PatchGuardConfig(allow_binary_globs=("*.bin",))
     assert run_patch_guard(repo, allow_bin).verdict == "PASSED"
-    # A .gitattributes override cannot relabel NUL-bearing content as text.
+    # A .gitattributes override cannot relabel NUL-bearing content as text (even when staged and reverted on disk).
     (repo / ".gitattributes").write_text("*.bin text diff\n", encoding="utf-8")
+    (repo / "blob.bin").write_text("plain text on disk\n", encoding="utf-8")
     assert "binary-diff" in {f.rule for f in run_patch_guard(repo, _GUARD_CFG).findings}
+
+    # SHADOW_STACK_PATCH_GUARD_BASE inspects committed edits on a clean checkout.
+    _git(repo, "reset", "--hard", "-q", "HEAD")
+    (repo / ".gitattributes").unlink(missing_ok=True)
+    old_env = os.environ.get("SHADOW_STACK_PATCH_GUARD_BASE")
+    os.environ["SHADOW_STACK_PATCH_GUARD_BASE"] = first
+    try:
+        env_based = run_patch_guard(repo, _GUARD_CFG)
+    finally:
+        if old_env is None:
+            os.environ.pop("SHADOW_STACK_PATCH_GUARD_BASE", None)
+        else:
+            os.environ["SHADOW_STACK_PATCH_GUARD_BASE"] = old_env
+    assert env_based.source == f"git:{first}"
+    assert {f.rule for f in env_based.findings} == {"frozen-path"}
+
+    # Mixed-format diff beside a valid section must fail closed as malformed-diff.
+    mixed = (
+        "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        "Index: specs/traces/t.itf.json\n"
+    )
+    assert "malformed-diff" in _rules(repo, mixed, _GUARD_CFG)
+    unreconciled = (
+        "diff --git a/has space.py b/other space.py\n"
+        "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+    )
+    assert "malformed-diff" in _rules(repo, unreconciled, _GUARD_CFG)
+    truncated_hdr = (
+        "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        "--- a/specs/traces/t.itf.json\n"
+    )
+    assert "malformed-diff" in _rules(repo, truncated_hdr, _GUARD_CFG)
     # A NUL byte beyond the first 8 KiB is still found.
     (repo / "late.dat").write_bytes(b"a" * 70000 + b"\x00")
     assert ("binary-diff", "late.dat") in {
         (f.rule, f.path) for f in run_patch_guard(repo, _GUARD_CFG).findings
     }
     (repo / "late.dat").unlink()
-    (repo / ".gitattributes").unlink()
-    _git(repo, "rm", "-q", "-f", "--cached", "blob.bin")
-    (repo / "blob.bin").unlink()
+    (repo / ".gitattributes").unlink(missing_ok=True)
+    _git(repo, "rm", "-q", "-f", "--ignore-unmatch", "--cached", "blob.bin")
+    (repo / "blob.bin").unlink(missing_ok=True)
+    # Staged deletion replaced by an untracked binary at the same path must be caught.
+    _git(repo, "rm", "-q", "--cached", "src/app.py")
+    (repo / "src" / "app.py").write_bytes(b"\x00replaced-binary")
+    assert ("binary-diff", "src/app.py") in {
+        (f.rule, f.path) for f in run_patch_guard(repo, _GUARD_CFG).findings
+    }
+    _git(repo, "reset", "--hard", "-q", "HEAD")
 
     # Symlinks: escaping (relative and absolute, untracked and staged) vs in-repo.
     (repo / "escape").symlink_to("../outside")
