@@ -20,6 +20,9 @@ class Rule(StrEnum):
     ENSURES_TRUE = "dafny-ensures-true"
     DECREASES_STAR = "dafny-decreases-star"
     REPLACEABLE = "dafny-replaceable-module"
+    TERMINATION_FALSE = "dafny-termination-false"
+    BODYLESS_FORALL = "dafny-bodyless-forall"
+    BODYLESS_LOOP = "dafny-bodyless-loop"
     BODYLESS = "dafny-bodyless-proof"
 
 
@@ -131,6 +134,7 @@ _ATTRIBUTES = {
     "axiom": Rule.AXIOM,
     "only": Rule.ONLY,
     "assumecrossmodule": Rule.ASSUME,
+    "assumecrossmoduletermination": Rule.TERMINATION_FALSE,
 }
 
 
@@ -164,15 +168,17 @@ def _attributes(tokens: list[Token], hits: list[tuple[int, Rule]]) -> list[Token
             hits.append((t.line, Rule.MALFORMED))
             continue
         rule = Rule.EXTERN if name.startswith("extern") else _ATTRIBUTES.get(name)
-        if name == "verify" and any(tokens[j].text == "false" for j in range(arg, end)):
-            rule = Rule.VERIFY_FALSE
+        if name in {"verify", "termination"} and any(
+            tokens[j].text == "false" for j in range(arg, end)
+        ):
+            rule = Rule.VERIFY_FALSE if name == "verify" else Rule.TERMINATION_FALSE
         if rule:
             hits.append((t.line, rule))
         attribute_end = max(attribute_end, end)
     return code
 
 
-_PROOFS = {"lemma", "method", "function", "predicate"}
+_PROOFS = {"lemma", "method", "function", "predicate", "constructor", "iterator"}
 _DECLARATIONS = _PROOFS | {
     "module",
     "class",
@@ -181,19 +187,18 @@ _DECLARATIONS = _PROOFS | {
     "codatatype",
     "newtype",
     "type",
-    "iterator",
-    "constructor",
     "const",
     "var",
     "import",
     "export",
     "field",
 }
-_CLAUSES = {"requires", "ensures", "reads", "modifies", "decreases"}
+_STATEMENTS = {"assert", "assume", "return", "while", "for", "print", "break", "continue"}
+_CLAUSES = {"requires", "ensures", "reads", "modifies", "decreases", "invariant"}
 # At an operand position a brace starts a display, not a declaration body.
 _OPERAND = (
     _CLAUSES
-    | {"in", "then", "else", "if", "multiset", "calc", "match"}
+    | {"in", "then", "else", "if", "iset", "set", "multiset", "calc", "match"}
     | set("=!<>+-*/%&:,≤≥≠∈∉∧\u2228⇒⇔")
 )
 _CLAUSE_END = (
@@ -209,17 +214,37 @@ _CLAUSE_END = (
         "least",
         "greatest",
         "static",
+        "opaque",
+        "by",
         "abstract",
         "replaceable",
     }
 )
 
 
-def _expression_brace(tokens: list[Token], i: int) -> bool:
+def _expression_brace(tokens: list[Token], i: int, end: int, declaration: bool) -> bool:
+    # A declaration body ends the declaration. Displays and match expressions
+    # can instead continue into operators, more clauses or the actual body.
+    following = _at(tokens, end + 1)
+    if declaration and (following not in _CLAUSE_END or following in _CLAUSES | {"{"}):
+        return True
     prev = tokens[i - 1].text
     before = _at(tokens, i - 2)
-    if prev == "*" and before in {"reads", "decreases"}:
+    if prev == "*" and before in {"reads", "decreases", "while", "to", "downto"}:
         return False
+    if prev == ">" and before not in {"=", "-"}:
+        # A type test can end in nested generic arguments (is C<D<int>>).
+        depth = 1
+        for j in range(i - 2, -1, -1):
+            part = tokens[j].text
+            if part == ">":
+                depth += 1
+            elif part == "<":
+                depth -= 1
+                if not depth:
+                    return _at(tokens, j - 2) not in {"is", "as", "."}
+            elif part in _CLAUSES or part in {"{", "}", ";", "="}:
+                break
     if prev == "|":
         # Distinguish |{x}| and || {x} from a body following |s|.
         return before in _OPERAND or before == "|"
@@ -232,16 +257,35 @@ def _bodyless(tokens: list[Token], pairs: dict[int, int], start: int) -> bool:
     while _at(tokens, modifier) in {"static", "opaque"}:
         modifier -= 1
     required = kind == "lemma" or (kind == "method" and _at(tokens, modifier) == "ghost")
-    clause = ""
+    declaration = kind in _PROOFS
+    required |= kind in {"while", "for"}
+    in_expression = not declaration
+    alternative_loop = kind == "while" and _at(tokens, start + 1) in _CLAUSES | {"{"}
+    lets = 0
     i = start + 1
     while i < len(tokens):
         word = tokens[i].text
-        if word in _DECLARATIONS or word in {";", "}"}:
+        if word == "var" and in_expression and tokens[i - 1].text in _OPERAND | {";"}:
+            lets += 1
+        elif word == ";" and lets:
+            lets -= 1
+        elif (
+            word in _DECLARATIONS or word in {";", "}"} or (not declaration and word in _STATEMENTS)
+        ):
             break
+        elif kind == "forall" and not required and word == ":" and _at(tokens, i + 1) == ":":
+            # A quantified expression, not a proof statement.
+            return False
         if word in _CLAUSES:
-            clause = word
-            required |= clause == "ensures"
-        if word == "{" and not (clause and _expression_brace(tokens, i)):
+            in_expression = True
+            required |= word == "ensures"
+        if alternative_loop and word == "{" and _at(tokens, i + 1) == "case":
+            return False
+        if (
+            word == "{"
+            and i in pairs
+            and not (in_expression and _expression_brace(tokens, i, pairs[i], declaration))
+        ):
             return False
         if word in _CLOSE:
             if i not in pairs:
@@ -261,12 +305,24 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
     tokens = _attributes(raw, hits)
     pairs = _pairs(tokens)
     modules: list[tuple[int, str, bool]] = []
+    trait_bodies: set[int] = set()
+    braces: list[int] = []
     for i, t in enumerate(tokens):
         while modules and i >= modules[-1][0]:
             modules.pop()
         word = t.text
         following = _at(tokens, i + 1)
-        if word == "module":
+        if word == "{":
+            braces.append(i)
+        elif word == "}" and braces:
+            braces.pop()
+        elif word == "trait":
+            j = i + 1
+            while j < len(tokens) and tokens[j].text not in {"{", ";", "}"} | _DECLARATIONS:
+                j += 1
+            if j in pairs and tokens[j].text == "{":
+                trait_bodies.add(j)
+        elif word == "module":
             j = i + 2
             while _at(tokens, j) == "." and j + 1 < len(tokens):
                 j += 2
@@ -287,7 +343,13 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
                 hits.append((t.line, Rule.ENSURES_TRUE))
         elif word == "decreases" and following == "*":
             hits.append((t.line, Rule.DECREASES_STAR))
+        elif word in {"while", "for", "forall"}:
+            if _bodyless(tokens, pairs, i):
+                rule = Rule.BODYLESS_FORALL if word == "forall" else Rule.BODYLESS_LOOP
+                hits.append((t.line, rule))
         elif word in _PROOFS and not (modules and modules[-1][2]):
+            if braces and braces[-1] in trait_bodies:
+                continue
             # Legacy `function method` and `predicate method` are one declaration.
             if word in {"function", "predicate"} and following == "method":
                 continue

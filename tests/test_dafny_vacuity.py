@@ -157,7 +157,10 @@ def test_optional_audit(tmp_path: Path) -> None:
     ):
         result = run_vacuity_check(tmp_path, VacuityConfig(require_spec_headers=False))
         which.assert_not_called()
-        assert result == run_vacuity_check(tmp_path, cfg)
+        assert [(f.rule, f.line) for f in run_vacuity_check(tmp_path, cfg)] == [
+            ("dafny-assume-false", 2),
+            ("dafny-audit-unavailable", 1),
+        ]
         run.assert_not_called()
         which.return_value = "dafny"
         assert result == run_vacuity_check(tmp_path, cfg)
@@ -169,3 +172,74 @@ def test_optional_audit(tmp_path: Path) -> None:
             ("dafny-assume-false", 2),
             ("dafny-audit-failed", 1),
         ]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "lemma Bad()\n  ensures false\n  ensures iset{} == iset{}\n",
+        "lemma Bad(x: int)\n  requires x in iset{x}\n  ensures false\n",
+        "twostate lemma T() ensures false ensures iset{} == iset{}\n",
+        "lemma L() ensures false ensures multiset{1} == multiset{1}",
+        "lemma L() ensures false ensures set{1} == set{1}",
+        "lemma L() ensures false ensures map[1 := {}] == map[1 := {}]",
+        "lemma L() ensures false ensures imap[1 := {}] == imap[1 := {}]",
+        "lemma L() ensures false ensures seq(2, i => {i}) == [{0}, {1}]",
+        "lemma L() ensures false ensures (x => {x})(1) == {1}",
+        "lemma L() ensures var y := iset{}; y != iset{}",
+        "lemma L() ensures false ensures iset{} == iset{}\nlemma Next() {}",
+    ],
+)
+def test_bodyless_clause_displays(source: str) -> None:
+    assert findings(source) == [("dafny-bodyless-proof", 1)]
+
+
+@pytest.mark.parametrize(
+    ("source", "rule", "line"),
+    [
+        (
+            "method M() {\n  forall x: int | x > 0 ensures x < 0;\n  assert false;\n}",
+            "dafny-bodyless-forall",
+            2,
+        ),
+        ("lemma L() ensures false {\n  while true invariant true\n}", "dafny-bodyless-loop", 2),
+        ("method M() {\n for i := 0 to 10 invariant i >= 0\n}", "dafny-bodyless-loop", 2),
+        (
+            "class C { var x: int\n  constructor() ensures x == 1 && false\n}",
+            "dafny-bodyless-proof",
+            2,
+        ),
+        ("iterator I() yields (x: int) yield ensures false", "dafny-bodyless-proof", 1),
+        (
+            "trait T { method M() ensures false }\nclass C { method M() ensures false }",
+            "dafny-bodyless-proof",
+            2,
+        ),
+        ("trait T { method M() {\n while true invariant true } }", "dafny-bodyless-loop", 2),
+        ("@AssumeCrossModuleTermination\nclass C {}", "dafny-termination-false", 1),
+        ("trait {:termination false} T { }", "dafny-termination-false", 1),
+    ],
+)
+def test_assume_equivalent_bypasses(source: str, rule: str, line: int) -> None:
+    assert findings(source) == [(rule, line)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "function F(x: int): int ensures var y := x; y == x { x }",
+        "lemma L(x: object) ensures x is C<int> { }",
+        "lemma L(x: object) ensures x is C<D<int>> { }",
+        "trait T { method M() returns (r: int) ensures r > 0 }",
+        "trait T { function F(): int ensures F() > 0 }",
+        "lemma L() ensures iset{} == iset{} { }",
+        "method M() { forall x: int | x > 0 ensures x >= 0 {} }",
+        "method M() { while * {} }",
+        "method M() { while { case false => break; } }",
+        "method M() { while false invariant true {} for i := 0 to 10 {} }",
+        "lemma L() requires forall i: int :: i == i ensures 1 == 1 {}",
+        "trait {:termination true} T {}",
+    ],
+)
+def test_clean_clause_and_statement_bodies(source: str) -> None:
+    assert findings(source) == []

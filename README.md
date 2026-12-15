@@ -224,9 +224,9 @@ Globs are anchored at the repository root: `*` and `?` stay within one path segm
 
 ### Dafny policy
 
-The vacuity gate checks Dafny tokens even without a local solver. It rejects `assume`, verification bypass attributes, replaceable modules and missing proof bodies. In `[vacuity]`, `dafny_allowed_abstract_modules = ["Contracts.API"]` exempts only missing bodies in the named abstract module, not nested modules or other rules. The default list is empty.
+The vacuity gate checks Dafny tokens even without a local solver. It rejects `assume`, verification bypass attributes, replaceable modules and missing proof, loop and `forall` statement bodies. Direct trait members may omit proof bodies. In `[vacuity]`, `dafny_allowed_abstract_modules = ["Contracts.API"]` exempts only missing bodies in the named abstract module, not nested modules or other rules. The default list is empty.
 
-Set `dafny_audit = true` to also run `dafny audit` on each matched file when the CLI is on `PATH`. A nonzero exit or a 30-second timeout fails the gate. This optional exit-status check does not interpret audit reports or replace proof verification.
+Set `dafny_audit = true` to also run `dafny audit` on each matched file using the CLI on `PATH`. A missing CLI, a nonzero exit or a 30-second timeout fails the gate. This optional exit-status check does not interpret audit reports or replace proof verification.
 
 ## Dogfooding
 

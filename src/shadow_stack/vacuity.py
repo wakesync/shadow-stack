@@ -7,6 +7,9 @@ nothing:
 - Dafny verification bypasses (`{:verify false}`, `{:axiom}`, `assume false`, `ensures true`)
 - Zero-test or skipped-everything test suite outputs
 - Missing spec-drift headers on formal specifications
+
+The optional Dafny audit checks CLI availability and exit status only. It does
+not parse version-dependent audit reports, including findings printed on success.
 """
 
 from __future__ import annotations
@@ -332,7 +335,7 @@ def _audit_dafny(root: Path, rel: str) -> list[VacuityFinding]:
     """Supplement, never replace, the lexical checks with a bounded CLI audit."""
     executable = shutil.which("dafny")
     if executable is None:
-        return []
+        return [VacuityFinding(rel, 1, "dafny-audit-unavailable", "Dafny not found on PATH")]
     try:
         subprocess.run(
             [executable, "audit", str(root / rel)],
