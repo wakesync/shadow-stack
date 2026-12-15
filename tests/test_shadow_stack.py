@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from shadow_stack.cache import StepCache, compute_gate_input_digest
+from shadow_stack.cache import StepCache, compute_gate_input_digest, expand_input_globs
 from shadow_stack.cli import main as cli_main
 from shadow_stack.config import (
     ConfigError,
@@ -34,7 +35,14 @@ from shadow_stack.doom_loop import (
 from shadow_stack.hygiene import run_hygiene_check
 from shadow_stack.replay import run_all_replays
 from shadow_stack.runner import run_gates, verify_receipt
-from shadow_stack.scaffold import init_repo, run_doctor
+from shadow_stack.scaffold import (
+    ScaffoldError,
+    detect_language,
+    init_repo,
+    resolve_scaffold_target,
+    run_doctor,
+    write_scaffold_file,
+)
 from shadow_stack.spec_drift import compute_covered_digest, run_spec_drift_check
 from shadow_stack.vacuity import check_test_output_vacuity, run_vacuity_check
 
@@ -790,3 +798,784 @@ def test_clean_dogfooding_invocation_without_pythondontwritebytecode(tmp_path: P
         assert report["ok"] is True
         assert report["tree_clean"] is True
         assert not (repo_root / "src" / "shadow_stack" / "__pycache__").exists()
+
+
+def test_detect_language_profiles(tmp_path: Path) -> None:
+    # Node 24 native TS (pool-proxy shape).
+    node_ts_dir = tmp_path / "pool_proxy_like"
+    node_ts_dir.mkdir()
+    (node_ts_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "pool-proxy",
+                "type": "module",
+                "engines": {"node": ">=24.5"},
+                "scripts": {
+                    "start": "node src/main.ts",
+                    "test": "node --test --test-concurrency=1 test/*.test.ts",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert detect_language(node_ts_dir) == "node-ts"
+
+    # Bun monorepo via bun.lock.
+    bun_dir = tmp_path / "bun_repo"
+    bun_dir.mkdir()
+    (bun_dir / "package.json").write_text(json.dumps({"name": "bun-app"}), encoding="utf-8")
+    (bun_dir / "bun.lock").write_text("", encoding="utf-8")
+    assert detect_language(bun_dir) == "bun"
+
+    # Generic TS repo (pnpm + vitest + build) and Node 22.0 (pre-type-stripping) stay 'ts'.
+    ts_dir = tmp_path / "ts_repo"
+    ts_dir.mkdir()
+    (ts_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "web-app",
+                "packageManager": "pnpm@10.0.0",
+                "engines": {"node": ">=22.0"},
+                "scripts": {"build": "tsc", "test": "vitest run"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert detect_language(ts_dir) == "ts"
+    node22_dir = tmp_path / "node22_repo"
+    node22_dir.mkdir()
+    (node22_dir / "package.json").write_text(
+        json.dumps({"name": "n22", "engines": {"node": ">=22.0"}}),
+        encoding="utf-8",
+    )
+    assert detect_language(node22_dir) == "ts"
+
+    # Zephyr RTOS via CMakeLists.txt.
+    zephyr_dir = tmp_path / "zephyr_repo"
+    zephyr_dir.mkdir()
+    (zephyr_dir / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\nfind_package(Zephyr REQUIRED)\n",
+        encoding="utf-8",
+    )
+    assert detect_language(zephyr_dir) == "zephyr"
+
+    # Plain C repo via CMakeLists.txt.
+    c_dir = tmp_path / "c_repo"
+    c_dir.mkdir()
+    (c_dir / "CMakeLists.txt").write_text("project(demo C)\n", encoding="utf-8")
+    assert detect_language(c_dir) == "c"
+
+    # Rust, Python, and generic.
+    rust_dir = tmp_path / "rust_repo"
+    rust_dir.mkdir()
+    (rust_dir / "Cargo.toml").write_text("[package]\nname = 'r'\n", encoding="utf-8")
+    assert detect_language(rust_dir) == "rust"
+
+    py_dir = tmp_path / "py_repo"
+    py_dir.mkdir()
+    (py_dir / "pyproject.toml").write_text("[project]\nname = 'p'\n", encoding="utf-8")
+    assert detect_language(py_dir) == "python"
+
+    empty_dir = tmp_path / "empty_repo"
+    empty_dir.mkdir()
+    assert detect_language(empty_dir) == "generic"
+
+
+def test_init_with_replay_ts_pack_runs_on_node(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "demo-proxy",
+                "type": "module",
+                "engines": {"node": ">=24.5"},
+                "scripts": {"test": "node --test test/*.test.ts"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Pre-existing hand-written AGENTS.md must never be overwritten even with force=True.
+    (tmp_path / "AGENTS.md").write_text("# Custom Repo Agents\n", encoding="utf-8")
+    lang, created = init_repo(tmp_path, with_replay="ts", force=True)
+    assert lang == "node-ts"
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == "# Custom Repo Agents\n"
+    assert (tmp_path / "AGENTS.shadow-stack.md").is_file()
+    assert (tmp_path / "tests" / "itf.ts").is_file()
+    assert (tmp_path / "tests" / "replay_adapter.ts").is_file()
+    assert (tmp_path / "specs" / "traces" / "example.itf.json").is_file()
+    assert len(created) >= 10
+
+    cfg = load_config(tmp_path)
+    assert len(cfg.replay.adapters) == 1
+    assert cfg.replay.adapters[0].command == ("node", "tests/replay_adapter.ts")
+
+    if shutil.which("node"):
+        outcomes = run_all_replays(tmp_path, cfg.replay, verify_mutant=True)
+        assert len(outcomes) == 1
+        assert outcomes[0].verdict == "PASSED"
+        assert outcomes[0].mutant_killed is True
+
+
+def test_examples_ts_replay_adapter_on_node_and_bun() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    adapters: list[ReplayAdapterConfig] = []
+    if shutil.which("node"):
+        adapters.append(
+            ReplayAdapterConfig(
+                name="example-ts-node",
+                trace_glob="examples/ts-replay-adapter/*.itf.json",
+                command=("node", "examples/ts-replay-adapter/example_adapter.ts"),
+            )
+        )
+    if shutil.which("bun"):
+        adapters.append(
+            ReplayAdapterConfig(
+                name="example-ts-bun",
+                trace_glob="examples/ts-replay-adapter/*.itf.json",
+                command=("bun", "run", "examples/ts-replay-adapter/example_adapter.ts"),
+            )
+        )
+    if not adapters:
+        pytest.skip("Neither node nor bun is available on PATH")
+    outcomes = run_all_replays(
+        repo_root, ReplayConfig(adapters=tuple(adapters)), verify_mutant=True
+    )
+    for outcome in outcomes:
+        assert outcome.verdict == "PASSED", outcome.message
+        assert outcome.mutant_killed is True
+
+
+def test_vacuity_node_bun_cargo_pytest_and_test_only_edges(tmp_path: Path) -> None:
+    # Node --test zero tests & all skipped vs passing.
+    assert any(
+        f.rule == "node-zero-tests"
+        for f in check_test_output_vacuity("test", "# tests 0\n# pass 0\n# fail 0\n")
+    )
+    assert any(
+        f.rule == "node-zero-tests"
+        for f in check_test_output_vacuity("test", "\u2139 tests 0\n\u2139 pass 0\n\u2139 fail 0\n")
+    )
+    assert any(
+        f.rule == "node-all-skipped"
+        for f in check_test_output_vacuity("test", "# tests 3\n# pass 0\n# fail 0\n# skipped 3\n")
+    )
+    assert any(
+        f.rule == "node-all-skipped"
+        for f in check_test_output_vacuity("test", "# tests 2\n# pass 0\n# fail 0\n# todo 2\n")
+    )
+    assert not check_test_output_vacuity("test", "# tests 3\n# pass 2\n# fail 0\n# skipped 1\n")
+
+    # Bun test multi-line zero tests & all skipped vs passing.
+    assert any(
+        f.rule == "bun-zero-tests"
+        for f in check_test_output_vacuity(
+            "test", " 0 pass\n 0 fail\nRan 0 tests across 0 files.\n"
+        )
+    )
+    assert any(
+        f.rule == "bun-all-skipped"
+        for f in check_test_output_vacuity("test", " 0 pass\n 2 skip\n 0 fail\n")
+    )
+    assert not check_test_output_vacuity("test", " 2 pass\n 1 skip\n 0 fail\n")
+
+    # Cargo workspace: doc-test 0 alongside passing unit tests must NOT false-positive.
+    cargo_ok = (
+        "running 4 tests\ntest result: ok. 4 passed; 0 failed; 0 ignored;\n"
+        "Doc-tests demo\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored;\n"
+    )
+    assert not check_test_output_vacuity("test", cargo_ok)
+    assert any(
+        f.rule == "cargo-zero-tests"
+        for f in check_test_output_vacuity("test", "running 0 tests\ntest result: ok. 0 passed;\n")
+    )
+    assert any(
+        f.rule == "cargo-all-ignored"
+        for f in check_test_output_vacuity(
+            "test", "running 3 tests\ntest result: ok. 0 passed; 0 failed; 3 ignored;\n"
+        )
+    )
+
+    # Pytest log line mentioning '0 skipped' must not false-positive.
+    assert not check_test_output_vacuity("test", "processed 10 items, 0 skipped\n1 passed in 0.1s")
+
+    # Static .only() / fit() / test.describe.only() detection in JS/TS test files.
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "focus.test.ts").write_text(
+        "// test.only('commented out is fine', () => {});\n"
+        "test.only('focused test hides siblings', () => {});\n"
+        "test.describe.only('focused suite', () => {});\n"
+        "fit('focused jasmine/jest test', () => {});\n",
+        encoding="utf-8",
+    )
+    findings = run_vacuity_check(tmp_path, VacuityConfig())
+    only_hits = [f for f in findings if f.rule == "js-test-only"]
+    assert [(f.path, f.line) for f in only_hits] == [
+        ("tests/focus.test.ts", 2),
+        ("tests/focus.test.ts", 3),
+        ("tests/focus.test.ts", 4),
+    ]
+
+
+@pytest.mark.parametrize("directory", ["playbooks", "specs", "specs/traces", "tests"])
+def test_init_rejects_linked_directory(tmp_path: Path, directory: str) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = repo / directory
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        init_repo(repo, force=True, with_replay="ts")
+    assert not list(outside.iterdir())
+    assert not (repo / "shadow-stack.toml").exists()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_init_preserves_agents_with_linked_sidecar(tmp_path: Path, force: bool) -> None:
+    agents = tmp_path / "AGENTS.md"
+    agents.write_text("handwritten\n", encoding="utf-8")
+    (tmp_path / "AGENTS.shadow-stack.md").symlink_to(agents)
+    with pytest.raises(ValueError, match="symlink"):
+        init_repo(tmp_path, force=force)
+    assert agents.read_text(encoding="utf-8") == "handwritten\n"
+
+
+def test_init_cli_refuses_dangling_agents_link(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "missing"
+    (tmp_path / "AGENTS.md").symlink_to(missing)
+    assert cli_main(["init", "--dir", str(tmp_path), "--force"]) != 0
+    err = capsys.readouterr().err
+    assert "symlink" in err and "AGENTS.md" in err and "Traceback" not in err
+    assert not missing.exists()
+
+
+def test_generated_zephyr_and_vacuity_gates(tmp_path: Path) -> None:
+    init_repo(tmp_path, lang="zephyr")
+    gates = load_config(tmp_path).gates
+    assert not gates["vacuity"].allow_cache
+    assert {"src/**/*", "packages/**/*"} <= set(gates["vacuity"].inputs)
+    assert gates["test"].commands == (
+        (
+            "sh",
+            "-c",
+            "cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error",
+        ),
+    )
+    assert not gates["test"].allow_cache
+    findings = check_test_output_vacuity("test", "Test project build\nNo tests were found!!!\n")
+    assert [f.rule for f in findings] == ["ctest-zero-tests"]
+    assert not check_test_output_vacuity("test", "100% tests passed, 0 tests failed out of 1")
+
+
+def test_generated_vacuity_gate_is_uncached_and_covers_scanned_files(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+    init_repo(tmp_path, lang="node")
+    scanned_samples = [
+        "src/a.test.ts",
+        "src/deep/b.spec.js",
+        "test/c.test.ts",
+        "tests/d.spec.ts",
+        "packages/core/__tests__/e.ts",
+        "packages/core/widget.test.ts",
+        "packages/core/__tests__/widget.tsx",
+        "packages/group/nested/widget.spec.jsx",
+        "lib/__tests__/f.js",
+        "packages/core/quint/model.qnt",
+        "packages/core/dafny/proof.dfy",
+        "specs/model.qnt",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yaml",
+        "Makefile",
+        "justfile",
+    ]
+    for rel in scanned_samples:
+        sample = tmp_path / rel
+        sample.parent.mkdir(parents=True, exist_ok=True)
+        sample.write_text("placeholder\n", encoding="utf-8")
+
+    cfg = load_config(tmp_path)
+    gate = cfg.gates["vacuity"]
+    assert gate.allow_cache is False
+    assert {
+        "src/**/*",
+        "packages/**/*",
+        "**/__tests__/**/*",
+        ".github/workflows/*.yml",
+        ".github/workflows/*.yaml",
+    } <= set(gate.inputs)
+
+    # Every file the checker reads must also be a declared input of the gate.
+    scanned = set(
+        expand_input_globs(
+            tmp_path,
+            cfg.vacuity.test_globs
+            + cfg.vacuity.command_files
+            + cfg.vacuity.quint_globs
+            + cfg.vacuity.dafny_globs,
+        )
+    )
+    assert set(scanned_samples) | {"package.json", "shadow-stack.toml"} <= scanned
+    assert scanned <= set(expand_input_globs(tmp_path, gate.inputs))
+
+    # A focused test under src/ is reported on every run, never hidden by a cached pass.
+    (tmp_path / "src" / "a.test.ts").write_text(
+        "test.only('focused', () => {});\n", encoding="utf-8"
+    )
+    findings = run_vacuity_check(tmp_path, cfg.vacuity)
+    assert ("src/a.test.ts", "js-test-only") in [(f.path, f.rule) for f in findings]
+
+
+def test_ctest_zero_tests_output_is_flagged() -> None:
+    output = "Test project /work/build\nNo tests were found!!!\n"
+    findings = check_test_output_vacuity("test", output)
+    assert [f.rule for f in findings] == ["ctest-zero-tests"]
+    assert findings[0].path == "gate:test"
+
+
+def test_ctest_passing_output_is_not_flagged() -> None:
+    output = (
+        "Test project /work/build\n"
+        "    Start 1: smoke\n"
+        "1/1 Test #1: smoke ............................   Passed    0.00 sec\n"
+        "\n"
+        "100% tests passed, 0 tests failed out of 1\n"
+        "\n"
+        "Total Test time (real) =   0.01 sec\n"
+    )
+    assert check_test_output_vacuity("test", output) == []
+    # The phrase quoted inside a longer line is not the ctest summary line.
+    quoted = "1 test passed (regression for 'No tests were found!!!' handling)\n"
+    assert check_test_output_vacuity("test", quoted) == []
+
+
+@pytest.mark.skipif(
+    shutil.which("cmake") is None or shutil.which("ctest") is None,
+    reason="cmake and ctest are required for the generated Zephyr gate check",
+)
+def test_generated_zephyr_test_gate_fails_closed_without_tests(tmp_path: Path) -> None:
+    init_repo(tmp_path, lang="zephyr")
+    cfg = load_config(tmp_path)
+    gate = cfg.gates["test"]
+    assert gate.commands == (
+        (
+            "sh",
+            "-c",
+            "cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error",
+        ),
+    )
+    command = list(gate.commands[0])
+
+    def run_gate_command() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, check=False)
+
+    def configure(cmake_lists: str) -> None:
+        (tmp_path / "CMakeLists.txt").write_text(cmake_lists, encoding="utf-8")
+        shutil.rmtree(tmp_path / "build", ignore_errors=True)
+        proc = subprocess.run(
+            ["cmake", "-S", ".", "-B", "build"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    header = "cmake_minimum_required(VERSION 3.20)\nproject(demo NONE)\nenable_testing()\n"
+
+    # Missing build tree: the gate command fails instead of passing.
+    assert run_gate_command().returncode != 0
+
+    # Build tree with zero registered tests: fails, and the output is flagged as vacuous.
+    configure(header)
+    empty = run_gate_command()
+    assert empty.returncode != 0
+    assert "ctest-zero-tests" in [
+        f.rule for f in check_test_output_vacuity("test", empty.stdout + empty.stderr)
+    ]
+
+    # One registered passing test: passes and is not flagged.
+    configure(header + "add_test(NAME smoke COMMAND ${CMAKE_COMMAND} -E true)\n")
+    passing = run_gate_command()
+    assert passing.returncode == 0, passing.stdout + passing.stderr
+    assert check_test_output_vacuity("test", passing.stdout + passing.stderr) == []
+
+
+def _tree_snapshot(root: Path) -> dict[str, str]:
+    return {
+        p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and not p.is_symlink()
+    }
+
+
+def test_init_normal_run_is_idempotent_and_preserves_agents_under_force(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    lang, created = init_repo(repo, lang="node", with_replay="ts")
+    assert lang == "node"
+    written = {p.relative_to(repo.resolve()).as_posix() for p in created}
+    assert {
+        "shadow-stack.toml",
+        "AGENTS.md",
+        "playbooks/PRINCIPLES.md",
+        "specs/traces/example.itf.json",
+        "tests/itf.ts",
+        "tests/replay_adapter.ts",
+    } <= written
+    assert not (repo / "AGENTS.shadow-stack.md").exists()
+    first = _tree_snapshot(repo)
+
+    # A second run without force writes nothing and changes nothing.
+    _, created_again = init_repo(repo, lang="node", with_replay="ts")
+    assert created_again == []
+    assert _tree_snapshot(repo) == first
+
+    # Force rewrites scaffold files but never the existing AGENTS.md.
+    (repo / "AGENTS.md").write_text("handwritten\n", encoding="utf-8")
+    (repo / "shadow-stack.toml").write_text("stale\n", encoding="utf-8")
+    _, forced = init_repo(repo, lang="node", force=True, with_replay="ts")
+    forced_names = {p.relative_to(repo.resolve()).as_posix() for p in forced}
+    assert "AGENTS.md" not in forced_names
+    assert "AGENTS.shadow-stack.md" in forced_names
+    assert (repo / "AGENTS.md").read_text(encoding="utf-8") == "handwritten\n"
+    assert (repo / "shadow-stack.toml").read_text(encoding="utf-8") == first["shadow-stack.toml"]
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("directory", ["specs", "tests", "playbooks"])
+def test_init_rejects_outside_symlinked_dir_and_writes_nothing(
+    tmp_path: Path, directory: str, force: bool
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (repo / directory).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ScaffoldError, match="symlink"):
+        init_repo(repo, lang="node", force=force, with_replay="ts")
+    # Nothing lands outside the repo, and nothing is written inside it either.
+    assert list(outside.iterdir()) == []
+    assert sorted(p.name for p in repo.iterdir()) == [directory]
+
+
+def test_init_rejects_dangling_agents_symlink(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    missing = tmp_path / "elsewhere" / "AGENTS.md"
+    (repo / "AGENTS.md").symlink_to(missing)
+    for force in (False, True):
+        with pytest.raises(ScaffoldError, match=r"dangling symlink: AGENTS\.md"):
+            init_repo(repo, lang="node", force=force)
+    assert not missing.exists()
+    assert not missing.parent.exists()
+    assert sorted(p.name for p in repo.iterdir()) == ["AGENTS.md"]
+
+
+def test_init_treats_symlinked_agents_as_existing_and_never_writes_through(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    real = tmp_path / "shared-agents.md"
+    real.write_text("shared\n", encoding="utf-8")
+    (repo / "AGENTS.md").symlink_to(real)
+    _, created = init_repo(repo, lang="node", force=True)
+    assert real.read_text(encoding="utf-8") == "shared\n"
+    assert (repo / "AGENTS.md").is_symlink()
+    assert (repo / "AGENTS.shadow-stack.md") in created
+
+
+def test_init_rejects_dangling_and_hard_linked_targets_under_force(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    missing = tmp_path / "missing.toml"
+    (repo / "shadow-stack.toml").symlink_to(missing)
+    with pytest.raises(ScaffoldError, match=r"symlink: shadow-stack\.toml"):
+        init_repo(repo, lang="node", force=True)
+    assert not missing.exists()
+    (repo / "shadow-stack.toml").unlink()
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside\n", encoding="utf-8")
+    (repo / "playbooks").mkdir()
+    os.link(outside, repo / "playbooks" / "PRINCIPLES.md")
+    # Without force the existing file is skipped; with force the hard link is refused.
+    init_repo(repo, lang="node")
+    assert outside.read_text(encoding="utf-8") == "outside\n"
+    with pytest.raises(ScaffoldError, match="hard-linked"):
+        init_repo(repo, lang="node", force=True)
+    assert outside.read_text(encoding="utf-8") == "outside\n"
+
+
+def test_scaffold_write_helper_rejects_unsafe_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for bad in ["", ".", "..", "../x", "a/../x", "a/./x", "a//x", "/abs/x", str(tmp_path / "x")]:
+        with pytest.raises(ScaffoldError, match="Invalid scaffold path"):
+            write_scaffold_file(repo, bad, "body\n")
+        with pytest.raises(ScaffoldError, match="Invalid scaffold path"):
+            resolve_scaffold_target(repo, bad)
+
+    (repo / "blocker").write_text("file\n", encoding="utf-8")
+    with pytest.raises(ScaffoldError, match="non-directory"):
+        write_scaffold_file(repo, "blocker/x.md", "body\n")
+    (repo / "adir").mkdir()
+    with pytest.raises(ScaffoldError, match="non-regular"):
+        write_scaffold_file(repo, "adir", "body\n")
+
+    # A symlink that stays inside the repo is still refused, at any depth.
+    (repo / "real").mkdir()
+    (repo / "alias").symlink_to(repo / "real", target_is_directory=True)
+    with pytest.raises(ScaffoldError, match="symlink"):
+        write_scaffold_file(repo, "alias/deep/x.md", "body\n")
+    assert list((repo / "real").iterdir()) == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["repo"]
+
+    target = write_scaffold_file(repo, "new/nested/x.md", "body\n")
+    assert target == repo.resolve() / "new" / "nested" / "x.md"
+    assert target.read_text(encoding="utf-8") == "body\n"
+    write_scaffold_file(repo, "new/nested/x.md", "shorter")
+    assert target.read_text(encoding="utf-8") == "shorter"
+
+
+def test_init_cli_reports_scaffold_error_without_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    agents = repo / "AGENTS.md"
+    agents.write_text("handwritten\n", encoding="utf-8")
+    (repo / "AGENTS.shadow-stack.md").symlink_to(agents)
+    assert cli_main(["init", "--dir", str(repo), "--force"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip().splitlines() == [
+        "init error: Refusing to write to symlink: AGENTS.shadow-stack.md"
+    ]
+    assert agents.read_text(encoding="utf-8") == "handwritten\n"
+
+    # The installed entry point behaves the same way: non-zero exit, one line, no traceback.
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "shadow_stack.cli", "init", "--dir", str(repo), "--force"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr.strip().splitlines() == [
+        "init error: Refusing to write to symlink: AGENTS.shadow-stack.md"
+    ]
+    assert agents.read_text(encoding="utf-8") == "handwritten\n"
+
+
+def test_write_rechecks_directory_after_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shadow_stack import scaffold
+
+    repo = tmp_path / "repo"
+    parent = repo / "nested"
+    parent.mkdir(parents=True)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+
+    def changed(root: Path, relative: str, *, overwrite: bool) -> Path:
+        target = resolve_scaffold_target(root, relative, overwrite=overwrite)
+        parent.rmdir()
+        parent.symlink_to(outside, target_is_directory=True)
+        return target
+
+    monkeypatch.setattr(scaffold, "resolve_scaffold_target", changed)
+    with pytest.raises(ScaffoldError):
+        write_scaffold_file(repo, "nested/deep/output", "body")
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("name", "force"), [("AGENTS.md", False), ("AGENTS.md", True), ("shadow-stack.toml", False)]
+)
+def test_init_preserves_late_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, force: bool
+) -> None:
+    from shadow_stack import scaffold
+
+    def late(root: Path, relative: str, body: str, *, replace: bool) -> Path:
+        if relative == name:
+            (root / name).write_bytes(b"original\xff")
+        return write_scaffold_file(root, relative, body, replace=replace)
+
+    monkeypatch.setattr(scaffold, "write_scaffold_file", late)
+    _, created = init_repo(tmp_path, force=force)
+    assert (tmp_path / name).read_bytes() == b"original\xff"
+    assert tmp_path / name not in created
+
+
+@pytest.mark.parametrize("workspace", ["packages", "apps"])
+@pytest.mark.parametrize("folder", ["src", "test", "tests", "__tests__"])
+@pytest.mark.parametrize("call", ["it.only", "test.only", "describe.only"])
+def test_workspace_focus(tmp_path: Path, workspace: str, folder: str, call: str) -> None:
+    target = tmp_path / workspace / "core" / folder / "widget.spec.ts"
+    target.parent.mkdir(parents=True)
+    target.write_text(f'{call}("widget", () => {{}})')
+    assert any(
+        f.path == target.relative_to(tmp_path).as_posix() and f.rule == "js-test-only"
+        for f in run_vacuity_check(tmp_path, VacuityConfig())
+    )
+
+
+@pytest.mark.parametrize(
+    "lang", ["python", "node-ts", "ts", "bun", "rust", "c", "zephyr", "go", "solidity", "generic"]
+)
+def test_generated_commands_with_unknown_dependencies_are_uncached(
+    tmp_path: Path, lang: str
+) -> None:
+    init_repo(tmp_path, lang=lang, with_replay="python")
+    assert all(not gate.allow_cache for gate in load_config(tmp_path).gates.values())
+
+
+def test_nested_focus_ignores_quoted_and_commented_calls(tmp_path: Path) -> None:
+    target = tmp_path / "tests/widget.test.ts"
+    target.parent.mkdir()
+    target.write_text(
+        'const label = "it.only("; // test.only(\n/*\ndescribe.only(\n*/\ndescribe("x", () => { it.only("y", () => {}) });'
+    )
+    assert [f.line for f in run_vacuity_check(tmp_path, VacuityConfig())] == [5]
+
+
+@pytest.mark.parametrize(
+    "callee",
+    [
+        "it\n .only",
+        "test\n .only",
+        "describe\n .only",
+        "test.only.each",
+        "it.only.each",
+        "describe.only.each",
+        "it.concurrent.only",
+        "test.describe.serial.only",
+        "test.describe.parallel.only",
+        "context.only",
+        "specify.only",
+    ],
+)
+def test_focus_call_source_line(callee: str) -> None:
+    from shadow_stack.vacuity import check_test_file_vacuity
+
+    source = "const label = `plain it.only() ${\n" + callee + "('case')}`;"
+    assert [f.line for f in check_test_file_vacuity("widget.test.ts", source)] == [2]
+
+
+def test_focus_masking_literals_and_member_calls() -> None:
+    from shadow_stack.vacuity import check_test_file_vacuity
+
+    source = """const pattern = /can't/i;
+const view = <p>Don't say "it.only()"</p>;
+suite.it.only(); suite . it.only(); // it.only()
+const label = 'it.only()'; /* it.only() */
+it.only('case');"""
+    assert [f.line for f in check_test_file_vacuity("widget.test.tsx", source)] == [5]
+
+
+@pytest.mark.parametrize(
+    ("header", "call"),
+    [
+        ("import { test as check } from 'vitest';", "check.only"),
+        ("import { test as check } from 'vitest';", "check\n  .only.each"),
+        ('import { describe as suite2, it as spec } from "node:test";', "spec.only"),
+        ('import { describe as suite2, it as spec } from "node:test";', "suite2.only"),
+        ("import { expect, it as spec } from 'bun:test';", "spec.concurrent.only"),
+        ("import { describe as group, type Mock } from '@jest/globals';", "group.only"),
+        ("import { fit as focus } from '@jest/globals';", "focus"),
+        ("import { test as base } from '@playwright/test';", "base.only"),
+        ("import { test as base } from '@playwright/test';", "base.describe.only"),
+        ("import { test as base } from '@playwright/test';", "base.describe.serial.only"),
+        ("import { test as base } from 'playwright/test';", "base.only"),
+        ("import { it as spec } from /* runner */ 'vitest';", "spec.only"),
+        ("import{test as $t}from'vitest';", "$t.only"),
+        ("import * as vt from 'vitest';", "vt.test.only"),
+        ("import * as vt from 'vitest';", "vt.describe.only"),
+        ("import check from 'node:test';", "check.only"),
+        ("import check, { it as spec } from 'node:test';", "spec.only"),
+        ("import { default as check } from 'node:test';", "check.only"),
+        ("const { test: check } = require('vitest');", "check.only"),
+        ("const { test: check } = require('vitest',);", "check.only"),
+        ("const { describe: group, it: spec } = require('node:test');", "spec.only"),
+        ("const nt = require('node:test');", "nt.only"),
+        ("const nt = require('node:test');", "nt.it.only"),
+        ("const { it: spec } = await import('bun:test');", "spec.only"),
+    ],
+)
+def test_focus_through_renamed_framework_import(header: str, call: str) -> None:
+    from shadow_stack.vacuity import check_test_file_vacuity
+
+    source = f"{header}\n\n{call}('case', () => {{}});\n"
+    findings = check_test_file_vacuity("widget.test.ts", source)
+    assert [(f.rule, f.line) for f in findings] == [("js-test-only", 3)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "foo.only('case', () => {});",
+        "import { test as check } from './helpers';\ncheck.only('case', () => {});",
+        "import { expect as check } from 'vitest';\ncheck.only('case', () => {});",
+        "import type { test as check } from 'vitest';\ncheck.only('case', () => {});",
+        "// import { test as check } from 'vitest';\ncheck.only('case', () => {});",
+        "const text = \"import { test as check } from 'vitest'\";\ncheck.only('case');",
+        "import { test as check } from 'vitest';\nchecker.only('case');\nmy.check.only('x');",
+        "import { test as check } from 'vitest';\ncheck('case', () => {});\ncheck.skip('x');",
+        "const { test: check } = require('./helpers');\ncheck.only('case', () => {});",
+        "const nt = require('node:fs');\nnt.only('case');\nnt.it.only('case');",
+        "import { it as spec } from /*a*/ './helpers'; /*b*/ 'vitest';\nspec.only('x');",
+        "import { it as spec } from // 'vitest'\n'./helpers';\nspec.only('x');",
+        "const { test: check } = require('vitest' + '/config');\ncheck.only('x');",
+    ],
+)
+def test_focus_ignores_unrelated_only_calls(source: str) -> None:
+    from shadow_stack.vacuity import check_test_file_vacuity
+
+    assert check_test_file_vacuity("widget.test.ts", source) == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["widget.test.ts", "app.spec.js", "ui.test.tsx", "cli.spec.mjs", "legacy.test.cjs"],
+)
+def test_repository_root_test_files_are_scanned(tmp_path: Path, name: str) -> None:
+    (tmp_path / name).write_text(
+        "import { test as check } from 'vitest';\ntest.only('a', () => {});\ncheck.only('b');\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "notes.test.md").write_text("test.only('prose')\n", encoding="utf-8")
+    findings = run_vacuity_check(tmp_path, VacuityConfig())
+    assert [(f.path, f.line, f.rule) for f in findings] == [
+        (name, 2, "js-test-only"),
+        (name, 3, "js-test-only"),
+    ]
+
+
+def test_generated_vacuity_gate_tracks_root_test_files(tmp_path: Path) -> None:
+    init_repo(tmp_path, lang="node-ts")
+    (tmp_path / "widget.test.ts").write_text("test.only('a', () => {});\n", encoding="utf-8")
+    gate = load_config(tmp_path).gates["vacuity"]
+    assert "widget.test.ts" in expand_input_globs(tmp_path, gate.inputs)
+
+
+@pytest.mark.skipif(not shutil.which("bun"), reason="requires a TypeScript runtime")
+@pytest.mark.parametrize("generated", [False, True])
+def test_replay_bigint_precision(tmp_path: Path, generated: bool) -> None:
+    from shadow_stack.scaffold import TS_ITF_HELPER_TEMPLATE
+
+    helper = tmp_path / "itf.ts"
+    if generated:
+        helper.write_text(TS_ITF_HELPER_TEMPLATE, encoding="utf-8")
+    else:
+        shutil.copy(
+            Path(__file__).resolve().parents[1] / "examples/ts-replay-adapter/itf.ts", helper
+        )
+    script = """import assert from "node:assert/strict";
+import {decodeItfBigInt as decode} from "./itf.ts";
+assert.throws(() => decode(Number.MAX_SAFE_INTEGER + 1), /#bigint/);
+assert.equal(decode(Number.MAX_SAFE_INTEGER), 9007199254740991n);
+assert.equal(decode({"#bigint": "9007199254740993"}), 9007199254740993n);
+"""
+    subprocess.run(["bun", "-e", script], cwd=tmp_path, check=True)

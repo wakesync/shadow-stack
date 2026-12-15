@@ -47,7 +47,16 @@ def _git_diff_text(root: Path) -> str:
 
 def _cmd_init(args: argparse.Namespace) -> int:
     root = Path(args.dir).resolve()
-    lang, created = init_repo(root, lang=args.lang, force=args.force)
+    try:
+        lang, created = init_repo(
+            root,
+            lang=args.lang,
+            force=args.force,
+            with_replay=args.with_replay,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"init error: {exc}", file=sys.stderr)
+        return 1
     print(f"shadow-stack init: language={lang}, files_written={len(created)}")
     for path in created:
         try:
@@ -289,7 +298,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--lang",
         default="auto",
-        choices=["auto", "python", "ts", "go", "rust", "solidity", "generic"],
+        choices=[
+            "auto",
+            "python",
+            "node-ts",
+            "bun",
+            "ts",
+            "go",
+            "rust",
+            "solidity",
+            "c",
+            "zephyr",
+            "generic",
+        ],
+    )
+    p_init.add_argument(
+        "--with-replay",
+        default="none",
+        choices=["none", "ts", "bun", "python"],
+        help="Scaffold a starter Quint ITF trace replay adapter pack",
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config/playbooks")
     p_init.set_defaults(func=_cmd_init)
