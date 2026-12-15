@@ -744,9 +744,137 @@ REPORTED: list[tuple[str, str, tuple[str, ...], Hits]] = [
         (),
         [],
     ),
+    # Round 10: nesting too deep to read, state labels (`K@L()`) and a `match`
+    # after other statements.
+    (
+        "r10 nesting too deep to read in a brace after a header",
+        "lemma L() ensures false decreases K(); {" + "(" * 250 + "1" + ")" * 250 + "}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 labeled call before a display",
+        "function F(): int ensures false decreases K@L(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 labeled call before a display in a lemma",
+        "lemma L() ensures false decreases K@L(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 labeled call on a receiver before a display",
+        "function F(): int ensures false decreases a.K@L(x); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 generic labeled call before a display",
+        "function F(): int ensures false decreases K<int>@L(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 call on a labeled old before a display",
+        "function F(): int ensures false decreases old@L(x).K(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 call on a labeled fresh before a display",
+        "predicate P() ensures false requires fresh@L(x).K(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 call on a labeled unchanged before a display",
+        "predicate P() ensures false requires unchanged@L(x).K(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 labeled call without a body",
+        "twostate lemma L()\n  ensures false\n  decreases K@L()\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 labeled call as a loop invariant before a block",
+        "method M() {\n  while x > 0\n    invariant K@L(); { }\n}\n",
+        (),
+        [("dafny-bodyless-loop", 2)],
+    ),
+    (
+        "r10 expression before a match of blocks",
+        "lemma L(b: bool) ensures false { 1; match b { case true => {} case false => {} } }",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 match with an arm value after a statement",
+        "lemma L(b: bool) ensures false { assert true; match b { case true => {1} case false => {} } }",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r10 false positive: labeled call as the start value of a for loop",
+        "twostate lemma K() {}\nlemma Test(n: nat) { label L: assert true; for i := K@L(); n to n {} }",
+        (),
+        [],
+    ),
+    (
+        "r10 false positive: match after a statement",
+        "lemma L(b: bool) { assert true; match b { case true => {} case false => {} } }",
+        (),
+        [],
+    ),
+    (
+        "r10 false positive: match after a variable",
+        "lemma L(b: bool) { var x := b; match x { case true => {} case false => {} } }",
+        (),
+        [],
+    ),
+    (
+        "r10 false positive: match after a label",
+        "lemma L(b: bool) { label A: match b { case true => {} case false => {} } }",
+        (),
+        [],
+    ),
+    (
+        "r10 false positive: match after an if statement",
+        "lemma L(b: bool) { if b {} match b { case true => {} case false => {} } }",
+        (),
+        [],
+    ),
+    (
+        "r10 false positive: match followed by more statements",
+        "lemma L(b: bool) { match b { case true => {} case false => {} } assert true; }",
+        (),
+        [],
+    ),
+    (
+        "r10 false positive: match after a call and an update",
+        "lemma L(b: bool) { K(); x := 1; match b { case true => {} case false => {} } }",
+        (),
+        [],
+    ),
+    (
+        "r10 false positive: labeled built-in operands",
+        "twostate lemma T(c: C) ensures old@L(c.x) == 1 && unchanged@L(c) && fresh@L(c) {}",
+        (),
+        [],
+    ),
+    (
+        "r10 false positive: labeled call ends a clause before a body",
+        "twostate lemma T() ensures K@L(); { K(); }",
+        (),
+        [],
+    ),
 ]
 # The number of entries when the lock was last extended. It never decreases.
-REPORTED_MINIMUM = 110
+REPORTED_MINIMUM = 131
 
 # Pinned sources that a review decided are valid Dafny with a real body, with
 # the decision. Append only. Every source here must be clean.
@@ -840,6 +968,82 @@ def test_receiver_sweep_only_grows() -> None:
     assert cases >= RECEIVER_SWEEP_MINIMUM
 
 
+# Round 10: a state label does not change what a call is. `K@L()` is a call on
+# every receiver, and `old@L(x)`, `fresh@L(x)` and `unchanged@L(x)` are
+# operands. Every call below goes through the whole receiver sweep above: all
+# headers, all clauses and all expression blocks. Append only.
+LABELED_CALLS = [
+    "K@L()",
+    "K@L(x, 1)",
+    "a.K@L(x)",
+    "this.K@L()",
+    "c.f.g.K@L()",
+    "a[0].K@L()",
+    "(e).K@L()",
+    "F(x).K@L()",
+    "d.(i := 1).K@L()",
+    "K<int>@L()",
+    "a.K<int, bool>@L(x)",
+    "K@L(x)(y)",
+    "K@L().G()",
+    "F@L(x).K@M()",
+    "old@L(x).K()",
+    "fresh@L(x).K()",
+    "unchanged@L(x).K()",
+    "old@L(x).K@M()",
+    "K@0()",
+]
+LABELED_SWEEP_MINIMUM = 19 * 7 * 7 * 5
+
+
+@pytest.mark.parametrize(("signature", "line", "close", "statements"), RECEIVER_HEADERS)
+@pytest.mark.parametrize("call", LABELED_CALLS)
+def test_expression_block_after_any_labeled_call_is_not_a_body(
+    signature: str, line: int, close: str, statements: bool, call: str
+) -> None:
+    test_expression_block_after_any_call_is_not_a_body(signature, line, close, statements, call)
+    # The label changes nothing: the same header without it reads the same.
+    plain = call.replace("@L", "").replace("@M", "").replace("@0", "")
+    for block in [*EXPRESSION_BLOCKS, "{ }", "{ K(); }", ""]:
+        for clause in ["decreases", "requires", "ensures"]:
+            for end in [";", ""]:
+                labeled = f"{signature}\n  ensures false\n  {clause} {call}{end} {block}{close}\n"
+                assert scan(labeled) == scan(labeled.replace(call, plain)), labeled
+
+
+# Loop and `forall` statement positions, with the finding when the body is missing.
+LABELED_STATEMENTS = [
+    ("while @ == 1", "dafny-bodyless-loop"),
+    ("while x > 0\n    invariant @ == 1", "dafny-bodyless-loop"),
+    ("while x > 0\n    decreases @", "dafny-bodyless-loop"),
+    ("for i := @ to 3", "dafny-bodyless-loop"),
+    ("for i := 0 to @", "dafny-bodyless-loop"),
+    ("for i := @; 0 to 3", "dafny-bodyless-loop"),
+    ("for i := 0 to @; 3", "dafny-bodyless-loop"),
+    ("while @; x > 0", "dafny-bodyless-loop"),
+    ("forall i: int | @ == i\n    ensures false", "dafny-bodyless-forall"),
+    ("forall i: int\n    ensures @ == i", "dafny-bodyless-forall"),
+]
+
+
+@pytest.mark.parametrize(("header", "rule"), LABELED_STATEMENTS)
+@pytest.mark.parametrize("call", LABELED_CALLS)
+def test_labeled_call_in_every_statement_header(header: str, rule: str, call: str) -> None:
+    head = f"method M() {{\n  {header.replace('@', call)}"
+    assert missing_bodies(f"{head}\n  {{ K(); }}\n}}\n") == [], head
+    assert missing_bodies(f"{head} {{ }}\n  K();\n}}\n") == [], head
+    assert missing_bodies(f"{head}\n}}\n") == [(rule, 2)], head
+    assert missing_bodies(f"{head}\n  K();\n}}\n") == [(rule, 2)], head
+    for block in EXPRESSION_BLOCKS:
+        assert missing_bodies(f"{head} {block}\n}}\n") == [(rule, 2)], (head, block)
+
+
+def test_labeled_sweep_only_grows() -> None:
+    cases = len(LABELED_CALLS) * len(RECEIVER_HEADERS) * len(EXPRESSION_BLOCKS) * 5
+    assert cases >= LABELED_SWEEP_MINIMUM
+    assert len(LABELED_STATEMENTS) >= 10
+
+
 def test_reviewed_valid_is_not_a_loophole() -> None:
     # Moving an entry here is a review decision, so the list cannot grow
     # without this bound being raised in the same reviewed change.
@@ -887,6 +1091,10 @@ def test_reported_lock_only_grows() -> None:
     latest = [entry[3] for entry in REPORTED if entry[0].startswith("r9")]
     assert sum(any(rule.startswith("dafny-bodyless") for rule, _ in hits) for hits in latest) >= 20
     assert sum(not hits for hits in latest) >= 11
+    # Round 10 holds its bypasses and its false positives.
+    newest = [entry[3] for entry in REPORTED if entry[0].startswith("r10")]
+    assert sum(any(rule.startswith("dafny-bodyless") for rule, _ in hits) for hits in newest) >= 12
+    assert sum(not hits for hits in newest) >= 9
 
 
 # Frozen copy of the corpus. Every source built from these lists by the
@@ -1906,10 +2114,72 @@ LATER_NEGATIVES: list[tuple[str, tuple[str, ...], Hits]] = [
         (),
         [("dafny-bodyless-proof", 1)],
     ),
+    # Round 10.
+    (
+        "lemma L() ensures false decreases K(); {" + "(" * 250 + "1" + ")" * 250 + "}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "function F(): int ensures false decreases K@L(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "lemma L() ensures false decreases K@L(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "function F(): int ensures false decreases a.K@L(x); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "function F(): int ensures false decreases K<int>@L(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "function F(): int ensures false decreases old@L(x).K(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "predicate P() ensures false requires fresh@L(x).K(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "predicate P() ensures false requires unchanged@L(x).K(); {1}",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "twostate lemma L()\n  ensures false\n  decreases K@L()\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "method M() {\n  while x > 0\n    invariant K@L(); { }\n}\n",
+        (),
+        [("dafny-bodyless-loop", 2)],
+    ),
+    (
+        "lemma L(b: bool) ensures false { 1; match b { case true => {} case false => {} } }",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "lemma L(b: bool) ensures false { assert true; match b { case true => {1} case false => {} } }",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
 ]
 # The number of later entries when the lock was last extended. It never decreases.
 # One round 7 entry moved to REVIEWED_VALID in round 9, when 20 were added.
-LATER_NEGATIVES_MINIMUM = 41
+# Round 10 added 12.
+LATER_NEGATIVES_MINIMUM = 53
 
 
 def _digest(cases: list[Case]) -> str:

@@ -279,6 +279,20 @@ def test_deep_nesting_is_a_parse_error_or_parses() -> None:
         assert "nested" in str(error)
 
 
+@pytest.mark.parametrize(
+    ("source", "tail"),
+    [
+        ("K@L() ensures", "ensures"),
+        ("a.K@L(x) == old@L(y) {", "{"),
+        ("K<int>@L(x) + 1 ensures", "ensures"),
+        ("unchanged@L(c) && fresh@L(c) decreases", "decreases"),
+        ("F<int, bool>@L(x).g {", "{"),
+    ],
+)
+def test_state_labels_end_with_their_call(source: str, tail: str) -> None:
+    assert rest(source) == tail
+
+
 def test_start_index_and_attribute_free_streams() -> None:
     tokens = lex("ensures old(x) == y invariant z")
     assert parse_expression(tokens, 1) == 7
@@ -311,6 +325,15 @@ def test_start_index_and_attribute_free_streams() -> None:
         ("old(x);", False),
         ("fresh(x);", False),
         ("unchanged(x);", False),
+        ("K@L();", True),
+        ("a.K@L(x);", True),
+        ("K<int>@L();", True),
+        ("old@L(x);", False),
+        ("fresh@L(x);", False),
+        ("unchanged@L(x);", False),
+        ("old@L(x).K();", True),
+        ("old@L(x).K@M();", True),
+        ("K@L().f;", False),
         (
             "F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(x))))))))))))))))))))))))))))));",
             True,

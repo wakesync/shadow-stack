@@ -1,6 +1,7 @@
 """Dafny policy corpus with exact, source-located diagnostics."""
 
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1620,4 +1621,270 @@ def test_deprecated_semicolons_in_old_style_headers_are_clean(source: str) -> No
     ],
 )
 def test_deprecated_semicolon_limits(source: str, expected: list[tuple[str, int]]) -> None:
+    assert findings(source) == expected
+
+
+def bodyless(text: str) -> list[tuple[str, int]]:
+    return [hit for hit in findings(text) if hit[0].startswith("dafny-bodyless")]
+
+
+# Nesting depths: read in full, read with the raised frame limit, and too deep.
+DEPTHS = [50, 200, 1000, 5000]
+# Header up to the nesting (`NEST`), the finding, and what closes the enclosing block.
+NESTED_HEADERS = [
+    ("lemma L()\n  ensures false\n  decreases NEST", "dafny-bodyless-proof", 1, ""),
+    ("lemma L()\n  ensures false\n  requires NEST == 1", "dafny-bodyless-proof", 1, ""),
+    ("lemma L()\n  ensures K(NEST)", "dafny-bodyless-proof", 1, ""),
+    ("lemma L()\n  ensures false\n  decreases K(NEST);", "dafny-bodyless-proof", 1, ""),
+    ("twostate lemma L()\n  ensures K@L(NEST)", "dafny-bodyless-proof", 1, ""),
+    ("ghost method M()\n  modifies NEST", "dafny-bodyless-proof", 1, ""),
+    ("class C {\n  constructor ()\n    ensures NEST == 1", "dafny-bodyless-proof", 2, "\n}"),
+    ("method M() {\n  while NEST == 1", "dafny-bodyless-loop", 2, "\n}"),
+    ("method M() {\n  while x > 0\n    invariant NEST == 1", "dafny-bodyless-loop", 2, "\n}"),
+    ("method M() {\n  for i := NEST to 3", "dafny-bodyless-loop", 2, "\n}"),
+    ("method M() {\n  for i := 0 to NEST", "dafny-bodyless-loop", 2, "\n}"),
+    (
+        "lemma L() {\n  forall i: int | NEST == i\n    ensures false",
+        "dafny-bodyless-forall",
+        2,
+        "\n}",
+    ),
+    ("lemma L() {\n  forall i: int\n    ensures NEST == i", "dafny-bodyless-forall", 2, "\n}"),
+]
+
+
+@pytest.mark.parametrize("depth", DEPTHS)
+@pytest.mark.parametrize(("opening", "closing"), ["()", "[]", "{}"])
+def test_deep_nesting_fails_closed(depth: int, opening: str, closing: str) -> None:
+    limit = sys.getrecursionlimit()
+    nest = opening * depth + "1" + closing * depth
+    for header, rule, line, close in NESTED_HEADERS:
+        head = header.replace("NEST", nest)
+        # Without a body, and with an expression in braces, it is always reported.
+        assert (rule, line) in bodyless(f"{head}{close}\n"), (depth, header)
+        assert (rule, line) in bodyless(f"{head} {{1}}{close}\n"), (depth, header)
+        assert (rule, line) in bodyless(f"{head} {{{nest}}}{close}\n"), (depth, header)
+        with_body = bodyless(f"{head}\n{{ K(); }}{close}\n")
+        if depth <= 200:
+            assert with_body == [], (depth, header)
+        elif depth >= 5000:
+            # Too deep to read: reported although a body follows.
+            assert (rule, line) in with_body, (depth, header)
+    # In a body. A brace that holds only the nesting is an expression.
+    for prefix in ["lemma L() ensures false", "lemma L() ensures false decreases K();"]:
+        assert bodyless(f"{prefix} {{{nest}}}") == [("dafny-bodyless-proof", 1)], depth
+        statement = bodyless(f"{prefix} {{ x := {nest}; }}")
+        if depth <= 200:
+            assert statement == [], depth
+        elif depth >= 5000:
+            assert statement == [("dafny-bodyless-proof", 1)], depth
+    loop = f"method M() {{\n  while x > 0 {{{nest}}}\n}}\n"
+    assert ("dafny-bodyless-loop", 2) in bodyless(loop), depth
+    quantified = f"lemma L() {{\n  forall i: int ensures false {{{nest}}}\n}}\n"
+    assert ("dafny-bodyless-forall", 2) in bodyless(quantified), depth
+    # Unbalanced nesting and nesting in an attribute are never a way out.
+    assert bodyless(f"lemma L() ensures false {opening * depth}") == [("dafny-bodyless-proof", 1)]
+    assert bodyless(f"@A({nest}) lemma L() ensures false") == [("dafny-bodyless-proof", 1)]
+    assert bodyless(f"lemma L() {{:a {nest}}} ensures false") == [("dafny-bodyless-proof", 1)]
+    assert sys.getrecursionlimit() == limit
+
+
+def test_reported_deep_nesting_reproduction() -> None:
+    source = "lemma L() ensures false decreases K(); {" + "(" * 250 + "1" + ")" * 250 + "}"
+    assert findings(source) == [("dafny-bodyless-proof", 1)]
+    assert not dafny_vacuity.statement_block("{" + "(" * 250 + "1" + ")" * 250 + "}")
+    for depth in DEPTHS:
+        block = "{" + "(" * depth + "1" + ")" * depth + "}"
+        assert not dafny_vacuity.statement_block(block), depth
+
+
+@pytest.mark.parametrize("statement", ["assert a; ", "var x := 1; ", "reveal P(); ", "K(); "])
+def test_long_bodies_are_read(statement: str) -> None:
+    # A long proof is one long chain for the parser and must not be unreadable.
+    for count in [100, 1000, 3000]:
+        head = "lemma L() ensures false decreases K(); {" + statement * count
+        assert bodyless(head + "}") == [], count
+        assert bodyless(head + "if c { K(); } }") == [], count
+        assert bodyless(head + "match b { case true => {} case false => {} } }") == [], count
+        assert bodyless(head + "x }") == [("dafny-bodyless-proof", 1)], count
+
+
+MATCH_OF_BLOCKS = "match b { case true => {} case false => {} }"
+# What may precede a `match` statement in a body.
+BEFORE_MATCH = [
+    "",
+    "assert true;",
+    "assert P(b) by { K(); }",
+    "assume {:axiom} true;",
+    "expect true;",
+    "reveal P();",
+    "calc { 1; == { K(); } 1; }",
+    "var x := b;",
+    "ghost var x := b;",
+    "var x :| P(x);",
+    "var x := 1; var y := 2;",
+    "var s := {1};",
+    "var s := {}; assert s == {};",
+    "x := {1, 2};",
+    "assert P(b) by { K(); } assert s == {};",
+    "assert {:focus} P(b) by { K(); }",
+    "calc { 1; } calc { 2; }",
+    "K({1});",
+    "K();",
+    "a.K(x);",
+    "K@L();",
+    "x := 1;",
+    "x := K();",
+    "x, y := 1, 2;",
+    "a[0] := 1;",
+    "this.f := 1;",
+    "x :| P(x);",
+    "label A:",
+    "label A: assert true; label B:",
+    "if b {}",
+    "if b { K(); } else { }",
+    "while x > 0 { x := x - 1; }",
+    "forall z | P(z) ensures Q(z) { K(); }",
+    "{ K(); }",
+    "{ }",
+    f"{MATCH_OF_BLOCKS}",
+    "return;",
+    "assert true; K(); var x := 1; x := 2; if b {}",
+]
+AFTER_MATCH = ["", "assert true;", "K();", "x := 1;", "if b {}", "{ }", "return;", MATCH_OF_BLOCKS]
+MATCH_FORMS = [
+    MATCH_OF_BLOCKS,
+    "match b case true => {} case false => {}",
+    "match b { case true => { K(); } case false => }",
+    "match (a, b) { case (x, y) => {} }",
+    "match b { case true => { assert true; match b { case _ => {} } } case false => {} }",
+]
+
+
+@pytest.mark.parametrize("before", BEFORE_MATCH)
+def test_match_statement_at_any_statement_start(before: str) -> None:
+    for match in MATCH_FORMS:
+        for after in AFTER_MATCH:
+            if after and "{" not in match.split("case")[0] and match.startswith("match b case"):
+                continue  # Without braces the last arm takes what follows.
+            body = f"{{ {before} {match} {after} }}"
+            assert dafny_vacuity.statement_block(body), body
+            for header, _rule, _line, close in BLOCK_HEADERS:
+                assert bodyless(f"{header}{body}\n{close}") == [], (header, body)
+
+
+# What is no statement, so that a block that continues with a `match` of empty
+# blocks stays an expression in braces.
+NOT_STATEMENTS = [
+    "1;",
+    "x;",
+    "(K());",
+    "!K();",
+    "a + b;",
+    "if c then {} else K();",
+    "forall z :: K();",
+    "x == var y := 1;",
+    "-x := 1;",
+    "set z | P(z);",
+    "old(x);",
+    "{1};",
+]
+
+
+@pytest.mark.parametrize("before", NOT_STATEMENTS)
+def test_expression_before_a_match_is_not_a_body(before: str) -> None:
+    for prefix in ["", "assert true; ", "K(); "]:
+        body = f"{{ {prefix}{before} {MATCH_OF_BLOCKS} }}"
+        assert not dafny_vacuity.statement_block(body), body
+        for header, rule, line, close in BLOCK_HEADERS:
+            assert (rule, line) in findings(f"{header}{body}\n{close}"), (header, body)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "{ assert true; match b { case true => {1} case false => {} } }",
+        "{ assert true; match b { case true => 1 case false => 2 } }",
+        "{ assert true; match b { case true => {} case false => {} } + 1 }",
+        "{ assert true; match b { case true => {} case false => {} }, 1 }",
+        "{ assert true; { } }",
+        "{ K(); match b { case true => K(); match b { case true => {} } case false => {} } }",
+        "{ var x := match b { case true => {} case false => {} }; x }",
+        "{ (match b { case true => {} case false => {} }) }",
+        "{ x + match b { case true => {} case false => {} } }",
+        "{ if c then 1 else match b { case true => {} case false => {} } }",
+    ],
+)
+def test_match_that_is_no_statement_is_not_a_body(body: str) -> None:
+    assert not dafny_vacuity.statement_block(body), body
+    for header, rule, line, close in BLOCK_HEADERS:
+        assert (rule, line) in findings(f"{header}{body}\n{close}"), (header, body)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        # A state label directly after a name is part of the call.
+        ("function F(): int ensures false decreases K@L(); {1}", [("dafny-bodyless-proof", 1)]),
+        ("function F(): int ensures false decreases K(); {1}", [("dafny-bodyless-proof", 1)]),
+        (
+            "twostate lemma K() {}\n"
+            "lemma Test(n: nat) { label L: assert true; for i := K@L(); n to n {} }",
+            [],
+        ),
+        ("twostate lemma T(c: C) ensures old@L(c.x) == 1 {}", []),
+        ("twostate lemma T(c: C) ensures unchanged@L(c) && fresh@L(c) {}", []),
+        ("twostate lemma T(c: C) ensures old @L(c.x) == 1 {}", []),
+        ("twostate lemma T(c: C) ensures c.F@L(1) == K<int>@L(2) {}", []),
+        (
+            "twostate lemma T(c: C) ensures K@L() {}\nlemma G() ensures false",
+            [("dafny-bodyless-proof", 2)],
+        ),
+        ("twostate lemma T(c: C) ensures K@L()\nlemma G() {}", [("dafny-bodyless-proof", 1)]),
+        ("twostate lemma T(c: C) ensures K@L(); {1}", [("dafny-bodyless-proof", 1)]),
+        ("twostate lemma T(c: C) ensures old@L(x); {1}", [("dafny-bodyless-proof", 1)]),
+        ("twostate lemma T(c: C) ensures K@L(); { K@L(); }", []),
+        # The name after a label is still checked as an attribute name.
+        ("lemma A() ensures K@Axiom() {}", [("dafny-axiom", 1)]),
+        ("lemma A() ensures K@Verify(false) {}", [("dafny-verify-false", 1)]),
+        ("lemma A() ensures K@L(assume false; true) {}", [("dafny-assume-false", 1)]),
+        # An `@` after whitespace, a bracket or a literal starts an attribute.
+        (
+            "lemma A() ensures P(x)\n@Axiom lemma B() ensures false {}",
+            [("dafny-bodyless-proof", 1), ("dafny-axiom", 2)],
+        ),
+        (
+            "lemma A() ensures x\n@Verify(false) lemma B() ensures false {}",
+            [("dafny-bodyless-proof", 1), ("dafny-verify-false", 2)],
+        ),
+        (
+            "lemma A() ensures P(x) @Axiom lemma B() ensures false",
+            [("dafny-axiom", 1), ("dafny-bodyless-proof", 1), ("dafny-bodyless-proof", 1)],
+        ),
+        (
+            "lemma A() ensures x @Verify(false) lemma B() ensures false",
+            [("dafny-verify-false", 1), ("dafny-bodyless-proof", 1), ("dafny-bodyless-proof", 1)],
+        ),
+        (
+            "lemma A() ensures P(x)@Axiom lemma B() ensures false",
+            [("dafny-axiom", 1), ("dafny-bodyless-proof", 1), ("dafny-bodyless-proof", 1)],
+        ),
+        (
+            "lemma A() ensures 1@Verify(false) lemma B() ensures false",
+            [("dafny-verify-false", 1), ("dafny-bodyless-proof", 1), ("dafny-bodyless-proof", 1)],
+        ),
+        ("lemma A() {}\n@Verify(false) lemma L() {}", [("dafny-verify-false", 2)]),
+        ("@Axiom lemma L() ensures false", [("dafny-axiom", 1), ("dafny-bodyless-proof", 1)]),
+        # Without arguments it is no state label, and a keyword takes none.
+        (
+            "lemma A() ensures x@Axiom lemma B() ensures false",
+            [("dafny-axiom", 1), ("dafny-bodyless-proof", 1), ("dafny-bodyless-proof", 1)],
+        ),
+        (
+            "lemma A() ensures true@L(x) lemma B() ensures false",
+            [("dafny-bodyless-proof", 1), ("dafny-ensures-true", 1), ("dafny-bodyless-proof", 1)],
+        ),
+    ],
+)
+def test_state_labels_and_attributes(source: str, expected: list[tuple[str, int]]) -> None:
     assert findings(source) == expected

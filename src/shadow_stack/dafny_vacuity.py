@@ -24,7 +24,8 @@ obligation.
 Intentional fail-closed choices where token-level analysis is ambiguous:
 
 * Explicit type arguments in an expression are recognized only where ``(``,
-  ``.``, ``)``, ``]``, ``,``, ``;``, ``==`` or ``!=`` follows the ``>``.
+  ``.``, ``)``, ``]``, ``,``, ``;``, ``==``, ``!=`` or the ``@`` of a state
+  label follows the ``>``.
   ``F<T> {`` is read as two comparisons, so the brace is an expression.
   Parenthesize explicit type applications that end a clause.
 * In comma-separated clauses (``decreases``, ``reads``, ``modifies``) the form
@@ -48,8 +49,18 @@ Intentional fail-closed choices where token-level analysis is ambiguous:
   read as a display are bodies. Stricter than the grammar: a block that holds
   nothing but empty blocks (``{ { } }``, ``{ K(); { } }``) also reads as a
   display of empty sets and is reported. A ``match`` whose arms are all empty
-  or blocks of statements is accepted as a statement. The body of a function
-  or predicate is an expression and is not checked this way.
+  or blocks of statements is accepted as a statement, also after other
+  statements in the block. The body of a function or predicate is an
+  expression and is not checked this way.
+* Nesting that is too deep to read (thousands of nested brackets) is a parse
+  failure like any other, in a header and in a body: the declaration, loop or
+  ``forall`` statement is reported, also when a body of statements follows,
+  and so is every declaration whose body contains such nesting.
+* An ``@`` is a state label (``K@L()``, ``old@L(x)``) only directly after a
+  name or its type arguments, or after ``old``, ``fresh`` or ``unchanged``,
+  and only in front of arguments, as in the reference grammar. A labeled call
+  is a call. Any other ``@`` starts an attribute, and the name after a label
+  is still checked as an attribute name.
 * A ``;`` at the top level of a clause. Here the scanner FOLLOWS the reference
   grammar, which parses clause expressions without statement expressions at
   their top level: in a declaration clause the ``;`` is the deprecated
@@ -104,7 +115,9 @@ Words that Dafny reserves only in context (``least``, ``greatest``,
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+import sys
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
@@ -259,12 +272,47 @@ def _at(tokens: list[Token], i: int) -> str:
     return tokens[i].text if 0 <= i < len(tokens) else ""
 
 
+# Built-in operands that take a state label: `old@L(x)`.
+_LABELED_OPERANDS = {"old", "fresh", "unchanged"}
+
+
+def _is_state_label(tokens: list[Token], pairs: dict[int, int], i: int) -> bool:
+    """Whether the `@` at `i`, in front of a word, labels the state of a call.
+
+    The reference grammar reads `name@Label(args)` as a call in the state at
+    `Label` only if the `@` directly follows the name or its explicit type
+    arguments, with nothing in between, and `old`, `fresh` and `unchanged`
+    take a label wherever an `@` follows them. Arguments must follow the
+    label. Every other `@` starts an attribute: after whitespace, after `)`
+    or `]`, and at the start of a declaration.
+    """
+    if i == 0 or _at(tokens, i + 2) != "(" or i + 2 not in pairs:
+        return False
+    label = tokens[i + 1].text
+    if label in _NOT_TYPES and not label[0].isdigit():
+        return False  # A reserved word is no label.
+    previous = tokens[i - 1]
+    if previous.text in _LABELED_OPERANDS:
+        return True
+    if previous.offset < 0 or previous.offset + len(previous.text) != tokens[i].offset:
+        return False
+    if previous.kind == "word":
+        return _is_name(tokens, i - 1)
+    return previous.text == ">"
+
+
 def _attributes(tokens: list[Token], hits: list[tuple[int, Rule]]) -> list[Token]:
-    """Check attributes and remove them from the declaration/statement stream."""
+    """Check attributes and remove them from the declaration/statement stream.
+
+    A state label (`K@L()`, `old@L(x)`) is not an attribute and stays in the
+    stream with its arguments. Its name is still checked like an attribute
+    name, so that no reading of an `@` can hide an attribute.
+    """
     pairs = _pairs(tokens)
     code: list[Token] = []
     attribute_end = -1
     for i, t in enumerate(tokens):
+        label = False
         if t.text == "{" and _at(tokens, i + 1) == ":":
             name = _at(tokens, i + 2).lower()
             arg = i + 3
@@ -273,6 +321,9 @@ def _attributes(tokens: list[Token], hits: list[tuple[int, Rule]]) -> list[Token
             name = tokens[i + 1].text.lower()
             arg = i + 3
             end = pairs.get(i + 2) if _at(tokens, i + 2) == "(" else i + 1
+            label = i > attribute_end and _is_state_label(tokens, pairs, i)
+            if label:
+                code.append(t)
         else:
             if i > attribute_end:
                 code.append(t)
@@ -291,7 +342,8 @@ def _attributes(tokens: list[Token], hits: list[tuple[int, Rule]]) -> list[Token
             rule = Rule.VERIFY_FALSE if name == "verify" else Rule.TERMINATION_FALSE
         if rule:
             hits.append((t.line, rule))
-        attribute_end = max(attribute_end, end)
+        if not label:
+            attribute_end = max(attribute_end, end)
     return code
 
 
@@ -385,13 +437,16 @@ _OPERATORS = (
 )
 
 
+_OPERATOR_STARTS = frozenset(operator[0] for operator in _OPERATORS)
+
+
 def _operators(tokens: list[Token]) -> list[Token]:
     """Join multi-character operators so `<`, `>`, `:` and `|` stay unambiguous."""
     merged: list[Token] = []
     i = 0
     while i < len(tokens):
         t = tokens[i]
-        if t.kind == "symbol":
+        if t.kind == "symbol" and t.text in _OPERATOR_STARTS:
             for operator in _OPERATORS:
                 part = tokens[i : i + len(operator)]
                 if len(part) == len(operator) and all(
@@ -707,18 +762,76 @@ def _statement_block(parser: _expr.Parser, i: int) -> bool:
 
     One form reads both ways and is a statement here: a `match` whose arms
     are all empty or blocks of statements (`match d { case A => {} }`), the
-    usual shape of a proof by cases. Deliberately strict: any other block
-    that holds nothing but empty blocks (`{ { } }`, `{ K(); { } }`) also reads
-    as a display of empty sets and is not accepted as a body.
+    usual shape of a proof by cases. It is recognized wherever a statement
+    can start in the block, so also after other statements
+    (`assert P; match d { case A => {} }`). Deliberately strict: any other
+    block that holds nothing but empty blocks (`{ { } }`, `{ K(); { } }`) also
+    reads as a display of empty sets and is not accepted as a body.
+
+    Fails closed: a block that is nested too deeply to be read is not
+    accepted as a body, whatever it holds.
     """
     end = parser.close(i)
     if end == i + 1 or (_at(parser.tokens, i + 1) == "..." and end == i + 2):
         return True
     try:
-        parser.group(i)
-    except (_expr.ParseError, RecursionError):
-        return True
-    return _match_of_blocks(parser, i + 1, end)
+        try:
+            parser.group(i)
+        except _expr.ParseError:
+            return True
+        return _ends_in_match_of_blocks(parser, i + 1, end)
+    except RecursionError:
+        # Nothing was learned about the block, so it is not known to be a body.
+        return False
+
+
+# Keywords that start a statement which is also read inside an expression.
+_STATEMENT_KEYWORDS = _STATEMENT_EXPRESSIONS | {"calc", "var", "ghost", "match"}
+_BINDING_OPERATORS = {":=", ":|", ":-"}
+
+
+def _ends_in_match_of_blocks(parser: _expr.Parser, i: int, end: int) -> bool:
+    """Whether a `match` with no arm value starts a statement and ends the block.
+
+    The block from `i` to `end` has been read as an expression. A statement
+    starts at its first token, after every `;` at its top level and after the
+    block that ends an `assert ... by` or a `calc`. Everything in front of the
+    `match` must be a statement as well: one that starts with a statement
+    keyword, a call, or an update whose left-hand sides are plain names,
+    fields and elements. An expression that is no statement (`1;`, `x;`,
+    `if c then a else K();`, `x == var y := 1;`) leaves the block an
+    expression in braces.
+    """
+    tokens, pairs = parser.tokens, parser.pairs
+    start = i
+    binding = False
+    plain = True
+    while i < end:
+        word = tokens[i].text
+        if i == start and word == "match" and _match_of_blocks(parser, i, end):
+            return True
+        binding |= plain and word in _BINDING_OPERATORS
+        plain &= binding or word in {".", ",", "(", "["} or parser.is_identifier(i)
+        closed = ""
+        if word in _CLOSE and i in pairs:
+            attribute = word == "{" and _at(tokens, i + 1) == ":"
+            i = pairs[i]
+            closed = "" if attribute else tokens[i].text
+        first = tokens[start].text
+        block = closed == "}" and first in {"assert", "calc"} and _at(tokens, i + 1) != ";"
+        if block or (word == ";" and not closed):
+            if not (
+                first in _STATEMENT_KEYWORDS
+                or first == ":-"
+                or (word == ";" and parser.is_call(start, i))
+                or (binding and parser.is_identifier(start))
+            ):
+                return False
+            start = i + 1
+            binding = False
+            plain = True
+        i += 1
+    return False
 
 
 def _match_of_blocks(parser: _expr.Parser, i: int, end: int) -> bool:
@@ -728,7 +841,7 @@ def _match_of_blocks(parser: _expr.Parser, i: int, end: int) -> bool:
         return False
     try:
         j = parser.expression(i + 1, _expr.Context())
-    except (_expr.ParseError, RecursionError):
+    except _expr.ParseError:
         return False
     if _at(tokens, j) == "{" and pairs.get(j) == end - 1:
         j, end = j + 1, end - 1
@@ -879,8 +992,32 @@ def statement_block(text: str) -> bool:
 _SCANNED = _PROOFS | {"forall", "while", "for", "trait", "module"}
 
 
+# Frames that the recursive-descent parser may use while one file is scanned.
+# A long run of statements (`assert a; assert b; ...`) is read as one chain of
+# statement expressions, a few frames each, so the interpreter default is too
+# low for long proofs. Beyond this bound a header or a block is unreadable and
+# is reported.
+_PARSER_FRAMES = 20_000
+
+
+@contextmanager
+def _parser_frames() -> Generator[None]:
+    """Give the parser room for long proofs, and restore the limit afterwards."""
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(limit, _PARSER_FRAMES))
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(limit)
+
+
 def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tuple[Rule, int]]:
     """Report policy violations in line order. Exceptions apply only to missing bodies."""
+    with _parser_frames():
+        return _scan(text, allowed_abstract_modules)
+
+
+def _scan(text: str, allowed_abstract_modules: tuple[str, ...]) -> list[tuple[Rule, int]]:
     hits: list[tuple[int, Rule]] = []
     raw = list(tokenize(text))
     if raw and raw[-1].kind == "malformed":

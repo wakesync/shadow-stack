@@ -231,12 +231,15 @@ The scanner is a token-level approximation of the Dafny reference grammar, not a
 - At the top level of a `requires`, `ensures`, `decreases`, `reads` or `modifies` clause of a declaration, a `;` is the deprecated clause terminator after any expression, also after a call. `method M() requires Valid(); modifies Repr; ensures Valid(); { }` is clean.
 - Inside an open construct (parentheses, an `if` arm, a `var`, a `match` arm) a `;` continues a statement expression such as `K(); e`.
 - The body of a lemma, method, constructor, iterator, loop or `forall` statement is a block of statements. A brace that holds an expression (`{1}`, `{x}`, `{1, 2}`, `{a + b}`, a comprehension) is never a body, so `decreases K(); {1}` is reported.
+- An `@` directly after a name or its type arguments, or after `old`, `fresh` or `unchanged`, and in front of arguments is a state label (`K@L()`, `old@L(x)`), and a labeled call is a call like any other. Every other `@` starts an attribute.
+- A `match` whose arms are all empty or blocks of statements is a statement wherever a statement can start in a body, also after other statements.
 
 It is deliberately stricter than the grammar in these points, which are all reported as missing bodies:
 
 - A block that holds nothing but empty blocks, such as `{ { } }`, also reads as a display and is not accepted as a body.
 - In a function or predicate, whose body is an expression, a `;` directly after a call in front of the body (`ensures Valid(); { 1 }`): drop the `;`.
 - In a loop clause, a `;` directly after a call in front of the body (`invariant Valid(); { }`), and in a `forall` statement clause any `;` in front of the body: drop the `;`.
+- Nesting too deep to read (thousands of nested brackets) in a header or a body: the declaration, loop or `forall` statement is reported even if a body follows.
 - An unparenthesized statement expression such as `K(); P(x)` at the end of a loop or `forall` statement clause: write `(K(); P(x))`.
 - A type test or conversion with several type arguments at the end of a comma-separated clause, as described above.
 

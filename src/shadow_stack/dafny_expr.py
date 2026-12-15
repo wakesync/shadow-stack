@@ -101,7 +101,7 @@ _COMPREHENSIONS = {"set", "iset", "map", "imap"}
 _DISPLAYS = _COMPREHENSIONS | {"multiset"}
 _CALC_OPERATORS = {"==", "!=", "<", ">", "<=", ">=", "<==>", "==>", "<=="}
 # What may follow the `>` of explicit type arguments in an expression.
-_AFTER_TYPE_ARGUMENTS = {"(", ".", ")", "]", ",", ";", "==", "!="}
+_AFTER_TYPE_ARGUMENTS = {"(", ".", ")", "]", ",", ";", "==", "!=", "@"}
 _LAMBDA_AFTER_PARAMETERS = {"=>", "requires", "reads"}
 _SEPARATORS = {"(": {",", ":="}, "[": {",", ":=", "..", ":"}, "{": {",", ":="}}
 # Reserved words that never start an operand. The words that do are handled
@@ -172,8 +172,11 @@ class Parser:
         `a[0].K()`, `(e).K()`, `F(x).K()`.
         """
         j = self.pairs.get(i, i) + 1 if self.at(i) in _CLOSE else i + 1
-        if self.at(i) in _BUILT_IN_OPERANDS and j in self.pairs:
-            j = self.pairs[j] + 1
+        if self.at(i) in _BUILT_IN_OPERANDS:
+            if self.at(j) == "@" and j + 1 < end and self.tokens[j + 1].kind == "word":
+                j += 2  # The state label of `old@L(x)`.
+            if j in self.pairs:
+                j = self.pairs[j] + 1
         arguments = False
         while j < end:
             word = self.at(j)
@@ -190,6 +193,8 @@ class Parser:
                 j = after
             elif word == "#" and j + 1 in self.pairs:
                 j = self.pairs[j + 1] + 1
+            elif word == "@" and j + 1 < end and self.tokens[j + 1].kind == "word":
+                j += 2  # The state label of a call: `K@L()`.
             else:
                 return False
         return arguments and j == end
