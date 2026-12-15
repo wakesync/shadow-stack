@@ -390,9 +390,162 @@ REPORTED: list[tuple[str, str, tuple[str, ...], Hits]] = [
         (),
         [],
     ),
+    # Round 7: strict fail-closed parsing for every declaration kind. A `ghost`
+    # in a signature is not the next declaration, and a display after a final
+    # statement expression is its value and not a body.
+    (
+        "r7 ghost parameter of a method",
+        "method M(ghost g: int, x: int)\n  requires if y :| y > x then true else true\n  ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 ghost parameter of a function",
+        "function F(ghost g: int): int\n  requires if y :| y > 0 then true else true\n  ensures F(g) == 0 && false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 ghost parameter of a constructor",
+        "class C {\n  constructor (ghost g: int)\n    requires var f := y requires y > 0 => y; f(1) == 1\n    ensures false\n}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "r7 ghost result with an unreadable clause",
+        "method M() returns (ghost r: int) requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 ghost result with an unreadable clause and a body",
+        "method M() returns (ghost r: int) requires if 1 == 1 then true ensures false { }\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 ghost parameter of a predicate with an unreadable clause",
+        "predicate P(ghost x: int) requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 ghost parameter of a predicate with an unreadable clause and a body",
+        "predicate P(ghost x: int) requires if 1 == 1 then true ensures false { true }\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 ghost parameter of an iterator with an unreadable clause",
+        "iterator I(ghost x: int) yields (y: int) requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 ghost yield parameter with an unreadable clause",
+        "iterator I(x: int) yields (ghost y: int) requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 ghost parameter of a function with an unreadable clause",
+        "function F(ghost x: int): int requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 ghost parameter of a constructor with an unreadable clause",
+        "class C {\n  constructor (ghost x: int) requires if 1 == 1 then true ensures false\n}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "r7 ghost parameter before a set comprehension under a let",
+        "method M(ghost x: int)\n  requires var s := set i: int | 0 <= i < 3; x in s\n  ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 display as the value of a final statement expression",
+        "lemma K() {}\nlemma L()\n  ensures false\n  decreases K(); {1}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "r7 display as the value of a final statement expression, then a declaration",
+        "lemma K() {}\nlemma L()\n  ensures false\n  decreases K(); {1}\nlemma N() {}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "r7 display after two final statement expressions",
+        "lemma K() {}\nlemma L()\n  ensures false\n  decreases K(); K(); {1}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "r7 display after a statement expression in a list clause",
+        "lemma K() {}\nfunction F(): int\n  ensures false\n  decreases 1, K(); {1}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "r7 display after a statement expression in a method clause",
+        "lemma K() {}\nmethod M()\n  ensures false\n  modifies K(); {}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "r7 strict policy: an if without else in a plain method",
+        "method M()\n  requires if 1 == 1 then K(); true\n{ }\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "r7 false positive: set comprehension without a term under a let",
+        "lemma L()\n  ensures var s := set i: int | 0 <= i < 3; s == {0,1,2}\n{}\n",
+        (),
+        [],
+    ),
+    (
+        "r7 false positive: untyped bound variables of a forall statement",
+        "lemma L() {\n  forall i, j ensures i + j == j + i {}\n}\n",
+        (),
+        [],
+    ),
+    (
+        "r7 false positive: binding guard in a lemma",
+        "lemma L()\n  ensures if y :| y > 0 then true else true\n{ }\n",
+        (),
+        [],
+    ),
+    (
+        "r7 false positive: binding guard in a function",
+        "function F(x: int): int\n  requires if z :| z > 0 then true else true\n  ensures F(x) == 1\n{ 1 }\n",
+        (),
+        [],
+    ),
+    (
+        "r7 false positive: single lambda parameter with requires",
+        "lemma L()\n  ensures var f := z requires z > 0 => z; f(1) == 1\n{ }\n",
+        (),
+        [],
+    ),
+    (
+        "r7 false positive: single lambda parameter with reads",
+        "lemma L()\n  ensures var f := z reads {} => z; f(1) == 1\n{ }\n",
+        (),
+        [],
+    ),
+    (
+        "r7 false positive: display value of a statement expression before a body",
+        "lemma K() {}\nlemma L()\n  ensures 1 == 1\n  decreases K(); {1}\n{}\n",
+        (),
+        [],
+    ),
 ]
 # The number of entries when the lock was last extended. It never decreases.
-REPORTED_MINIMUM = 53
+REPORTED_MINIMUM = 78
 
 
 @pytest.mark.parametrize(
@@ -424,7 +577,11 @@ def test_reported_lock_only_grows() -> None:
         hits = [entry[3] for entry in REPORTED if entry[0].startswith(prefix)]
         # Every round holds a bypass. Rounds with a false positive hold it too.
         assert any(hits)
-    assert sum(not entry[3] for entry in REPORTED) >= 18
+    assert sum(not entry[3] for entry in REPORTED) >= 25
+    # Round 7 holds its bypasses and its false positives.
+    later = [entry[3] for entry in REPORTED if entry[0].startswith("r7")]
+    assert sum(bool(hits) for hits in later) >= 18
+    assert sum(not hits for hits in later) >= 7
 
 
 # Frozen copy of the corpus. Every source built from these lists by the
@@ -1255,9 +1412,100 @@ LATER_NEGATIVES: list[tuple[str, tuple[str, ...], Hits]] = [
         (),
         [("dafny-bodyless-loop", 2)],
     ),
+    # Round 7 bypasses.
+    (
+        "method M(ghost g: int, x: int)\n  requires if y :| y > x then true else true\n  ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "function F(ghost g: int): int\n  requires if y :| y > 0 then true else true\n  ensures F(g) == 0 && false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "class C {\n  constructor (ghost g: int)\n    requires var f := y requires y > 0 => y; f(1) == 1\n    ensures false\n}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "method M() returns (ghost r: int) requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "method M() returns (ghost r: int) requires if 1 == 1 then true ensures false { }\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "predicate P(ghost x: int) requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "predicate P(ghost x: int) requires if 1 == 1 then true ensures false { true }\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "iterator I(ghost x: int) yields (y: int) requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "iterator I(x: int) yields (ghost y: int) requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "function F(ghost x: int): int requires if 1 == 1 then true ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "class C {\n  constructor (ghost x: int) requires if 1 == 1 then true ensures false\n}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "method M(ghost x: int)\n  requires var s := set i: int | 0 <= i < 3; x in s\n  ensures false\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
+    (
+        "lemma K() {}\nlemma L()\n  ensures false\n  decreases K(); {1}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "lemma K() {}\nlemma L()\n  ensures false\n  decreases K(); {1}\nlemma N() {}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "lemma K() {}\nlemma L()\n  ensures false\n  decreases K(); K(); {1}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "lemma K() {}\nfunction F(): int\n  ensures false\n  decreases 1, K(); {1}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "lemma K() {}\nmethod M()\n  ensures false\n  modifies K(); {}\n",
+        (),
+        [("dafny-bodyless-proof", 2)],
+    ),
+    (
+        "method M()\n  requires if 1 == 1 then K(); true\n{ }\n",
+        (),
+        [("dafny-bodyless-proof", 1)],
+    ),
 ]
 # The number of later entries when the lock was last extended. It never decreases.
-LATER_NEGATIVES_MINIMUM = 4
+LATER_NEGATIVES_MINIMUM = 22
 
 
 def _digest(cases: list[Case]) -> str:

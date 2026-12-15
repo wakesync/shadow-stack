@@ -957,7 +957,14 @@ def test_statement_expressions_in_loop_clauses(clause: str, expression: str) -> 
             "lemma L()\n  requires if 1 == 1 then K(); true\n  ensures false\n{ }\n",
             [("dafny-bodyless-proof", 1)],
         ),
-        ("method M()\n  requires if 1 == 1 then K(); true\n{ }\n", []),
+        # Strict fail-closed policy: an `if` expression without `else` is not
+        # well-formed Dafny, so the header is unreadable and is reported for
+        # every declaration kind. This entry was pinned as clean while a plain
+        # method was reported only if an `ensures` followed; it is now flagged.
+        (
+            "method M()\n  requires if 1 == 1 then K(); true\n{ }\n",
+            [("dafny-bodyless-proof", 1)],
+        ),
     ],
 )
 def test_statement_expression_limits(source: str, expected: list[tuple[str, int]]) -> None:

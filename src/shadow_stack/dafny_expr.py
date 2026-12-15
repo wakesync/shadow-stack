@@ -13,6 +13,9 @@ Three context flags mirror the flags of the reference grammar:
   inside brackets and in the condition and the ``then`` arm of an ``if``, where
   the end of the expression is delimited anyway, and is left to the caller at
   the top level.
+* ``terminated``: a ``;`` ends this expression, as it does for the value of a
+  ``var`` and the condition of an ``assert``. A range that ends such an
+  expression (``var s := set i | P(i); s``) therefore stops at the ``;``.
 * ``bar``: ``|`` is a bitwise operator. It is cleared inside a cardinality and
   in the range of a quantifier or comprehension, and set again inside brackets.
 * ``lam``: a lambda may start here. It is cleared in the ``requires`` and
@@ -49,6 +52,9 @@ class Context(NamedTuple):
     lam: bool = True
     # Read `e as T<A, B> {` as comparisons, as comma-separated clauses require.
     cautious: bool = False
+    # A `;` must end this expression (the value of a `var`, an `assert`, ...),
+    # so the range of a comprehension that ends it leaves that `;` alone.
+    terminated: bool = False
 
 
 _BRACKETED = Context(semi=True)
@@ -181,9 +187,11 @@ class Parser:
                 return i + 3
             return i + 1
         if word == "if":
-            j = self.expression(i + 1, ctx._replace(semi=True, lam=True))
+            guard = self.binding_guard(i + 1)
+            arm = ctx._replace(semi=True, lam=True, terminated=False)
+            j = self.expression(guard or i + 1, arm)
             j = self.expect(j, "then")
-            j = self.expression(j, ctx._replace(semi=True, lam=True))
+            j = self.expression(j, arm)
             return self.expression(self.expect(j, "else"), ctx)
         if word == "match":
             return self.match(i, ctx)
@@ -217,7 +225,29 @@ class Parser:
             self.fail(i, "expected an operand")
         if ctx.lam and self.at(i + 1) == "=>":
             return self.expression(i + 2, ctx)
+        if ctx.lam and self.at(i + 1) in _LAMBDA_AFTER_PARAMETERS:
+            try:
+                return self.lambda_tail(i + 1, ctx)
+            except ParseError:
+                pass  # A name followed by a header clause.
         return self.suffixes(i + 1)
+
+    def binding_guard(self, i: int) -> int | None:
+        """Return the index after the `x, y: T :|` of a binding guard at `i`, if any."""
+        while True:
+            if not self.is_identifier(i):
+                return None
+            i += 1
+            if self.at(i) == ":":
+                end = type_end(self.tokens, self.pairs, i + 1, False)
+                if end is None:
+                    return None
+                i = end
+            if self.at(i) != ",":
+                break
+            i += 1
+        i = self.attributes(i)
+        return i + 1 if self.at(i) == ":|" else None
 
     def symbol(self, i: int, ctx: Context) -> int:
         word = self.tokens[i].text
@@ -239,7 +269,7 @@ class Parser:
         if word == "`" and self.is_identifier(i + 1):
             return i + 2
         if word == ":-":
-            j = self.expression(i + 1, ctx._replace(semi=False))
+            j = self.expression(i + 1, ctx._replace(semi=False, terminated=True))
             return self.expression(self.expect(j, ";"), ctx)
         self.fail(i, "expected an operand")
 
@@ -347,15 +377,27 @@ class Parser:
                 j = self.close(j) + 1
             else:
                 self.fail(j, "expected ':='")
-        value = ctx._replace(semi=False, lam=True)
+        value = ctx._replace(semi=False, lam=True, terminated=True)
         j = self.expression(self.attributes(j + 1), value)
         while self.at(j) == ",":
             j = self.expression(j + 1, value)
         return self.expression(self.expect(j, ";"), ctx)
 
-    def domain(self, i: int, semi: bool = True) -> int:
-        """The bound variables and ranges of a quantifier, after its keyword."""
-        part = Context(semi=semi, bar=False)
+    def domain(
+        self,
+        i: int,
+        semi: bool = True,
+        follow: frozenset[str] = frozenset(),
+        terminated: bool = False,
+    ) -> int:
+        """The bound variables and ranges of a quantifier, after its keyword.
+
+        `semi` says whether a `;` continues a range. It does not where a `;`
+        must end the enclosing expression (`terminated`), as under a `var`.
+        `follow` lists what may come directly after a last bound variable that
+        has neither a type nor a range.
+        """
+        part = Context(semi=semi, bar=False, terminated=terminated)
         i = self.attributes(i)
         while True:
             if not self.is_identifier(i):
@@ -374,7 +416,7 @@ class Parser:
             if (
                 self.at(i) == ","
                 and self.is_identifier(i + 1)
-                and self.at(i + 2) in {":", "<", ",", "|", "::"}
+                and (self.at(i + 2) in {":", "<", ",", "|", "::"} or self.at(i + 2) in follow)
             ):
                 i += 1
                 continue
@@ -382,7 +424,8 @@ class Parser:
 
     def binder(self, i: int, ctx: Context) -> int:
         word = self.tokens[i].text
-        j = self.domain(i + 1)
+        ended = ctx.terminated and not ctx.semi
+        j = self.domain(i + 1, semi=not ended, terminated=ended)
         if self.at(j) != "::":
             if word in {"set", "iset"}:
                 return j
@@ -397,7 +440,7 @@ class Parser:
         j = self.attributes(i + 1)
         if self.is_identifier(j) and self.at(j + 1) == ":":
             j += 2  # A label.
-        part = ctx._replace(semi=False, lam=True)
+        part = ctx._replace(semi=False, lam=True, terminated=True)
         j = self.expression(j, part)
         if word == "expect" and self.at(j) == ",":
             j = self.expression(j + 1, part)

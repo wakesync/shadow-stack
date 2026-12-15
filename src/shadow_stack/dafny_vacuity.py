@@ -8,11 +8,13 @@ token decides: ``{`` opens the body, the start of another declaration (or a
 parse failure.
 
 Fail-closed parse policy: a header that does not parse is never resumed by
-guessing. A loop, a ``forall`` statement, a lemma or a ghost method whose header
-cannot be read is reported as missing its body, even when a body follows. Any
-other declaration with an unreadable header is reported when the word
-``ensures`` occurs anywhere before the next declaration keyword. Losing track
-never hides an obligation.
+guessing. A loop, a ``forall`` statement or a declaration of any kind (lemma,
+method, function, predicate, constructor, iterator, with any modifiers) whose
+header cannot be read is reported as missing its body, even when a body
+follows and whether or not an ``ensures`` was seen. There is no search for the
+next declaration after a parse failure, so no token inside a signature or an
+expression can end an unreadable header. Losing track never hides an
+obligation.
 
 Intentional fail-closed choices where token-level analysis is ambiguous:
 
@@ -34,7 +36,12 @@ Intentional fail-closed choices where token-level analysis is ambiguous:
 * A ``;`` after a clause (deprecated syntax) does not end a declaration header.
 * At the top level of a clause or guard a ``;`` continues a statement
   expression (``K(); e``) as follows. In a declaration clause it continues
-  unless a clause, a body or the next declaration follows. In a loop guard or
+  unless a clause, a body or the next declaration follows. Directly after the
+  arguments of a call (``K();``, ``x > F(y);``) it ALWAYS continues and is
+  never the deprecated terminator of the clause: ``decreases K(); {1}`` is a
+  statement expression whose value is a display, so it has no body, and the
+  deprecated ``requires P(x); ensures Q`` does not parse and is reported.
+  Drop the ``;`` after such a clause, or parenthesize it. In a loop guard or
   the range of a ``forall`` statement it continues after a call. In a clause of
   a loop or ``forall`` statement it continues only before a token that cannot
   start a statement (a literal, ``!``, ``-``, ``|``, ...), because the next
@@ -415,8 +422,12 @@ def _type_parameters_end(tokens: list[Token], pairs: dict[int, int], i: int) -> 
 
 
 def _starts_declaration(tokens: list[Token], i: int) -> bool:
-    """Whether the token at `i` can begin a declaration. A member name cannot."""
-    if _at(tokens, i - 1) == ".":
+    """Whether the token at `i` can begin a declaration.
+
+    A member name cannot, and neither can a word directly after `(` or `,`:
+    a modifier inside a parameter list (`(ghost g: int)`) is not a declaration.
+    """
+    if _at(tokens, i - 1) in {".", "(", ","}:
         return False
     word = _at(tokens, i)
     return word in _DECLARATION_START or _at(tokens, i + 1) in _CONTEXTUAL.get(word, ())
@@ -446,6 +457,28 @@ def _ends_clause(tokens: list[Token], pairs: dict[int, int], i: int) -> bool:
     if word == "var" or (word == "ghost" and _at(tokens, i + 1) == "var"):
         return not _is_let(tokens, pairs, i)
     return word in _CLAUSES | {"", "{", "}", ";", "by"} or _starts_declaration(tokens, i)
+
+
+def _is_call(tokens: list[Token], i: int) -> bool:
+    """Whether the `)` at `i` closes the arguments of a call, unlike a parenthesis."""
+    if _at(tokens, i) != ")":
+        return False
+    depth = 0
+    while i >= 0:
+        word = tokens[i].text
+        if word in {")", "]", "}"}:
+            depth += 1
+        elif word in _CLOSE:
+            depth -= 1
+            if not depth:
+                break
+        i -= 1
+    if i < 1 or tokens[i].text != "(":
+        return False
+    before = tokens[i - 1]
+    if before.kind == "word":
+        return before.text not in TERMINATING_KEYWORDS
+    return before.text in {")", "]", ">"}
 
 
 def _only_expression(tokens: list[Token], i: int) -> bool:
@@ -508,9 +541,15 @@ def _clauses(
             if word != ";":
                 break
             if declaration:
-                # A brace that does not end the declaration is a display.
+                # After a statement-expression lead (a call) the `;` always
+                # separates it from its value: it never ends the clause, so a
+                # brace after it is a display and never a body. The other
+                # leads (`assert`, `reveal`, `calc`, ...) are read by the
+                # parser with their `;`. After any other expression a brace
+                # that does not end the declaration is a display.
+                lead = _is_call(tokens, i - 1)
                 display = i + 1 in pairs and not _ends_body(tokens, pairs[i + 1] + 1)
-                if _ends_clause(tokens, pairs, i + 1) and not display:
+                if not lead and _ends_clause(tokens, pairs, i + 1) and not display:
                     # Deprecated clause terminator.
                     i += 1
                     break
@@ -572,6 +611,10 @@ def _declaration(parser: _expr.Parser, start: int) -> tuple[bool, int | None]:
     raise _expr.ParseError(i, "expected a clause, a body or the next declaration")
 
 
+# What may follow the last, untyped bound variable of a `forall` statement.
+_AFTER_FORALL_VARIABLES = frozenset(_CLAUSES | {"{"})
+
+
 def _forall(parser: _expr.Parser, start: int, statement: bool) -> tuple[bool, int | None]:
     tokens = parser.tokens
     i = start + 1
@@ -579,11 +622,11 @@ def _forall(parser: _expr.Parser, start: int, statement: bool) -> tuple[bool, in
     if _at(tokens, i) not in _CLAUSES | {"{"}:
         if _at(tokens, i) == "(" and _at(tokens, parser.close(i) + 1) != "::":
             # Parenthesized bound variables, as in older forall statements.
-            if parser.domain(i + 1) != parser.close(i):
+            if parser.domain(i + 1, follow=frozenset({")"})) != parser.close(i):
                 raise _expr.ParseError(i, "expected bound variables")
             i = parser.close(i) + 1
         else:
-            i = parser.domain(i, semi=False)
+            i = parser.domain(i, semi=False, follow=_AFTER_FORALL_VARIABLES)
         term = _at(tokens, i) == "::"
         if term:
             if not statement:
@@ -651,11 +694,12 @@ def _body(parser: _expr.Parser, start: int, statement: bool = False) -> tuple[bo
     """Return whether a required body is missing, and the body brace if present.
 
     `statement` marks a `forall` known to be at statement position. A header
-    that does not parse is reported as missing its body: the scan fails closed
-    and never guesses where an unreadable header ends.
+    that does not parse is reported as missing its body, for every kind of
+    header: the scan fails closed and never guesses where an unreadable header
+    ends, so nothing in it (a `ghost` parameter, a `var`) is taken for the
+    start of the next declaration.
     """
-    tokens = parser.tokens
-    kind = tokens[start].text
+    kind = parser.tokens[start].text
     try:
         if kind in _PROOFS:
             return _declaration(parser, start)
@@ -663,17 +707,7 @@ def _body(parser: _expr.Parser, start: int, statement: bool = False) -> tuple[bo
             return _forall(parser, start, statement)
         return _loop(parser, start)
     except (_expr.ParseError, RecursionError):
-        if kind not in _PROOFS or kind == "lemma" or "ghost" in _modifiers(tokens, start):
-            return True, None
-    # A header that cannot be read and needs a body only if it has an `ensures`:
-    # report it if that word occurs anywhere before the next declaration.
-    i = start + 1
-    while i < len(tokens) and tokens[i].text != "ensures":
-        let = _at(tokens, i) == "var" or _at(tokens, i + 1) == "var"
-        if _starts_declaration(tokens, i) and not let:
-            return False, None
-        i += 1
-    return i < len(tokens), None
+        return True, None
 
 
 def lex(text: str) -> list[Token]:
