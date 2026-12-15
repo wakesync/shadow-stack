@@ -159,18 +159,12 @@ MUTANTS: tuple[Mutant, ...] = (
 )
 
 
-def _apply_files(root: Path, files: dict[str, str]) -> None:
-    """Make the real workspace match the model's path -> content map."""
-    check(
-        frozenset(files.keys()) == ALLOWED_PATHS,
-        f"trace file keys {sorted(files.keys())} do not match model paths {sorted(ALLOWED_PATHS)}",
-    )
-    for rel, content in files.items():
-        target = root / rel
-        if content == ABSENT:
-            if target.exists():
-                target.unlink()
-            continue
+def _write_file(root: Path, rel: str, content: str) -> None:
+    check(rel in ALLOWED_PATHS, f"unexpected model path {rel!r}")
+    target = root / rel
+    if content == ABSENT:
+        target.unlink(missing_ok=True)
+    else:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(f"# content {content}\nVALUE = '{content}'\n", encoding="utf-8")
 
@@ -229,10 +223,20 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
             key_digests[key] = read_set.digest
             return read_set.digest
 
+        previous = {p: "v1" if p == "src/a.py" else ABSENT for p in ALLOWED_PATHS}
+        _write_file(root, "src/a.py", "v1")
         for idx, state in enumerate(states):
             files = cast(dict[str, str], state["files"])
             op = str(state["lastOp"])
-            _apply_files(root, files)
+            check(files.keys() == ALLOWED_PATHS, f"state {idx}: invalid workspace paths")
+            changed = {p for p in ALLOWED_PATHS if files[p] != previous[p]}
+            if op == "write":
+                path = str(state["lastPath"])
+                check(changed == {path}, f"state {idx}: changed paths do not match lastPath")
+                _write_file(root, path, files[path])
+            else:
+                check(not changed, f"state {idx}: unexpected workspace change during {op}")
+            previous = files
             current = {gate: digest_for(gate, files, idx) for gate in GATE_NAMES}
 
             if op == "put":

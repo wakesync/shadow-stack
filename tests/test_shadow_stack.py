@@ -1983,3 +1983,14 @@ def test_invalid_utf8_preserves_existing_attempts(tmp_path: Path) -> None:
     decision = guard.record_attempt(task_id="decode", receipt_path=receipt, diff_text="")
     assert decision.decision == "ESCALATE_MISSING_RECEIPT"
     assert guard.load_state("decode") == before
+
+
+def test_write_replay_requires_correct_last_path(tmp_path: Path) -> None:
+    script, trace, _ = _SPEC_ADAPTERS[1]
+    data = json.loads((_REPO_ROOT / trace).read_text())
+    write = next(s for s in data["states"] if s["lastOp"] == "write")
+    write["lastPath"] = next(p for p, _ in write["files"]["#map"] if p != write["lastPath"])
+    path = tmp_path / "wrong-path.json"
+    path.write_text(json.dumps(data))
+    result = _run_adapter(script, path, mutant=False)
+    assert result.returncode == 1 and "changed paths do not match lastPath" in result.stderr
