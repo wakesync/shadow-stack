@@ -3228,6 +3228,95 @@ def test_explicit_link_requires_whole_preimage(tmp_path: Path) -> None:
     assert "symlink-escape" in _rules(tmp_path, diff)
 
 
+def _mode_link_creation(mode_line: str) -> str:
+    return (
+        f"diff --git a/link b/link\n{mode_line}\nindex 0000000..1111111\n"
+        "--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+../outside/secret.txt\n"
+        "\\ No newline at end of file\n"
+    )
+
+
+def _mode_link_rewrite(index_line: str) -> str:
+    return (
+        f"diff --git a/link b/link\n{index_line}\n"
+        "--- a/link\n+++ b/link\n@@ -1 +1 @@\n-inside\n\\ No newline at end of file\n"
+        "+../outside/secret.txt\n\\ No newline at end of file\n"
+    )
+
+
+# Every spelling here is applied by `git apply` as a symlink (it parses modes
+# in base 8 and classifies them by file-type bits) or is otherwise unreadable.
+_NON_CANONICAL_LINK_MODES = (
+    "0120000",
+    "00000120000",
+    " 120000",
+    "+120000",
+    "120000 junk",
+    "120000x",
+    "120777",
+    "12000",
+    "",
+)
+
+
+@pytest.mark.parametrize("mode", _NON_CANONICAL_LINK_MODES)
+def test_non_canonical_mode_cannot_create_escaping_symlink(tmp_path: Path, mode: str) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = PatchGuardConfig()
+    assert _rules(repo, _mode_link_creation("new file mode 120000"), cfg) == {"symlink-escape"}
+    report = run_patch_guard(
+        repo, cfg, diff_text=_mode_link_creation(f"new file mode {mode}".rstrip("\n"))
+    )
+    assert report.verdict == "FAILED"
+    assert "malformed-diff" in {f.rule for f in report.findings}
+
+
+@pytest.mark.parametrize("mode", _NON_CANONICAL_LINK_MODES)
+def test_non_canonical_mode_cannot_rewrite_symlink_to_escape(tmp_path: Path, mode: str) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "inside").write_text("x\n", encoding="utf-8")
+    cfg = PatchGuardConfig()
+    canonical = _mode_link_rewrite("index 1111111..2222222 120000")
+    # The link exists on disk in one case and is absent in the other: the mode
+    # token alone must be enough to reject, with no help from the disk check.
+    for on_disk in (True, False):
+        if on_disk:
+            (repo / "link").symlink_to("inside")
+            assert _rules(repo, canonical, cfg) == {"symlink-escape"}
+        else:
+            (repo / "link").unlink()
+        report = run_patch_guard(
+            repo, cfg, diff_text=_mode_link_rewrite(f"index 1111111..2222222 {mode}")
+        )
+        assert report.verdict == "FAILED"
+        assert "malformed-diff" in {f.rule for f in report.findings}
+
+
+def test_every_mode_line_kind_is_validated(tmp_path: Path) -> None:
+    body = "--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n"
+    head = "diff --git a/x.txt b/x.txt\n"
+    for good in ("100644", "100755"):
+        assert _rules(tmp_path, f"{head}old mode 100644\nnew mode {good}\n{body}") == set()
+        assert _rules(tmp_path, f"{head}index 1111111..2222222 {good}\n{body}") == set()
+    assert _rules(tmp_path, f"{head}index 1111111..2222222\n{body}") == set()
+    for bad_line in (
+        "old mode 0100644\nnew mode 100755",
+        "old mode 100644\nnew mode 0120000",
+        "new mode 100644 ",
+        "index 1111111..2222222 0100644",
+        "index 1111111..2222222 100644 extra",
+        "index 1111111..2222222  100644",
+        "index 1111111 2222222 100644",
+        "index nothex..2222222 100644",
+    ):
+        assert "malformed-diff" in _rules(tmp_path, f"{head}{bad_line}\n{body}"), bad_line
+    gone = "--- a/x.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
+    assert _rules(tmp_path, f"{head}deleted file mode 100644\n{gone}") == set()
+    assert "malformed-diff" in _rules(tmp_path, f"{head}deleted file mode 0100644\n{gone}")
+
+
 def test_literal_backslash_links_fail_closed(tmp_path: Path) -> None:
     name = r"one\two"
     (tmp_path / name).symlink_to("specs/traces")

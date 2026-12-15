@@ -66,6 +66,19 @@ See `AGENTS.md` for the agent mode router and `playbooks/PRIMITIVES-CATALOG.md` 
 
 Push checks compare the before and after trees directly, including force pushes. An unavailable before commit is an error. New branches compare against the merge base with the default branch; initial creation of the default branch has no trusted predecessor and fails closed.
 
-For enforcement, invoke the trusted base checkout's checker with `--root <candidate> patch-guard --base <base> --policy-config <trusted-config>`. CI does this before installing or executing candidate code. Only PR #3 may bootstrap a missing checker; inspect its complete head before authorizing it. Set the maintainer-controlled repository variable `SHADOW_STACK_FROZEN_APPROVAL` to `HEAD_SHA:path1,path2` for an intentional change. Paths are literal and case-sensitive. Approval applies only to a clean checkout of that exact commit, never to an arbitrary diff file.
+For enforcement, invoke the trusted base checkout's checker with `--root <candidate> patch-guard --base <base> --policy-config <trusted-config>`. CI does this before installing or executing candidate code. Only PR #3, and the single push that moves `main` off the last commit without a patch guard (`3c580c1`), may bootstrap a missing checker; inspect the complete head before authorizing it. Any later base that lacks the checker fails closed.
+
+### Approving frozen-path changes
+
+Set the maintainer-controlled repository variable `SHADOW_STACK_FROZEN_APPROVAL` to `HEAD_SHA:path1,path2` for an intentional change. Paths are literal and case-sensitive, and every frozen path the change touches must be listed. Approval applies only to a clean checkout of that exact commit, never to an arbitrary diff file. A value naming any other commit grants nothing, and a value that is not a full 40-digit commit followed by literal paths is an `INFRA_FAIL`.
+
+Because approval binds to the exact `HEAD`, it does not follow a change from a pull request onto `main`:
+
+1. **On the pull request**: set the variable to the pull request head commit. Every new commit pushed to the pull request needs the variable updated again.
+2. **After the merge**: the push run on `main` checks the commit that landed there. A merge or squash commit has a different SHA from the pull request head, so that run fails closed on the same frozen paths. A maintainer then does one of the following:
+   - set the variable to `MERGE_COMMIT_SHA:path1,path2` and re-run the failed push run, or
+   - clear the variable and leave that run failed. Each push is compared against the commit `main` pointed to before it, so the next push that leaves frozen paths untouched passes with an empty approval.
+
+Clear the variable once the approved commit has passed; a stale value is inert but should not be left behind.
 
 A workflow editable by a pull request cannot be its own trust anchor. Require an independently protected workflow or mandatory code-owner review for workflow, policy, and checker changes via repository rules. The local gates are diagnostics, not a replacement for that external enforcement.

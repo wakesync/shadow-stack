@@ -58,8 +58,19 @@ jobs:
           python-version: '3.12'
       - name: Inspect candidate with the trusted checker before installing candidate code
         env:
+          # Approval binds to the exact HEAD commit being checked, so a value
+          # set for a pull request head does not carry over to the commit that
+          # lands on main. After merging a change to a frozen path, the push
+          # run on main fails closed until a maintainer either sets the
+          # variable to MERGE_COMMIT_SHA:path1,path2 and re-runs it, or clears
+          # the variable and lets the next push that leaves frozen paths
+          # untouched pass on its own. A value naming any other commit grants
+          # nothing. See "Approving frozen-path changes" in README.md.
           SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          # Last main commit without a patch guard. The push bootstrap below is
+          # valid only for the single push that moves main off this commit.
+          TRANSITION_BASE_SHA: 3c580c1f3798bd54f87a36da6e249c7f53f33938
         run: |
           set -euo pipefail
           DIFF_BASE="$SHADOW_STACK_PATCH_GUARD_BASE"
@@ -67,7 +78,10 @@ jobs:
           if git cat-file -e "$POLICY_SHA:src/shadow_stack/patch_guard.py"; then
             git worktree add --detach "$checker" "$POLICY_SHA"
           elif { [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$PR_NUMBER" = 3 ]; } ||
-               { [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; }; then
+               { [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ] &&
+                 [ "$POLICY_SHA" = "$TRANSITION_BASE_SHA" ]; }; then
+            # The candidate checks itself only here. Any later base that lacks
+            # the checker (for example a push that deletes it) fails closed.
             git worktree add --detach "$checker" HEAD
           else
             echo '::error::No trusted patch guard available'

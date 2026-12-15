@@ -53,6 +53,20 @@ EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 GIT_TIMEOUT_SECONDS = 60.0
 BASE_ENV_VAR = "SHADOW_STACK_PATCH_GUARD_BASE"
 SYMLINK_MODE = "120000"
+# `git apply` reads a mode with strtoul in base 8, so `0120000`, `+120000`,
+# ` 120000` and `120000 junk` all mean a symlink to git, and it classifies by
+# file-type bits, so `120777` is a symlink too. Only the exact spellings git
+# itself writes are accepted; every other token is rejected instead of being
+# compared as a string.
+_CANONICAL_MODES: frozenset[str] = frozenset({"100644", "100755", SYMLINK_MODE, "160000"})
+_MODE_TOKEN_RE = re.compile(r"[0-7]{6}")
+_MODE_LINE_PREFIXES: tuple[str, ...] = (
+    "new file mode ",
+    "deleted file mode ",
+    "new mode ",
+    "old mode ",
+)
+_INDEX_LINE_RE = re.compile(r"index [0-9a-fA-F]+\.\.[0-9a-fA-F]+(?: (.*))?")
 _SNIFF_CHUNK = 65536
 _MAX_LINK_HOPS = 40
 _GIT_INTERNAL_NAMES: frozenset[str] = frozenset({".git", "git~1"})
@@ -290,6 +304,11 @@ def _parse_git_header(rest: str) -> tuple[str, str] | None:
             if left_tail == right_tail and left_tail:
                 return left, right
     return None
+
+
+def _is_canonical_mode(token: str) -> bool:
+    """Return True only for an exact six-octal-digit mode that git itself emits."""
+    return _MODE_TOKEN_RE.fullmatch(token) is not None and token in _CANONICAL_MODES
 
 
 def _strip_first_component(path: str) -> str | None:
@@ -553,17 +572,37 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
 
         if cur is not None and cur.git and not cur.has_file_header:
             recognized = True
-            if line.startswith("new file mode "):
+            mode_prefix = next((p for p in _MODE_LINE_PREFIXES if line.startswith(p)), None)
+            index_match = _INDEX_LINE_RE.fullmatch(line) if line.startswith("index ") else None
+            mode_token: str | None = None
+            if mode_prefix is not None:
+                # The raw remainder is validated without trimming: git tolerates
+                # padding, signs and trailing text that a string compare misses.
+                mode_token = line[len(mode_prefix) :]
+            elif index_match is not None:
+                mode_token = index_match.group(1)
+            if line.startswith("index ") and index_match is None:
+                malformed(i + 1, "Index line is not '<old>..<new>[ <mode>]' (fail-closed)")
+            elif mode_token is not None and not _is_canonical_mode(mode_token):
+                # A mode this parser cannot read exactly could still be a
+                # symlink to `git apply`, so the section is never trusted.
+                malformed(
+                    i + 1,
+                    "File mode is not a canonical six-digit git mode "
+                    "(100644, 100755, 120000, 160000); refusing to guess (fail-closed)",
+                )
+            elif mode_prefix == "new file mode ":
                 cur.new_file = True
-                cur.new_mode = line[len("new file mode ") :].strip()
-            elif line.startswith("new mode "):
-                cur.new_mode = line[len("new mode ") :].strip()
-            elif line.startswith("deleted file mode "):
+                cur.new_mode = mode_token
+            elif mode_prefix == "new mode ":
+                cur.new_mode = mode_token
+            elif mode_prefix == "deleted file mode ":
                 cur.deleted = True
-            elif line.startswith("index "):
-                parts = line.split(" ")
-                if len(parts) == 3 and cur.new_mode is None:
-                    cur.new_mode = parts[2].strip()
+            elif mode_prefix == "old mode ":
+                pass
+            elif index_match is not None:
+                if mode_token is not None and cur.new_mode is None:
+                    cur.new_mode = mode_token
             elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
                 raw_name = line.split(" ", 2)[2]
                 name = _unquote_c(raw_name) if raw_name.startswith('"') else raw_name
@@ -575,7 +614,7 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
                 else:
                     cur.header_ok &= cur.move_destination is None
                     cur.move_destination = name
-            elif line.startswith(("old mode ", "similarity index ", "dissimilarity index ")):
+            elif line.startswith(("similarity index ", "dissimilarity index ")):
                 pass
             elif line == "GIT binary patch":
                 cur.is_binary = True
