@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -330,6 +331,18 @@ def resolve_execution_order(gates: dict[str, GateSpec], targets: list[str]) -> l
     return ordered
 
 
+def compile_denylist(patterns: tuple[str, ...]) -> list[tuple[str, re.Pattern[str]]]:
+    compiled_denylist: list[tuple[str, re.Pattern[str]]] = []
+    for raw_pattern in patterns:
+        try:
+            compiled_denylist.append((raw_pattern, re.compile(raw_pattern)))
+        except (re.error, OverflowError) as exc:
+            raise ConfigError(
+                f"hygiene.denylist entry {raw_pattern!r} is not a valid regular expression: {exc}"
+            ) from exc
+    return compiled_denylist
+
+
 def load_config(
     root: Path, config_path: Path | None = None, *, require_patch_guard: bool = False
 ) -> ShadowStackConfig:
@@ -421,6 +434,8 @@ def load_config(
         forbid_em_dash=_as_bool(raw_hygiene.get("forbid_em_dash"), "hygiene.forbid_em_dash", True),
         denylist=_as_str_tuple(raw_hygiene.get("denylist", []), "hygiene.denylist"),
     )
+
+    compile_denylist(hygiene.denylist)
 
     raw_vacuity = _as_table(raw.get("vacuity", {}), "[vacuity]")
     vacuity = VacuityConfig(

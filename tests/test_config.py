@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from shadow_stack.cli import main as cli_main
 from shadow_stack.config import (
     DEFAULT_FORBIDDEN_ARTIFACTS,
     DEFAULT_TIMEOUT_SECONDS,
@@ -379,3 +380,15 @@ def test_canonical_json_and_sha256_are_deterministic() -> None:
     assert sha256_hex(b"") == empty
     assert sha256_hex("caf\u00e9") == sha256_hex("caf\u00e9".encode())
     assert sha256_hex("a") != sha256_hex("b")
+
+
+def test_invalid_denylist_fails_config_and_doctor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "shadow-stack.toml").write_text(
+        _OK_GATE + '[hygiene]\ndenylist = ["("]\n', encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match=r"hygiene\.denylist.*not a valid regular expression"):
+        load_config(tmp_path)
+    assert cli_main(["--root", str(tmp_path), "doctor"]) == 1
+    assert "config: FAIL (hygiene.denylist" in capsys.readouterr().out

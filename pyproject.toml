@@ -63,6 +63,9 @@ packages = ["src/shadow_stack"]
 include = [
     "/src",
     "/tests",
+    "/examples",
+    "/.github",
+    "/uv.lock",
     "/specs",
     "/playbooks",
     "/shadow-stack.toml",

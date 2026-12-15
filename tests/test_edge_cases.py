@@ -59,7 +59,7 @@ def _git(root: Path, *args: str) -> str:
 
 def _git_repo(root: Path) -> None:
     _git(root, "init", "-q")
-    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.email", "test-author")
     _git(root, "config", "user.name", "T")
 
 

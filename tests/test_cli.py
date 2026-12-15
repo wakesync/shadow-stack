@@ -531,7 +531,7 @@ def test_loop_record_defaults_to_latest_receipt_and_git_diff(
         subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
 
     git("init", "-q")
-    git("config", "user.email", "t@example.com")
+    git("config", "user.email", "test-author")
     git("config", "user.name", "T")
     (root / ".gitignore").write_text(".runs/\n.flows/\n.build/\n", encoding="utf-8")
     git("add", "-A")

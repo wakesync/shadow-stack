@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from shadow_stack.config import ConfigError, HygieneConfig
+from shadow_stack.config import HygieneConfig, compile_denylist
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -83,14 +83,7 @@ def _is_binary(data: bytes) -> bool:
 def run_hygiene_check(root: Path, cfg: HygieneConfig) -> list[HygieneFinding]:
     """Scan configured paths and return all hygiene violations."""
     resolved_root = root.resolve()
-    compiled_denylist: list[tuple[str, re.Pattern[str]]] = []
-    for raw_pattern in cfg.denylist:
-        try:
-            compiled_denylist.append((raw_pattern, re.compile(raw_pattern)))
-        except re.error as exc:
-            raise ConfigError(
-                f"hygiene.denylist entry {raw_pattern!r} is not a valid regular expression: {exc}"
-            ) from exc
+    compiled_denylist = compile_denylist(cfg.denylist)
 
     findings: list[HygieneFinding] = []
     for fpath in _iter_files(resolved_root, cfg):

@@ -97,8 +97,8 @@ Imports only flow downward. Each Layer 1 module is a pure checker or state machi
 
 The ideas that hold it together:
 
-- **Fail closed.** A missing target, an empty target list, a duplicate result, a missing executable, a timeout, or a command that edits the source tree is an `INFRA_FAIL`, never a pass. Verdicts are typed: `PASSED`, `FAILED`, or `INFRA_FAIL`.
-- **Receipts beat self-reports.** Every run writes `.runs/gates/receipt-<timestamp>-<scope>-<id>.json` and an atomically replaced `latest.json`. The receipt lists the expected targets, each gate's commands, exit codes, output, and the watched-tree digest before and after. `gate --verify-receipt` re-checks all of it.
+- **Fail closed.** An unknown gate target is a configuration error (exit `1`), not `INFRA_FAIL`. An empty target list, a duplicate result, a missing executable, a timeout, or a command that edits the source tree is an `INFRA_FAIL`, never a pass. Verdicts are typed: `PASSED`, `FAILED`, or `INFRA_FAIL`.
+- **Receipts beat self-reports.** Every run writes `.runs/gates/receipt-<timestamp>-<scope>-<id>.json` and an atomically replaced `latest.json`. The receipt lists the expected targets, each gate's commands, exit codes, output, and the watched-tree digest before and after. `gate --verify-receipt` checks receipt structure and digest consistency. Even a failed run verifies with exit `0` if its receipt is internally consistent. CI must also require the gate command itself to succeed.
 - **Honest caching.** A gate is cached only if it declares `inputs`, passed, and left the tree clean. The cache key is a SHA-256 over the gate name, commands, environment, toolchain, and the content of every input file. `FAILED` and `INFRA_FAIL` results are never cached.
 - **A check you have never seen fail proves nothing.** Replay adapters must fail when `REPLAY_MUTANT=1` is set, and test output that ran zero tests is treated as a failure.
 
@@ -160,7 +160,7 @@ Static checks that formal verification is actually verifying something:
 - Command files (`shadow-stack.toml`, `package.json`, `Makefile`, `justfile`, CI workflows): any `quint run` without `--invariant`.
 - Specs missing the `covered_files` and `last_checked_*` header (see below).
 
-The gate runner applies the same idea to test output: a gate whose output shows zero tests collected, or every test skipped, is `FAILED` even if the command exited `0`.
+The gate runner applies the same idea to test output: in recognized test-runner formats, a gate whose output shows zero tests collected, or every test skipped, is `FAILED` even if the command exited `0`.
 
 ### `shadow-stack drift`
 
@@ -199,7 +199,7 @@ shadow-stack loop reset [--task <id>]
 | `ESCALATE_STAGNANT_FAILURE` | The same gates failed `max_consecutive_same_test_fail` times in a row. |
 | `ESCALATE_MISSING_RECEIPT` | No readable, well-formed receipt. Nothing is recorded. |
 
-Failure signatures are normalized (timestamps, line numbers, temp paths, and addresses are stripped) so the same error is recognized across runs. Every escalation exits `2`. `next-reviewer` picks the least recently used reviewer family that is not the author's.
+Failure signatures are normalized (timestamps, line numbers, temp paths, and addresses are stripped) so the same error is recognized across runs. Every escalation exits `2`. With at least two distinct families configured, `loop next-reviewer` picks the least recently used family other than the author's. With only the author's family configured, it falls back to that family.
 
 ### `shadow-stack patch-guard`
 
@@ -254,7 +254,7 @@ Clear the variable once the approved commit has passed; a stale value is inert b
 
 A workflow editable by a pull request cannot be its own trust anchor. Require an independently protected workflow or mandatory code-owner review for workflow, policy, and checker changes via repository rules. The local gates are diagnostics, not a replacement for that external enforcement.
 
-A `pull_request` run executes the PR’s own `.github/workflows/ci.yml`. Treat its results as advisory unless a repository ruleset pins a trusted required workflow. The `push` run on `main` is authoritative. Maintainers should review changes to `.github/workflows/**` by hand.
+A `pull_request` run executes the PR's own `.github/workflows/ci.yml`. Treat its results as advisory unless a repository ruleset pins a trusted required workflow. The `push` run on `main` is authoritative. Maintainers should review changes to `.github/workflows/**` by hand.
 
 ## Configuration
 
@@ -369,7 +369,7 @@ case $? in
 esac
 ```
 
-Before review, require `shadow-stack gate --verify-receipt .runs/gates/latest.json` to pass and pick the reviewer with `shadow-stack loop next-reviewer --author-family <family>` so a model family never approves its own work.
+Before review, require both the gate command and `shadow-stack gate --verify-receipt .runs/gates/latest.json` to succeed. Verification checks receipt structure and digest consistency, not whether the gates passed. Configure at least two distinct families for cross-family review, then run `shadow-stack loop next-reviewer --author-family <family>`. With only the author's family configured, the command returns that family.
 
 [`AGENTS.md`](AGENTS.md) is a short router that tells an agent which playbook to load for the task at hand. `shadow-stack init` copies the playbooks into your repository:
 
