@@ -2903,3 +2903,113 @@ def test_disk_link_dotdot_loop_and_plain_in_repo_link_behaviour(tmp_path: Path) 
         tmp_path, _GUARD_CFG, [PatchEntry(path="via_loop/x.txt", candidates=("via_loop/x.txt",))]
     )
     assert [f.rule for f in looped] == ["symlink-escape"]
+
+
+def _content_only_link_diff(path: str, old: str, new: str) -> str:
+    # No index line, no mode line: nothing in the text says this is a symlink.
+    return (
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -1 +1 @@\n-{old}\n\\ No newline at end of file\n"
+        f"+{new}\n\\ No newline at end of file\n"
+    )
+
+
+def test_diff_file_content_only_patch_to_existing_symlink_checks_new_target(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "real.txt").write_text("x\n", encoding="utf-8")
+    (tmp_path / "docs" / "other.txt").write_text("y\n", encoding="utf-8")
+    os.symlink("real.txt", tmp_path / "docs" / "link")
+
+    escaping = run_patch_guard(
+        tmp_path,
+        _GUARD_CFG,
+        diff_text=_content_only_link_diff("docs/link", "real.txt", "../../outside/secret"),
+    )
+    assert escaping.verdict == "FAILED"
+    assert [(f.path, f.rule) for f in escaping.findings] == [("docs/link", "symlink-escape")]
+
+    absolute = run_patch_guard(
+        tmp_path,
+        _GUARD_CFG,
+        diff_text=_content_only_link_diff("docs/link", "real.txt", "/etc/passwd"),
+    )
+    assert [f.rule for f in absolute.findings] == ["symlink-escape"]
+
+    # Plain (non-git) unified diffs never carry a mode and get the same check.
+    plain = run_patch_guard(
+        tmp_path,
+        _GUARD_CFG,
+        diff_text="--- docs/link\n+++ docs/link\n@@ -1 +1 @@\n-real.txt\n+../../outside\n",
+    )
+    assert plain.verdict == "FAILED"
+    assert {f.rule for f in plain.findings} == {"symlink-escape"}
+
+    # Retargeting inside the repository stays allowed.
+    benign = run_patch_guard(
+        tmp_path,
+        _GUARD_CFG,
+        diff_text=_content_only_link_diff("docs/link", "real.txt", "other.txt"),
+    )
+    assert benign.verdict == "PASSED", benign.findings
+
+    # The same text against a regular file is an ordinary content edit.
+    (tmp_path / "docs" / "link").unlink()
+    (tmp_path / "docs" / "link").write_text("real.txt", encoding="utf-8")
+    regular = run_patch_guard(
+        tmp_path,
+        _GUARD_CFG,
+        diff_text=_content_only_link_diff("docs/link", "real.txt", "../../outside/secret"),
+    )
+    assert regular.verdict == "PASSED", regular.findings
+
+
+def test_diff_file_existing_symlink_retargeted_into_frozen_path_blocks_later_write(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "specs" / "traces").mkdir(parents=True)
+    (tmp_path / "scratch").mkdir()
+    os.symlink("scratch", tmp_path / "out")
+    diff = (
+        _content_only_link_diff("out", "scratch", "specs/traces")
+        + "diff --git a/out/t.itf.json b/out/t.itf.json\nnew file mode 100644\n"
+        "--- /dev/null\n+++ b/out/t.itf.json\n@@ -0,0 +1 @@\n+{}\n"
+    )
+    report = run_patch_guard(tmp_path, _GUARD_CFG, diff_text=diff)
+    assert report.verdict == "FAILED"
+    assert ("out/t.itf.json", "frozen-path") in [(f.path, f.rule) for f in report.findings]
+
+
+def test_diff_file_existing_symlink_with_undeterminable_target_fails_closed(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "real.txt").write_text("x\n", encoding="utf-8")
+    os.symlink("real.txt", tmp_path / "link")
+
+    partial = run_patch_guard(
+        tmp_path,
+        _GUARD_CFG,
+        diff_text="diff --git a/link b/link\n--- a/link\n+++ b/link\n"
+        "@@ -1,2 +1,2 @@\n ctx\n-a\n+b\n",
+    )
+    assert partial.verdict == "FAILED"
+    assert [(f.path, f.rule) for f in partial.findings] == [("link", "symlink-escape")]
+    assert "cannot be determined" in partial.findings[0].message
+
+    binary = run_patch_guard(
+        tmp_path,
+        PatchGuardConfig(forbid_binary=False),
+        diff_text="diff --git a/link b/link\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n",
+    )
+    assert [f.rule for f in binary.findings] == ["symlink-escape"]
+
+    # A pure rename carries no hunks, so the link body is unchanged and the
+    # existing in-repo target stays valid.
+    same_depth = run_patch_guard(
+        tmp_path,
+        _GUARD_CFG,
+        diff_text="diff --git a/link b/link2\nsimilarity index 100%\n"
+        "rename from link\nrename to link2\n",
+    )
+    assert same_depth.verdict == "PASSED", same_depth.findings

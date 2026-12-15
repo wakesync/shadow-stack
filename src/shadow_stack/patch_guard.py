@@ -101,6 +101,11 @@ class PatchEntry:
     symlink_target: str | None = None
     symlink_targets: tuple[str | None, ...] = ()
     deleted: bool = False
+    # Diff-file mode only: the diff carried no file mode, so whether the
+    # destination is a symlink has to be read from disk.
+    mode_unspecified: bool = False
+    replaces_content: bool = False
+    replacement_target: str | None = None
 
 
 @dataclass(frozen=True)
@@ -318,6 +323,9 @@ class _Section:
     new_mode: str | None = None
     deleted: bool = False
     added_text: str = ""
+    added_lines: int = 0
+    has_hunks: bool = False
+    has_context: bool = False
 
     def raw_names(self) -> tuple[str, ...]:
         names: list[str] = []
@@ -361,6 +369,13 @@ def _section_to_entry(section: _Section) -> tuple[PatchEntry | None, PatchGuardF
     target: str | None = None
     if is_symlink:
         target = section.added_text
+    # Without mode metadata a content patch may be rewriting an existing
+    # symlink. Its new target is only knowable when the hunks replace the whole
+    # single-line link body; anything else is left undetermined (fail-closed).
+    mode_unspecified = section.new_mode is None and not section.deleted
+    replaces_content = section.has_hunks or section.is_binary
+    whole_body = section.has_hunks and not section.has_context and section.added_lines == 1
+    replacement = section.added_text if (mode_unspecified and whole_body) else None
     return (
         PatchEntry(
             path=display,
@@ -369,6 +384,9 @@ def _section_to_entry(section: _Section) -> tuple[PatchEntry | None, PatchGuardF
             is_symlink=is_symlink,
             symlink_target=target,
             deleted=section.deleted,
+            mode_unspecified=mode_unspecified,
+            replaces_content=replaces_content,
+            replacement_target=replacement,
         ),
         None,
     )
@@ -452,6 +470,7 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
             old_left = int(match.group(1)) if match.group(1) is not None else 1
             new_left = int(match.group(2)) if match.group(2) is not None else 1
             i += 1
+            cur.has_hunks = True
             added: list[str] = []
             while old_left > 0 or new_left > 0:
                 if i >= n:
@@ -471,11 +490,13 @@ def parse_unified_diff(diff_text: str) -> tuple[list[PatchEntry], list[PatchGuar
                 elif (body.startswith(" ") or body in ("", "\r")) and old_left > 0 and new_left > 0:
                     old_left -= 1
                     new_left -= 1
+                    cur.has_context = True
                 else:
                     malformed(i + 1, "Hunk body does not match its declared line counts")
                     break
                 i += 1
-            if cur.new_mode == SYMLINK_MODE:
+            cur.added_lines += len(added)
+            if cur.new_mode == SYMLINK_MODE or cur.new_mode is None:
                 cur.added_text += "\n".join(added)
             continue
 
@@ -1054,6 +1075,39 @@ def check_entries(
         for entry in entries
         if entry.is_symlink and not entry.deleted
     }
+
+    # A diff without mode metadata can still rewrite a path that is a symlink
+    # on disk. The link that results from the patch is what must be validated,
+    # not the target the link has today.
+    implicit_links: list[tuple[str, str | None]] = []
+    for entry in entries:
+        if not entry.mode_unspecified or entry.is_symlink or entry.deleted:
+            continue
+        for candidate in entry.candidates:
+            if _structural_rule(candidate) is not None:
+                continue
+            on_disk = real_root.joinpath(*_path_parts(candidate))
+            if not on_disk.is_symlink():
+                continue
+            resulting = entry.replacement_target if entry.replaces_content else _read_link(on_disk)
+            key = "/".join(_path_parts(candidate))
+            implicit_links.append((key, resulting))
+            proposed_links[key] = tuple(dict.fromkeys((*proposed_links.get(key, ()), resulting)))
+
+    for link_key, resulting in implicit_links:
+        if resulting is None:
+            emit(
+                link_key,
+                "symlink-escape",
+                "Patch rewrites an existing symlink but carries no file mode and its "
+                "resulting target cannot be determined (fail-closed)",
+            )
+            continue
+        reason = _symlink_target_escapes(
+            link_key, resulting, real_root=real_root, proposed_links=proposed_links
+        )
+        if reason is not None:
+            emit(link_key, "symlink-escape", reason)
 
     for entry in entries:
         for candidate in entry.candidates:
