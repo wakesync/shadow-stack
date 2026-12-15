@@ -1273,6 +1273,58 @@ def test_display_after_a_final_statement_expression_is_not_a_body(
     assert findings(source + "{ }\n") == []
 
 
+@pytest.mark.parametrize("tail", ["K()", "a.K(1)", "K<int>()", "this.K()", "F(1)(2)", "a[0](1)"])
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "@",
+        "z => @",
+        "forall z :: @",
+        "if b then 1 else @",
+        "var v := 1; @",
+        "assert b; @",
+        "match b case _ => @",
+        "K(); @",
+    ],
+)
+def test_semicolon_after_a_call_never_ends_a_clause(wrapper: str, tail: str) -> None:
+    clause = wrapper.replace("@", tail)
+    line = HELPERS.count("\n") + 1
+    flagged = [("dafny-bodyless-proof", line)]
+    for display in ["{1}", "{}"]:
+        source = f"{HELPERS}lemma L()\n  ensures false\n  decreases {clause}; {display}\n"
+        assert findings(source) == flagged, source
+        assert findings(source + "lemma G() { }\n") == flagged, source
+        assert findings(source + "{ }\n") == [], source
+    # The `;` is not the deprecated terminator, so a clause cannot follow it.
+    source = f"{HELPERS}lemma L()\n  requires {clause};\n  ensures 1 == 1\n{{ }}\n"
+    assert findings(source) == flagged, source
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "x > F(y)",
+        "(K())",
+        "!P(x)",
+        "F(x) as int",
+        "F(x).f",
+        "a[F(x)]",
+        "x",
+        "-F(x)",
+        "old(x)",
+        "fresh(x)",
+    ],
+)
+def test_deprecated_semicolon_after_other_expressions(expression: str) -> None:
+    # After an expression that is not exactly a call the `;` ends the clause.
+    source = f"lemma L()\n  requires {expression};\n  ensures 1 == 1;\n{{ }}\n"
+    assert findings(source) == []
+    source = f"lemma L()\n  requires {expression};\n  ensures false;\n"
+    assert findings(source) == [("dafny-bodyless-proof", 1)]
+    assert findings(source + "lemma G() { }\n") == [("dafny-bodyless-proof", 1)]
+
+
 @pytest.mark.parametrize(
     "source",
     [

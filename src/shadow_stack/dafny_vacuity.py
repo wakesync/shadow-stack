@@ -36,12 +36,15 @@ Intentional fail-closed choices where token-level analysis is ambiguous:
 * A ``;`` after a clause (deprecated syntax) does not end a declaration header.
 * At the top level of a clause or guard a ``;`` continues a statement
   expression (``K(); e``) as follows. In a declaration clause it continues
-  unless a clause, a body or the next declaration follows. Directly after the
-  arguments of a call (``K();``, ``x > F(y);``) it ALWAYS continues and is
-  never the deprecated terminator of the clause: ``decreases K(); {1}`` is a
-  statement expression whose value is a display, so it has no body, and the
-  deprecated ``requires P(x); ensures Q`` does not parse and is reported.
-  Drop the ``;`` after such a clause, or parenthesize it. In a loop guard or
+  unless a clause, a body or the next declaration follows. After an expression
+  that is exactly a call (``K();``, ``a.K(x);``, also as the last part of a
+  lambda, quantifier, ``if`` or ``var`` expression) it ALWAYS continues, as in
+  the reference grammar, and is never the deprecated terminator of the
+  clause: ``decreases K(); {1}`` is a statement expression whose value is a
+  display, so it has no body, and the deprecated ``requires P(x); ensures Q``
+  does not parse and is reported. Drop that ``;`` or write ``(P(x));``. After
+  any other expression (``x > F(y);``) the ``;`` can end the clause. In a loop
+  guard or
   the range of a ``forall`` statement it continues after a call. In a clause of
   a loop or ``forall`` statement it continues only before a token that cannot
   start a statement (a literal, ``!``, ``-``, ``|``, ...), because the next
@@ -477,28 +480,6 @@ def _ends_clause(tokens: list[Token], pairs: dict[int, int], i: int) -> bool:
     return word in _CLAUSES | {"", "{", "}", ";", "by"} or _starts_declaration(tokens, i)
 
 
-def _is_call(tokens: list[Token], i: int) -> bool:
-    """Whether the `)` at `i` closes the arguments of a call, unlike a parenthesis."""
-    if _at(tokens, i) != ")":
-        return False
-    depth = 0
-    while i >= 0:
-        word = tokens[i].text
-        if word in {")", "]", "}"}:
-            depth += 1
-        elif word in _CLOSE:
-            depth -= 1
-            if not depth:
-                break
-        i -= 1
-    if i < 1 or tokens[i].text != "(":
-        return False
-    before = tokens[i - 1]
-    if before.kind == "word":
-        return before.text not in TERMINATING_KEYWORDS
-    return before.text in {")", "]", ">"}
-
-
 def _only_expression(tokens: list[Token], i: int) -> bool:
     """Whether the token at `i` starts an expression but can never start a statement."""
     if not 0 <= i < len(tokens):
@@ -559,13 +540,14 @@ def _clauses(
             if word != ";":
                 break
             if declaration:
-                # After a statement-expression lead (a call) the `;` always
-                # separates it from its value: it never ends the clause, so a
-                # brace after it is a display and never a body. The other
-                # leads (`assert`, `reveal`, `calc`, ...) are read by the
-                # parser with their `;`. After any other expression a brace
-                # that does not end the declaration is a display.
-                lead = _is_call(tokens, i - 1)
+                # After a statement-expression lead (an expression that is
+                # exactly a call) the `;` always separates it from its value:
+                # it never ends the clause, so a brace after it is a display
+                # and never a body. The other leads (`assert`, `reveal`,
+                # `calc`, ...) are read by the parser with their `;`. After
+                # any other expression the `;` is the deprecated terminator,
+                # unless a brace that does not end the declaration follows.
+                lead = i in parser.calls
                 display = i + 1 in pairs and not _ends_body(tokens, pairs[i + 1] + 1)
                 if not lead and _ends_clause(tokens, pairs, i + 1) and not display:
                     # Deprecated clause terminator.

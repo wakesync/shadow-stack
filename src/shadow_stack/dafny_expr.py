@@ -96,6 +96,8 @@ _SEPARATORS = {"(": {",", ":="}, "[": {",", ":=", "..", ":"}, "{": {",", ":="}}
 # Reserved words that never start an operand. The words that do are handled
 # before this set is consulted.
 _NOT_OPERANDS = TERMINATING_KEYWORDS | {"new", "then", "else"}
+# Reserved words that take parenthesized arguments without being calls.
+_BUILT_IN_OPERANDS = {"old", "fresh", "unchanged", "allocated"}
 # Reserved words that are operands but can never be bound as a variable.
 _NOT_VARIABLES = {"true", "false", "null", "this", "old", "fresh", "unchanged", "allocated"}
 
@@ -106,6 +108,10 @@ class Parser:
     def __init__(self, tokens: list[Token], pairs: dict[int, int] | None = None) -> None:
         self.tokens = tokens
         self.pairs = bracket_pairs(tokens) if pairs is None else pairs
+        # End indices of the expressions that are exactly a call (`K()`,
+        # `a.K(x)`). Only after such an expression does the reference grammar
+        # read a `;` as the separator of a statement expression.
+        self.calls: set[int] = set()
 
     def at(self, i: int) -> str:
         return self.tokens[i].text if 0 <= i < len(self.tokens) else ""
@@ -138,10 +144,39 @@ class Parser:
     def expression(self, i: int, ctx: Context | None = None) -> int:
         """Parse one expression at `i`, with `S; e` continuations where allowed."""
         ctx = ctx or Context()
+        start = i
         i = self.chain(i, ctx)
         while ctx.semi and self.at(i) == ";" and self.at(i + 1) not in {"", ")", "]", "}"}:
-            i = self.chain(i + 1, ctx)
+            start = i + 1
+            i = self.chain(start, ctx)
+        if self.at(i) == ";" and self.is_call(start, i):
+            self.calls.add(i)
         return i
+
+    def is_call(self, i: int, end: int) -> bool:
+        """Whether the tokens from `i` to `end` are one operand that ends in arguments.
+
+        `old(x)`, `fresh(x)` and the like are built-in operands and not calls.
+        """
+        if self.at(i) in _BUILT_IN_OPERANDS:
+            return False
+        j = self.pairs.get(i, i) + 1 if self.at(i) in _CLOSE else i + 1
+        arguments = False
+        while j < end:
+            word = self.at(j)
+            arguments = word == "("
+            if word in {"(", "["} and j in self.pairs:
+                j = self.pairs[j] + 1
+            elif word == "." and j + 1 < end and self.tokens[j + 1].kind == "word":
+                j += 2
+                arguments = False
+            elif word == "<" and (after := self.type_arguments(j)) is not None:
+                j = after
+            elif word == "#" and j + 1 in self.pairs:
+                j = self.pairs[j + 1] + 1
+            else:
+                return False
+        return arguments and j == end
 
     def chain(self, i: int, ctx: Context) -> int:
         """Operands joined by binary operators. Precedence cannot move the end."""

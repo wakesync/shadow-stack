@@ -2,9 +2,20 @@
 
 A seeded generator builds well-formed expressions up to a fixed depth from the
 constructs that the header parser must follow: lambdas with ``requires`` and
-``reads`` specifications, ``match`` inside ``if``, chains of ``var`` lets,
-statement expressions, quantifiers, comprehensions and displays. Each
-expression is spliced into a declaration, ``forall`` statement or loop header:
+``reads`` specifications (with parenthesized parameters and with a single bare
+parameter), ``match`` inside ``if``, binding guards (``if x :| P(x)``), chains
+of ``var`` lets, comprehensions without a term under a let, statement
+expressions (also ones whose value is a display), quantifiers with typed and
+untyped bound variables, comprehensions, displays and the bitwise ``|``.
+
+Each expression is spliced into every header position of ``POSITIONS``: every
+clause kind of every declaration kind (lemma, method, function, predicate,
+constructor, iterator, with ``ghost`` parameters, ``returns`` and ``yields``),
+of ``while`` and ``for`` loops and of ``forall`` statements, the guards and
+ranges of those statements, and the comma-separated ``reads``, ``modifies``
+and ``decreases`` lists. Every clause is exercised both before another clause
+and in TERMINAL position, where nothing but the body or the next declaration
+follows the expression.
 
 * Without a body the header must ALWAYS be reported, whatever the expression.
   A ``forall`` nested in the expression may be reported in addition: after a
@@ -15,7 +26,9 @@ expression is spliced into a declaration, ``forall`` statement or loop header:
 
 The generator only writes forms whose reading does not depend on the choices
 listed in the ``dafny_vacuity`` module docstring: a comprehension without a
-term is parenthesized, and the bitwise ``|`` is not used.
+term is parenthesized unless a ``var`` delimits it, the bitwise ``|`` is
+parenthesized inside a range, and the start value of a ``for`` loop is
+parenthesized when it is a statement expression.
 """
 
 import random
@@ -26,9 +39,13 @@ from shadow_stack import dafny_vacuity
 from shadow_stack.dafny_expr import parse_expression
 
 SEED = 20260607
-CASES = 5400
+# Cases per header position. The corpus is `PER_POSITION * len(POSITIONS)`.
+PER_POSITION = 40
 PARSE_CASES = 1500
 MAX_DEPTH = 4
+# Stands for the bitwise `|` while an expression is built, so that the
+# generator can tell it from the `|` of a range or a cardinality.
+BITOR = "\x00"
 
 # The explicit list of fail-closed exceptions: (header position, expression
 # property) pairs for which a header WITH a real body is still reported.
@@ -40,6 +57,9 @@ MAX_DEPTH = 4
 # statement, because the next statement could otherwise supply a body. Write
 # `(K(); e)` there. Declaration clauses, loop guards and `forall` ranges follow
 # every such `;`, so they have no exception.
+#
+# This is the complete list. In particular a declaration header of any kind
+# has no exception: with a body it is clean in every position.
 EXCEPTIONS = frozenset({("forall-clause", "open-statement"), ("loop-clause", "open-statement")})
 
 # Tokens that start an expression and can never start a statement.
@@ -110,6 +130,23 @@ def first_token(text: str) -> dafny_vacuity.Token:
     return dafny_vacuity.lex(text)[0]
 
 
+def exposed_bar(text: str) -> bool:
+    """Whether `text` has a bitwise `|` outside all brackets."""
+    depth = 0
+    for ch in text:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == BITOR and not depth:
+            return True
+    return False
+
+
+def emit(text: str) -> str:
+    return text.replace(BITOR, "|")
+
+
 def starts_only_expression(text: str) -> bool:
     token = first_token(text)
     return token.kind == "literal" or token.text[0].isdigit() or token.text in EXPRESSION_ONLY
@@ -129,6 +166,11 @@ class Generator:
         """An expression for a position that something other than `;` must end."""
         e = self.expression(depth)
         return Expr(f"({e.text})", True) if e.open else e
+
+    def ranged(self, depth: int) -> Expr:
+        """A range: `;` cannot continue it and `|` is not an operator in it."""
+        e = self.expression(depth)
+        return Expr(f"({e.text})", True) if e.open or exposed_bar(e.text) else e
 
     def spec(self, depth: int) -> str:
         """A lambda specification: no unparenthesized lambda or statement."""
@@ -166,6 +208,12 @@ class Generator:
                 "call-statement",
                 "cardinality",
                 "display",
+                "bitwise",
+                "if-binding",
+                "lambda-name-spec",
+                "let-comprehension",
+                "quantifier-untyped",
+                "statement-display",
             ]
         )
         self.kinds[kind] += 1
@@ -209,12 +257,12 @@ class Generator:
         if kind == "quantifier":
             tail = self.expression(d)
             head = pick.choice(["forall z ::", "exists z: int ::", "forall z, w | {} ::"])
-            head = head.replace("{}", self.inner(d).text)
+            head = head.replace("{}", self.ranged(d).text)
             return Expr(f"{head} {tail.text}", open=tail.open)
         if kind == "comprehension":
             tail = self.expression(d)
             head = pick.choice(["set z | {} ::", "map z: int | {} ::", "iset z | {} ::"])
-            head = head.replace("{}", self.inner(d).text)
+            head = head.replace("{}", self.ranged(d).text)
             return Expr(f"{head} {tail.text}", open=tail.open)
         if kind == "lambda":
             tail = self.expression(d)
@@ -247,61 +295,340 @@ class Generator:
             # Adjacent bars would be the `||` operator.
             text = self.closed(d).text
             return Expr(f"|({text})|" if "|" in {text[0], text[-1]} else f"|{text}|", True)
+        if kind == "bitwise":
+            operator = pick.choice([BITOR, BITOR, "&", "^"])
+            return Expr(f"{self.closed(d).text} {operator} {self.closed(d).text} {BITOR} b")
+        if kind == "if-binding":
+            tail = self.expression(d)
+            head = pick.choice(["v :|", "v: int :|", "v, w :|", "v: int, w :|"])
+            text = f"if {head} {self.expression(d).text} then {self.expression(d).text}"
+            return Expr(f"{text} else {tail.text}", open=tail.open)
+        if kind == "lambda-name-spec":
+            tail = self.expression(d)
+            specs = [
+                pick.choice([f"requires {self.spec(d)}", f"reads {self.spec(d)}", "reads *"])
+                for _ in range(pick.randint(1, 2))
+            ]
+            return Expr(f"z {' '.join(specs)} => {tail.text}", open=tail.open)
+        if kind == "let-comprehension":
+            tail = self.expression(d)
+            head = pick.choice(["set z |", "set z: int |", "iset z, w |", "ghost var t := set z |"])
+            head = head if head.startswith("ghost") else f"var s := {head}"
+            return Expr(f"{head} {self.ranged(d).text}; {tail.text}", open=tail.open)
+        if kind == "quantifier-untyped":
+            tail = self.expression(d)
+            head = pick.choice(
+                [
+                    "forall z, w ::",
+                    "exists z, w ::",
+                    "forall z: int, w ::",
+                    "exists z, w | {} ::",
+                    "forall z: int, w | {} ::",
+                    "forall u, z, w | {} ::",
+                ]
+            )
+            head = head.replace("{}", self.ranged(d).text)
+            return Expr(f"{head} {tail.text}", open=tail.open)
+        if kind == "statement-display":
+            display = pick.choice(
+                ["{}", "{1}", "{x, 1}", "[x]", "map[1 := 2]", "multiset{1}", "iset{}", "{{}}"]
+            )
+            lead = pick.choice(
+                [
+                    "K();",
+                    "K();",
+                    "c.K(x);",
+                    f"assert {self.inner(d).text};",
+                    f"expect {self.inner(d).text};",
+                    "reveal P();",
+                    "calc { 1; == { K(); } 1; }",
+                    f"var v := {self.inner(d).text};",
+                ]
+            )
+            # After a call the `;` belongs to the scan, which sees a brace next.
+            call = lead in {"K();", "c.K(x);"}
+            return Expr(f"{lead} {display}", open="statement" if call else None)
         items = f"{self.expression(d).text}, {self.expression(d).text}"
         return Expr(pick.choice([f"[{items}]", f"{{{items}}}", f"({items})"]), True)
 
 
-# Header position -> (text before the expression, text after it up to the last
-# clause, rule, line, ends without a body, end with a real body).
-POSITIONS: dict[str, tuple[str, str, str, int, list[str], str]] = {
-    "declaration-requires": (
-        "lemma L()\n  requires ",
-        "\n  ensures false",
-        "dafny-bodyless-proof",
-        1,
-        ["", "\n", "\nlemma G() { }\n"],
-        "\n{ }\nlemma G() { }\n",
+class Position(NamedTuple):
+    category: str
+    # The text before the expression, and after it up to the last clause.
+    before: str
+    after: str
+    rule: str
+    line: int
+    # Ends without a body. Empty where a missing body is not an obligation.
+    ends: tuple[str, ...]
+    # Ends with a real body.
+    bodies: tuple[str, ...]
+    # A statement expression must be parenthesized here.
+    delimited: bool = False
+    # A bitwise `|` must be parenthesized here.
+    ranged: bool = False
+
+
+PROOF = "dafny-bodyless-proof"
+LOOP = "dafny-bodyless-loop"
+FORALL = "dafny-bodyless-forall"
+LISTS = {"decreases", "reads", "modifies", "yield reads", "yield modifies"}
+# What follows a top-level declaration without a body, and what follows a body.
+NEXT = (
+    "",
+    "\n",
+    "\nlemma G() { }\n",
+    "\nghost method G(ghost g: int) { }\n",
+    "\nfunction G(ghost g: int): int { 1 }\n",
+    "\nstatic const G := 1\n",
+)
+AFTER_BODY = ("\n", "\nlemma G() { }\n", "\nghost predicate G(ghost g: int) { true }\n")
+# The same inside a class.
+MEMBER = (
+    "\n}\n",
+    "\n  method G(ghost g: int) { }\n}\n",
+    "\n  ghost var v: int\n}\n",
+    "\n  var v: int\n}\n",
+    "\n  static function G(ghost g: int): int { 1 }\n}\n",
+)
+AFTER_MEMBER = ("\n}\n", "\n  ghost var v: int\n}\n", "\n  static method G() { }\n}\n")
+# Declaration kind -> (text before it, signature, clause kinds, body, in a class).
+DECLARATIONS: dict[str, tuple[str, str, tuple[str, ...], str, bool]] = {
+    "lemma": (
+        "",
+        "lemma L<T>(x: T, y: int) returns (r: int)",
+        ("requires", "ensures"),
+        "{ }",
+        False,
     ),
-    "declaration-ensures": (
-        "function F(x: int): int\n  ensures ",
-        "\n  ensures false",
-        "dafny-bodyless-proof",
-        1,
-        ["", "\nmethod G() { }\n"],
-        "\n{ 1 }\n",
+    "twostate-lemma": ("", "twostate lemma L(c: C)", ("ensures", "decreases"), "{ }", False),
+    "method": (
+        "",
+        "method M(ghost g: int, x: int) returns (ghost r: int, s: int)",
+        ("requires", "ensures", "modifies", "decreases"),
+        "{ }",
+        False,
     ),
-    "forall-range": (
-        "lemma L() {\n  forall i: int | ",
-        "\n    ensures false",
-        "dafny-bodyless-forall",
-        2,
-        ["\n}\n", "\n  K();\n}\n"],
-        "\n  { K(); }\n  K();\n}\n",
+    "ghost-method": ("", "ghost method M(x: int)", ("requires", "modifies"), "{ }", False),
+    "function": (
+        "",
+        "function F(ghost g: int, x: int): int",
+        ("requires", "ensures", "reads", "decreases"),
+        "{ 1 }",
+        False,
     ),
-    "forall-clause": (
-        "lemma L() {\n  forall i: int | i > 0\n    ensures ",
-        "\n    ensures false",
-        "dafny-bodyless-forall",
-        2,
-        ["\n}\n", "\n  K();\n}\n"],
-        "\n  { }\n}\n",
+    "predicate": (
+        "",
+        "predicate P(ghost g: int)",
+        ("requires", "ensures", "reads", "decreases"),
+        "{ true }",
+        False,
     ),
-    "loop-guard": (
-        "method M() {\n  while ",
-        "\n    invariant 1 == 1",
-        "dafny-bodyless-loop",
-        2,
-        ["\n}\n", "\n  K();\n}\n"],
-        "\n  { K(); }\n}\n",
+    "least-predicate": (
+        "",
+        "least predicate P(x: int)",
+        ("requires", "ensures"),
+        "{ true }",
+        False,
     ),
-    "loop-clause": (
-        "method M() {\n  while x > 0\n    invariant ",
-        "\n    decreases x",
-        "dafny-bodyless-loop",
-        2,
-        ["\n}\n", "\n  x := 1;\n}\n"],
-        "\n  { x := x - 1; }\n}\n",
+    "constructor": (
+        "class C {\n  ",
+        "constructor (ghost g: int, x: int)",
+        ("requires", "ensures", "modifies"),
+        "{ }",
+        True,
     ),
+    "static-method": (
+        "class C {\n  ",
+        "static method M(a: array<int>, ghost g: int) returns (ghost r: int)",
+        ("ensures", "modifies"),
+        "{ }",
+        True,
+    ),
+    "iterator": (
+        "",
+        "iterator I(ghost g: int, x: int) yields (ghost y: int, z: int)",
+        (
+            "requires",
+            "ensures",
+            "yield requires",
+            "yield ensures",
+            "reads",
+            "modifies",
+            "decreases",
+        ),
+        "{ }",
+        False,
+    ),
+}
+
+
+def clause_forms(clause: str) -> list[tuple[str, str, str]]:
+    """Name, text before and text after the expression for each form of a clause."""
+    forms = [(clause, f"{clause} ", "")]
+    if clause in LISTS:
+        first = "x" if clause == "decreases" else "c`f"
+        forms.append((f"{clause}-last", f"{clause} {first}, 1, ", ""))
+        forms.append((f"{clause}-first", f"{clause} ", ", x, a"))
+    return forms
+
+
+def build_positions() -> dict[str, Position]:
+    positions: dict[str, Position] = {}
+    for kind, (prefix, signature, clauses, body, member) in DECLARATIONS.items():
+        line = prefix.count("\n") + 1
+        ends = MEMBER if member else NEXT
+        bodies = tuple(f"\n{body}{end}" for end in (AFTER_MEMBER if member else AFTER_BODY))
+        head = f"{prefix}{signature}\n  "
+        for clause in clauses:
+            for name, before, after in clause_forms(clause):
+                positions[f"{kind}/{name}"] = Position(
+                    "declaration",
+                    head + before,
+                    f"{after}\n  ensures false",
+                    PROOF,
+                    line,
+                    ends,
+                    bodies,
+                )
+                positions[f"{kind}/{name}/terminal"] = Position(
+                    "declaration",
+                    f"{head}ensures false\n  {before}",
+                    after,
+                    PROOF,
+                    line,
+                    ends,
+                    bodies,
+                )
+    method = "method M() {\n  "
+    no_loop = ("\n}\n", "\n  K();\n}\n", "\n  x := 1;\n}\n")
+    loop_bodies = ("\n  { K(); }\n}\n", "\n  { x := x - 1; }\n  K();\n}\n")
+    guards = {
+        "while": ("while ", False),
+        "for-bound": ("for i := 0 to ", False),
+        "for-bound-down": ("for i: int := x downto ", False),
+        "for-start": ("for i := ", True),
+    }
+    for name, (before, delimited) in guards.items():
+        after = " to 3" if delimited else ""
+        positions[f"{name}/guard"] = Position(
+            "loop-guard",
+            method + before,
+            f"{after}\n    invariant 1 == 1",
+            LOOP,
+            2,
+            no_loop,
+            loop_bodies,
+            delimited,
+        )
+        positions[f"{name}/guard/terminal"] = Position(
+            "loop-guard", method + before, after, LOOP, 2, no_loop, loop_bodies, delimited
+        )
+    for loop in ["while x > 0", "for i := 0 to 3"]:
+        kind = loop.split()[0]
+        for clause in ["invariant", "decreases", "modifies"]:
+            for name, before, after in clause_forms(clause):
+                head = f"{method}{loop}\n    "
+                positions[f"{kind}/{name}"] = Position(
+                    "loop-clause",
+                    head + before,
+                    f"{after}\n    invariant 1 == 1",
+                    LOOP,
+                    2,
+                    no_loop,
+                    loop_bodies,
+                )
+                positions[f"{kind}/{name}/terminal"] = Position(
+                    "loop-clause",
+                    f"{head}invariant 1 == 1\n    {before}",
+                    after,
+                    LOOP,
+                    2,
+                    no_loop,
+                    loop_bodies,
+                )
+    lemma = "lemma L() {\n  "
+    no_forall = ("\n}\n", "\n  K();\n}\n")
+    forall_bodies = ("\n  { K(); }\n  K();\n}\n", "\n  { }\n}\n")
+    for name, variables in {"typed": "i: int", "untyped": "i, j", "mixed": "i: int, j"}.items():
+        positions[f"forall-{name}/range"] = Position(
+            "forall-range",
+            f"{lemma}forall {variables} | ",
+            "\n    ensures false",
+            FORALL,
+            2,
+            no_forall,
+            forall_bodies,
+            ranged=True,
+        )
+        # Without an `ensures` a `forall` statement has no obligation.
+        positions[f"forall-{name}/range/terminal"] = Position(
+            "forall-range",
+            f"{lemma}forall {variables} | ",
+            "",
+            FORALL,
+            2,
+            (),
+            forall_bodies,
+            ranged=True,
+        )
+    heads = {
+        "typed": "forall i: int | i > 0",
+        "untyped": "forall i, j",
+        "untyped-range": "forall i, j | i < j",
+        "parenthesized": "forall (i, j)",
+    }
+    for name, head in heads.items():
+        positions[f"forall-{name}/ensures"] = Position(
+            "forall-clause",
+            f"{lemma}{head}\n    ensures ",
+            "\n    ensures false",
+            FORALL,
+            2,
+            no_forall,
+            forall_bodies,
+        )
+        positions[f"forall-{name}/ensures/terminal"] = Position(
+            "forall-clause",
+            f"{lemma}{head}\n    ensures false\n    ensures ",
+            "",
+            FORALL,
+            2,
+            no_forall,
+            forall_bodies,
+        )
+    return positions
+
+
+POSITIONS = build_positions()
+CASES = PER_POSITION * len(POSITIONS)
+# Every shape that a review has named must really be generated.
+REQUIRED_KINDS = {
+    "bitwise",
+    "call-statement",
+    "if-binding",
+    "lambda-name-spec",
+    "lambda-spec",
+    "let-comprehension",
+    "quantifier-untyped",
+    "statement-display",
+}
+REQUIRED_POSITIONS = {
+    "method/requires/terminal",
+    "method/modifies-first",
+    "function/reads-last/terminal",
+    "predicate/ensures/terminal",
+    "constructor/modifies/terminal",
+    "iterator/yield ensures/terminal",
+    "iterator/decreases/terminal",
+    "lemma/requires/terminal",
+    "while/guard/terminal",
+    "while/decreases/terminal",
+    "for-start/guard",
+    "for-bound/guard/terminal",
+    "for/modifies-first/terminal",
+    "forall-untyped/range",
+    "forall-untyped/ensures/terminal",
 }
 
 
@@ -316,9 +643,33 @@ def missing_bodies(source: str) -> Hits:
 def test_generated_expressions_parse_to_their_end() -> None:
     generator = Generator(SEED)
     for _ in range(PARSE_CASES):
-        text = generator.expression(MAX_DEPTH).text
+        e = generator.expression(MAX_DEPTH)
+        text = emit(e.text)
         tokens = dafny_vacuity.lex(f"({text}) ensures")
         assert parse_expression(tokens, 0) == len(tokens) - 1, text
+        if e.open is None:
+            # Undelimited, the expression still ends in front of a clause or a body.
+            for tail in ["ensures", "{"]:
+                tokens = dafny_vacuity.lex(f"{text} {tail}")
+                assert parse_expression(tokens, 0) == len(tokens) - 1, text
+    assert set(generator.kinds) >= REQUIRED_KINDS
+
+
+def test_positions_cover_every_header() -> None:
+    assert set(POSITIONS) >= REQUIRED_POSITIONS
+    kinds = {name.split("/")[0] for name in POSITIONS}
+    assert set(DECLARATIONS) <= kinds
+    for kind in ["method", "function", "predicate", "constructor", "iterator", "lemma"]:
+        assert f"{kind}/ensures/terminal" in POSITIONS
+    signatures = " ".join(signature for _prefix, signature, *_rest in DECLARATIONS.values())
+    for part in ["(ghost g: int", "returns (ghost r: int", "yields (ghost y: int"]:
+        assert part in signatures
+    # Every clause kind has a terminal position, and every list clause a list.
+    for clause in ["requires", "ensures", "reads", "modifies", "decreases", "invariant"]:
+        assert any(name.endswith(f"/{clause}/terminal") for name in POSITIONS), clause
+    for clause in ["reads", "modifies", "decreases"]:
+        assert any(name.endswith(f"/{clause}-first/terminal") for name in POSITIONS), clause
+        assert any(name.endswith(f"/{clause}-last/terminal") for name in POSITIONS), clause
 
 
 def test_grammar_fuzz() -> None:
@@ -326,24 +677,37 @@ def test_grammar_fuzz() -> None:
     names = sorted(POSITIONS)
     hidden: list[str] = []
     unexpected: list[str] = []
-    exceptions = 0
+    exceptions: Counter[str] = Counter()
     for case in range(CASES):
-        position = names[case % len(names)]
-        before, after, rule, line, ends, body = POSITIONS[position]
+        name = names[case % len(names)]
+        turn = case // len(names)
+        position = POSITIONS[name]
         e = generator.expression(MAX_DEPTH)
-        header = before + e.text + after
-        flagged = [(rule, line)]
+        text, opened = e.text, e.open
+        if (position.delimited and opened) or (position.ranged and exposed_bar(text)):
+            text, opened = f"({text})", None
+        header = position.before + emit(text) + position.after
+        flagged = [(position.rule, position.line)]
         # A `forall` nested in the expression may be reported as well, never instead.
-        end = ends[case // len(names) % len(ends)]
-        if flagged[0] not in missing_bodies(header + end):
-            hidden.append(header + end)
-        excepted = e.open == "statement" and (position, "open-statement") in EXCEPTIONS
-        exceptions += excepted
+        if position.ends:
+            end = position.ends[turn % len(position.ends)]
+            if flagged[0] not in missing_bodies(header + end):
+                hidden.append(header + end)
+        excepted = opened == "statement" and (position.category, "open-statement") in EXCEPTIONS
+        exceptions[position.category] += excepted
+        body = position.bodies[turn % len(position.bodies)]
         if missing_bodies(header + body) != (flagged if excepted else []):
             unexpected.append(header + body)
     assert not hidden, f"{len(hidden)} missing bodies hidden, first:\n{hidden[0]}"
     assert not unexpected, f"{len(unexpected)} real bodies misjudged, first:\n{unexpected[0]}"
     # The corpus really exercises the constructs and the exceptions stay rare.
     assert CASES >= 5000
+    assert set(generator.kinds) >= REQUIRED_KINDS
     assert min(generator.kinds.values()) >= 200, generator.kinds
-    assert 0 < exceptions < CASES // 20, exceptions
+    assert set(exceptions) <= {category for category, _property in EXCEPTIONS} | {
+        "declaration",
+        "loop-guard",
+        "forall-range",
+    }
+    assert exceptions["declaration"] == exceptions["loop-guard"] == exceptions["forall-range"] == 0
+    assert 0 < sum(exceptions.values()) < CASES // 20, exceptions

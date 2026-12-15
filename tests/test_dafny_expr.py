@@ -2,7 +2,7 @@
 
 import pytest
 
-from shadow_stack.dafny_expr import ParseError, parse_expression
+from shadow_stack.dafny_expr import ParseError, Parser, parse_expression
 from shadow_stack.dafny_vacuity import lex
 
 
@@ -285,3 +285,41 @@ def test_start_index_and_attribute_free_streams() -> None:
     assert parse_expression(tokens, 8) == 9
     # The scanner strips `@L(...)` labels as attributes, leaving a bare word.
     assert rest("old == fresh") == ""
+
+
+@pytest.mark.parametrize(
+    ("source", "call"),
+    [
+        ("K();", True),
+        ("a.K(x);", True),
+        ("K<int>(x);", True),
+        ("F(1)(2);", True),
+        ("a[0](1);", True),
+        ("(f)(x);", True),
+        ("P#[k](x);", True),
+        ("z => K();", True),
+        ("forall z :: K();", True),
+        ("if b then 1 else K();", True),
+        ("var v := 1; K();", True),
+        ("x > K();", False),
+        ("(K());", False),
+        ("!K();", False),
+        ("K() as int;", False),
+        ("K().f;", False),
+        ("a[K()];", False),
+        ("x;", False),
+        ("old(x);", False),
+        ("fresh(x);", False),
+        ("unchanged(x);", False),
+        (
+            "F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(F(x))))))))))))))))))))))))))))));",
+            True,
+        ),
+    ],
+)
+def test_expressions_that_are_exactly_a_call(source: str, call: bool) -> None:
+    tokens = lex(source)
+    parser = Parser(tokens)
+    end = parser.expression(0)
+    assert end == len(tokens) - 1
+    assert (end in parser.calls) == call
