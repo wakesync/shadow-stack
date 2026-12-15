@@ -1,0 +1,417 @@
+"""Recursive-descent parser for Dafny expressions over the vacuity token stream.
+
+The parser answers one question: where does the expression that starts at a
+given token end? It builds no tree. It reads the tokens produced by
+``dafny_vacuity.lex`` (or the attribute-free stream of the scanner) and either
+returns the index of the first token after the expression or raises
+``ParseError``. It never guesses: a caller that cannot parse a header must treat
+the header as unverified.
+
+Three context flags mirror the flags of the reference grammar:
+
+* ``semi``: a ``;`` continues a statement expression (``K(); e``). It is set
+  inside brackets and in the ``then`` arm of an ``if``, where the end of the
+  expression is delimited anyway, and is left to the caller at the top level.
+* ``bar``: ``|`` is a bitwise operator. It is cleared inside a cardinality and
+  in the range of a quantifier or comprehension, and set again inside brackets.
+* ``lam``: a lambda may start here. It is cleared in the ``requires`` and
+  ``reads`` specifications of a lambda, and set again inside brackets.
+
+A brace is consumed only where an operand is expected (a display, a ``match``
+block, a ``calc`` or ``by`` block). No operator starts with a brace, so the
+parser always stops in front of a brace that follows a complete expression.
+"""
+
+from __future__ import annotations
+
+from typing import NamedTuple, NoReturn
+
+from shadow_stack.dafny_vacuity import (
+    TERMINATING_KEYWORDS,
+    Token,
+    bracket_pairs,
+    type_end,
+)
+
+
+class ParseError(Exception):
+    """The tokens at ``index`` do not continue a well-formed expression."""
+
+    def __init__(self, index: int, message: str) -> None:
+        super().__init__(f"token {index}: {message}")
+        self.index = index
+
+
+class Context(NamedTuple):
+    semi: bool = False
+    bar: bool = True
+    lam: bool = True
+    # Read `e as T<A, B> {` as comparisons, as comma-separated clauses require.
+    cautious: bool = False
+
+
+_BRACKETED = Context(semi=True)
+_CLOSE = {"(": ")", "[": "]", "{": "}"}
+_BINARY = {
+    "<==>",
+    "==>",
+    "<==",
+    "&&",
+    "||",
+    "==",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "in",
+    "!in",
+    "!!",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "&",
+    "^",
+}
+_UNARY = {"-", "!", "!!"}
+_BINDINGS = {":=", ":|", ":-"}
+_QUANTIFIERS = {"forall", "exists"}
+_COMPREHENSIONS = {"set", "iset", "map", "imap"}
+_DISPLAYS = _COMPREHENSIONS | {"multiset"}
+_CALC_OPERATORS = {"==", "!=", "<", ">", "<=", ">=", "<==>", "==>", "<=="}
+# What may follow the `>` of explicit type arguments in an expression.
+_AFTER_TYPE_ARGUMENTS = {"(", ".", ")", "]", ",", ";", "==", "!="}
+_LAMBDA_AFTER_PARAMETERS = {"=>", "requires", "reads"}
+_SEPARATORS = {"(": {",", ":="}, "[": {",", ":=", "..", ":"}, "{": {",", ":="}}
+# Reserved words that never start an operand. The words that do are handled
+# before this set is consulted.
+_NOT_OPERANDS = TERMINATING_KEYWORDS | {"new", "then", "else"}
+
+
+class Parser:
+    """Expression parser over one token list. Every method returns an end index."""
+
+    def __init__(self, tokens: list[Token], pairs: dict[int, int] | None = None) -> None:
+        self.tokens = tokens
+        self.pairs = bracket_pairs(tokens) if pairs is None else pairs
+
+    def at(self, i: int) -> str:
+        return self.tokens[i].text if 0 <= i < len(self.tokens) else ""
+
+    def fail(self, i: int, message: str) -> NoReturn:
+        raise ParseError(i, f"{message}, found {self.at(i) or 'end of input'!r}")
+
+    def expect(self, i: int, text: str) -> int:
+        if self.at(i) != text:
+            self.fail(i, f"expected {text!r}")
+        return i + 1
+
+    def close(self, i: int) -> int:
+        """Return the index of the bracket that closes the one at `i`."""
+        if i not in self.pairs:
+            self.fail(i, "unbalanced bracket")
+        return self.pairs[i]
+
+    def is_identifier(self, i: int) -> bool:
+        if not 0 <= i < len(self.tokens):
+            return False
+        t = self.tokens[i]
+        return t.kind == "word" and not t.text[0].isdigit() and t.text not in _NOT_OPERANDS
+
+    def attributes(self, i: int) -> int:
+        while self.at(i) == "{" and self.at(i + 1) == ":":
+            i = self.close(i) + 1
+        return i
+
+    def expression(self, i: int, ctx: Context | None = None) -> int:
+        """Parse one expression at `i`, with `S; e` continuations where allowed."""
+        ctx = ctx or Context()
+        i = self.chain(i, ctx)
+        while ctx.semi and self.at(i) == ";" and self.at(i + 1) not in {"", ")", "]", "}"}:
+            i = self.chain(i + 1, ctx)
+        return i
+
+    def chain(self, i: int, ctx: Context) -> int:
+        """Operands joined by binary operators. Precedence cannot move the end."""
+        if self.at(i) in {"&&", "||"}:
+            i += 1
+        i = self.unary(i, ctx)
+        while True:
+            word = self.at(i)
+            if word in {"as", "is"}:
+                end = type_end(self.tokens, self.pairs, i + 1, ctx.cautious)
+                if end is None:
+                    self.fail(i + 1, "expected a type")
+                i = end
+            elif word in _BINARY or (word == "|" and ctx.bar):
+                j = i + 1
+                if word in {"<", ">"} and self.at(j) == word and self.adjacent(i):
+                    j += 1  # A shift.
+                elif word in {"==", "!="} and self.at(j) == "#" and self.at(j + 1) == "[":
+                    j = self.group(j + 1)  # A prefix equality.
+                i = self.unary(j, ctx)
+            else:
+                return i
+
+    def adjacent(self, i: int) -> bool:
+        a, b = self.tokens[i], self.tokens[i + 1]
+        return a.offset >= 0 and b.offset == a.offset + len(a.text)
+
+    def unary(self, i: int, ctx: Context) -> int:
+        while self.at(i) in _UNARY:
+            i += 1
+        return self.primary(i, ctx)
+
+    def primary(self, i: int, ctx: Context) -> int:
+        if i >= len(self.tokens):
+            self.fail(i, "expected an operand")
+        t = self.tokens[i]
+        word = t.text
+        if t.kind == "literal":
+            return self.suffixes(i + 1)
+        if t.kind == "malformed":
+            self.fail(i, "malformed token")
+        if t.kind == "symbol":
+            return self.symbol(i, ctx)
+        if word[0].isdigit():
+            if self.at(i + 1) == "." and self.at(i + 2)[:1].isdigit():
+                return i + 3
+            return i + 1
+        if word == "if":
+            j = self.expression(i + 1, ctx._replace(semi=False, lam=True))
+            j = self.expect(j, "then")
+            j = self.expression(j, ctx._replace(semi=True, lam=True))
+            return self.expression(self.expect(j, "else"), ctx)
+        if word == "match":
+            return self.match(i, ctx)
+        if word == "var" or (word == "ghost" and self.at(i + 1) == "var"):
+            return self.let(i + (2 if word == "ghost" else 1), ctx)
+        if (word in _DISPLAYS and self.at(i + 1) in {"{", "["}) or (
+            word == "multiset" and self.at(i + 1) == "("
+        ):
+            return self.suffixes(self.group(i + 1))
+        if word in _QUANTIFIERS or word in _COMPREHENSIONS:
+            return self.binder(i, ctx)
+        if word in {"assert", "assume", "expect"}:
+            return self.assertion(i, ctx)
+        if word == "reveal":
+            j = i + 1
+            while self.at(j) != ";":
+                if self.at(j) in {"", "{", "}"}:
+                    self.fail(j, "expected ';'")
+                j = self.close(j) + 1 if self.at(j) in _CLOSE else j + 1
+            return self.expression(j + 1, ctx)
+        if word == "calc":
+            j = self.attributes(i + 1)
+            if self.at(j) in _CALC_OPERATORS:
+                j += 1
+                if self.at(j) == "#" and self.at(j + 1) == "[":
+                    j = self.group(j + 1)
+            if self.at(j) != "{":
+                self.fail(j, "expected a calc block")
+            return self.expression(self.close(j) + 1, ctx)
+        if word in _NOT_OPERANDS:
+            self.fail(i, "expected an operand")
+        if ctx.lam and self.at(i + 1) == "=>":
+            return self.expression(i + 2, ctx)
+        return self.suffixes(i + 1)
+
+    def symbol(self, i: int, ctx: Context) -> int:
+        word = self.tokens[i].text
+        if word == "(":
+            end = self.close(i)
+            if ctx.lam and self.at(end + 1) in _LAMBDA_AFTER_PARAMETERS:
+                try:
+                    return self.lambda_tail(end + 1, ctx)
+                except ParseError:
+                    pass  # A parenthesized operand followed by a header clause.
+            return self.suffixes(self.group(i))
+        if word in {"[", "{"}:
+            return self.suffixes(self.group(i))
+        if word == "|":
+            j = self.expression(i + 1, Context(bar=False))
+            return self.suffixes(self.expect(j, "|"))
+        if word == "...":
+            return i + 1
+        if word == "`" and self.is_identifier(i + 1):
+            return i + 2
+        if word == ":-":
+            j = self.expression(i + 1, ctx._replace(semi=False))
+            return self.expression(self.expect(j, ";"), ctx)
+        self.fail(i, "expected an operand")
+
+    def lambda_tail(self, i: int, ctx: Context) -> int:
+        """The specifications, arrow and body that follow lambda parameters."""
+        spec = ctx._replace(semi=False, lam=False)
+        while self.at(i) in {"requires", "reads"}:
+            i = i + 2 if self.at(i + 1) == "*" else self.expression(i + 1, spec)
+        return self.expression(self.expect(i, "=>"), ctx)
+
+    def group(self, i: int) -> int:
+        """Parse the bracketed list opening at `i` and return the index after it."""
+        end = self.close(i)
+        separators = _SEPARATORS[self.tokens[i].text]
+        j = i + 1
+        while j < end:
+            if self.at(j) in separators:
+                j += 1
+                continue
+            if self.at(j) == "ghost" and self.at(j + 1) != "var":
+                j += 1
+            j = self.expression(j, _BRACKETED)
+            if j < end and self.at(j) not in separators:
+                self.fail(j, "expected a separator")
+        if j != end:
+            self.fail(j, "unbalanced bracket")
+        return end + 1
+
+    def suffixes(self, i: int) -> int:
+        while True:
+            word = self.at(i)
+            if word == ".":
+                if self.at(i + 1) == "(":
+                    i = self.group(i + 1)  # A datatype update.
+                elif i + 1 < len(self.tokens) and self.tokens[i + 1].kind == "word":
+                    i += 2
+                else:
+                    self.fail(i + 1, "expected a member name")
+            elif word in {"(", "["}:
+                i = self.group(i)
+            elif word == "<":
+                end = self.type_arguments(i)
+                if end is None:
+                    return i
+                i = end
+            elif (
+                word in {"`", "@"}
+                and i + 1 < len(self.tokens)
+                and self.tokens[i + 1].kind == "word"
+            ):
+                i += 2
+            elif word == "#" and self.at(i + 1) == "[":
+                i = self.group(i + 1)
+            else:
+                return i
+
+    def type_arguments(self, i: int) -> int | None:
+        """Return the index after the `<...>` at `i` if it is a type argument list."""
+        if self.tokens[i - 1].kind != "word":
+            return None
+        j = type_end(self.tokens, self.pairs, i + 1, False)
+        while j is not None and self.at(j) == ",":
+            j = type_end(self.tokens, self.pairs, j + 1, False)
+        if j is None or self.at(j) != ">" or self.at(j + 1) not in _AFTER_TYPE_ARGUMENTS:
+            return None
+        return j + 1
+
+    def match(self, i: int, ctx: Context) -> int:
+        j = self.expression(i + 1, ctx._replace(semi=False, lam=True))
+        if self.at(j) == "{":
+            end = self.close(j)
+            j += 1
+            while self.at(j) == "case":
+                j = self.case(j, _BRACKETED)
+            if j != end:
+                self.fail(j, "expected 'case'")
+            return end + 1
+        while self.at(j) == "case":
+            j = self.case(j, ctx)
+        return j
+
+    def case(self, i: int, ctx: Context) -> int:
+        j = i + 1
+        while self.at(j) != "=>":
+            if self.at(j) in {"", "{", "}", ";", ")", "]", "case"}:
+                self.fail(j, "expected '=>'")
+            j = self.close(j) + 1 if self.at(j) in _CLOSE else j + 1
+        return self.expression(j + 1, ctx)
+
+    def let(self, i: int, ctx: Context) -> int:
+        """`var pattern := value; body`, from the token after `var`."""
+        j = self.attributes(i)
+        if not (self.is_identifier(j) or self.at(j) == "("):
+            self.fail(j, "expected a pattern")
+        while self.at(j) not in _BINDINGS:
+            word = self.at(j)
+            if word == ":":
+                end = type_end(self.tokens, self.pairs, j + 1, False)
+                if end is None:
+                    self.fail(j + 1, "expected a type")
+                j = end
+            elif word == "," or self.is_identifier(j):
+                j += 1
+            elif word == "(":
+                j = self.close(j) + 1
+            else:
+                self.fail(j, "expected ':='")
+        value = ctx._replace(semi=False, lam=True)
+        j = self.expression(self.attributes(j + 1), value)
+        while self.at(j) == ",":
+            j = self.expression(j + 1, value)
+        return self.expression(self.expect(j, ";"), ctx)
+
+    def domain(self, i: int, semi: bool = True) -> int:
+        """The bound variables and ranges of a quantifier, after its keyword."""
+        part = Context(semi=semi, bar=False)
+        i = self.attributes(i)
+        while True:
+            if not self.is_identifier(i):
+                self.fail(i, "expected a bound variable")
+            i += 1
+            if self.at(i) == ":":
+                end = type_end(self.tokens, self.pairs, i + 1, False)
+                if end is None:
+                    self.fail(i + 1, "expected a type")
+                i = end
+            if self.at(i) == "<" and self.at(i + 1) == "-":
+                i = self.expression(i + 2, part._replace(semi=False))
+            i = self.attributes(i)
+            if self.at(i) == "|":
+                i = self.expression(i + 1, part)
+            if (
+                self.at(i) == ","
+                and self.is_identifier(i + 1)
+                and self.at(i + 2) in {":", "<", ",", "|", "::"}
+            ):
+                i += 1
+                continue
+            return i
+
+    def binder(self, i: int, ctx: Context) -> int:
+        word = self.tokens[i].text
+        j = self.domain(i + 1)
+        if self.at(j) != "::":
+            if word in {"set", "iset"}:
+                return j
+            self.fail(j, "expected '::'")
+        j = self.expression(j + 1, ctx)
+        if word in {"map", "imap"} and self.at(j) == ":=":
+            j = self.expression(j + 1, ctx)
+        return j
+
+    def assertion(self, i: int, ctx: Context) -> int:
+        word = self.tokens[i].text
+        j = self.attributes(i + 1)
+        if self.is_identifier(j) and self.at(j + 1) == ":":
+            j += 2  # A label.
+        part = ctx._replace(semi=False, lam=True)
+        j = self.expression(j, part)
+        if word == "expect" and self.at(j) == ",":
+            j = self.expression(j + 1, part)
+        if word == "assert" and self.at(j) == "by" and self.at(j + 1) == "{":
+            j = self.close(j + 1) + 1
+            if self.at(j) == ";":
+                j += 1
+        else:
+            j = self.expect(j, ";")
+        return self.expression(j, ctx)
+
+
+def parse_expression(tokens: list[Token], start: int) -> int:
+    """Return the index after the expression at `start`, or raise `ParseError`."""
+    try:
+        return Parser(tokens).expression(start)
+    except RecursionError:
+        raise ParseError(start, "expression is nested too deeply") from None

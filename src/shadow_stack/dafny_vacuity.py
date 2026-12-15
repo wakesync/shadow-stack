@@ -780,6 +780,21 @@ def _lost_tail(
     return ensures, body
 
 
+def lex(text: str) -> list[Token]:
+    """Tokenize `text` and join its multi-character operators, keeping attributes."""
+    return _operators(list(tokenize(text)))
+
+
+def bracket_pairs(tokens: list[Token]) -> dict[int, int]:
+    """Map the index of every balanced opening bracket to its closing bracket."""
+    return _pairs(tokens)
+
+
+def type_end(tokens: list[Token], pairs: dict[int, int], i: int, cautious: bool) -> int | None:
+    """Return the index after the type starting at `i`, or None if none starts there."""
+    return _type_end(tokens, pairs, i, cautious)
+
+
 _SCANNED = _PROOFS | {"forall", "while", "for", "trait", "module"}
 
 
