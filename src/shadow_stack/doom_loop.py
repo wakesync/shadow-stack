@@ -246,7 +246,9 @@ class DoomLoopGuard:
 
         try:
             receipt: Any = json.loads(receipt_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            # Escaped lone surrogates decode successfully but cannot be persisted as UTF-8.
+            json.dumps(receipt, ensure_ascii=False).encode("utf-8")
+        except (OSError, ValueError, RecursionError) as exc:
             return LoopDecision(
                 decision="ESCALATE_MISSING_RECEIPT",
                 should_escalate=True,

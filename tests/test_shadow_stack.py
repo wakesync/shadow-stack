@@ -1974,12 +1974,35 @@ def test_incomplete_passing_receipt_is_not_recorded(tmp_path: Path, reported: li
     assert guard.load_state("bad")["attempts"] == []
 
 
-def test_invalid_utf8_preserves_existing_attempts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("corruption", ["utf8", "nesting", "integer", "run-error", "gate-message"])
+def test_corrupt_receipt_preserves_existing_attempts(tmp_path: Path, corruption: str) -> None:
     guard = _loop_guard(tmp_path)
     receipt = _run_level_receipt(tmp_path, "run.json", gates=[])
     guard.record_attempt(task_id="decode", receipt_path=receipt, diff_text="")
     before = guard.load_state("decode")
-    receipt.write_bytes(b"\xff")
+    if corruption == "utf8":
+        receipt.write_bytes(b"\xff")
+    elif corruption == "nesting":
+        depth = sys.getrecursionlimit() + 1
+        receipt.write_text("[" * depth + "0" + "]" * depth)
+    elif corruption == "integer":
+        prior = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(640)
+            receipt.write_text("1" * 641)
+            decision = guard.record_attempt(task_id="decode", receipt_path=receipt, diff_text="")
+        finally:
+            sys.set_int_max_str_digits(prior)
+        assert decision.decision == "ESCALATE_MISSING_RECEIPT"
+        assert guard.load_state("decode") == before
+        return
+    else:
+        payload = json.loads(receipt.read_text())
+        if corruption == "run-error":
+            payload["error"] = "\ud800"
+        else:
+            payload["gates"] = [{"gate": "lint", "ok": False, "message": "\ud800"}]
+        receipt.write_text(json.dumps(payload))
     decision = guard.record_attempt(task_id="decode", receipt_path=receipt, diff_text="")
     assert decision.decision == "ESCALATE_MISSING_RECEIPT"
     assert guard.load_state("decode") == before
