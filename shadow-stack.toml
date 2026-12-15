@@ -18,6 +18,7 @@ quint_globs = ["specs/**/*.qnt"]
 dafny_globs = ["specs/**/*.dfy"]
 command_files = [
   "shadow-stack.toml",
+  "tests/check_quint_traces.py",
   ".github/workflows/*.yml",
   ".github/workflows/*.yaml",
 ]
@@ -76,7 +77,7 @@ timeout_seconds = 60
 
 [gates.vacuity]
 commands = [["uv", "run", "--locked", "shadow-stack", "vacuity"]]
-inputs = ["specs/**/*", "shadow-stack.toml", ".github/workflows/*.yml"]
+inputs = ["specs/**/*", "tests/check_quint_traces.py", "shadow-stack.toml", ".github/workflows/*.yml"]
 timeout_seconds = 60
 
 [gates.drift]
