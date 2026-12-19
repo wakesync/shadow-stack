@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from shadow_stack.config import load_config
+from shadow_stack.replay import run_adapter
 from shadow_stack.review_fsm import CircuitOpen, Limits, State, advance
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -257,18 +259,37 @@ def test_replay() -> None:
         )
         assert p.returncode == int(flag), p.stderr
         if flag == "1":
-            assert "mutant killed: p2-cap:" in p.stderr
-            assert "inv_no_p2_doom_loop" in p.stderr
-            assert "mutant killed: attrition-point-patch:" in p.stderr
-            assert "inv_no_point_patch_on_attrition" in p.stderr
-            assert "mutant killed: unsafe-merge:" in p.stderr
-            assert "inv_safe_merge" in p.stderr
-            assert "mutant killed: parked-alert:" in p.stderr
-            assert "inv_parked_not_alerting" in p.stderr
-            verdicts = [
-                json.loads(line)
-                for line in p.stderr.splitlines()
-                if line.startswith("{") and "ss_verdict" in line
-            ]
-            assert len(verdicts) == 4
-            assert all(v["ss_verdict"] == "KILLED" for v in verdicts)
+            records = [json.loads(line) for line in p.stdout.splitlines()]
+            assert len(records) == 4
+            assert all(
+                v["ss_verdict"] == 1
+                and v["phase"] == "verdict"
+                and v["trace"] == str(trace)
+                and v["timed_out"] is False
+                for v in records
+            )
+            assert [v["step"] for v in records] == [28, 44, 3, 15]
+
+
+def test_typed_replay() -> None:
+    adapter = next(
+        a for a in load_config(REPO_ROOT).replay.adapters if a.name == "review-lifecycle-itf"
+    )
+    assert adapter.strict_kills and len(adapter.expected_kills) == 4
+    outcome = run_adapter(REPO_ROOT, adapter)
+    assert outcome.verdict == "PASSED", outcome.message
+    assert len(outcome.mutant_results) == 4
+    for r in outcome.mutant_results:
+        assert r.status == "KILLED" and r.killed_by in adapter.expected_kills[r.mutant]
+
+
+def test_zero_budget_sla() -> None:
+    s = State("h", "product", "", 1)
+    parked = advance(s, "PARK", reason="human", now=1)
+    for now in (0, -1, True, float("nan"), float("inf")):
+        with pytest.raises(CircuitOpen):
+            advance(s, "PARK", reason="human", now=now)
+        with pytest.raises(CircuitOpen):
+            advance(parked, "SLA_EXPIRE", now=now)
+    expired = advance(parked, "SLA_EXPIRE", now=1 + 24 * 3600)
+    assert expired.phase == "ESCALATED" and expired.budget == 0

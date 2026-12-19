@@ -1,5 +1,6 @@
-"""Review transitions. Each successful action consumes one unit of budget."""
+"""Review transitions. Each successful action except SLA expiry consumes one unit of budget."""
 
+import math
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -79,24 +80,25 @@ def advance(
     now: float = 0,
     receipt_digest: str = "",
 ) -> State:
-    if s.budget <= 0:
+    if action in ("PARK", "SLA_EXPIRE") and (
+        type(now) not in (int, float) or now <= 0 or not math.isfinite(now)
+    ):
         raise CircuitOpen(s.phase)
     if action == "SLA_EXPIRE":
         if (
             s.phase == "PARKED_ON_HUMAN"
             and not s.sla_expired
-            and (now <= 0 or now - s.parked_at >= limits.parked_sla_hours * 3600)
+            and now - s.parked_at >= limits.parked_sla_hours * 3600
         ):
             return replace(
                 s,
-                budget=s.budget - 1,
                 phase="ESCALATED",
                 sla_expired=True,
                 alert=True,
                 signal="ESCALATE_MODEL_TIER",
             )
         raise CircuitOpen(action)
-    if s.phase in ("MERGED", "ESCALATED", "PARKED_ON_HUMAN"):
+    if s.budget <= 0 or s.phase in ("MERGED", "ESCALATED", "PARKED_ON_HUMAN"):
         raise CircuitOpen(s.phase)
     n = replace(s, budget=s.budget - 1, signal="")
     if action == "PARK" and reason.strip():
@@ -175,16 +177,21 @@ def advance(
         and s.streak < 2
     ):
         n = replace(n, followup=reason.strip(), phase="AWAITING_REVIEW")
-    elif action == "CI_GREEN":
+    elif action == "CI_GREEN" and not s.ci and s.phase != "READY_TO_MERGE":
         n = replace(n, ci=True, ci_receipt_digest=receipt_digest or s.ci_receipt_digest)
-    elif action == "TIMEOUT" and brief and brief != s.failed_brief:
+    elif (
+        action == "TIMEOUT"
+        and s.phase in ("AWAITING_REVIEW", "FIX_REQUIRED", "REWRITE_REQUIRED")
+        and brief
+        and brief != s.failed_brief
+    ):
         n = replace(
             n,
             timeouts=s.timeouts + 1,
             failed_brief=brief,
             phase="SPLIT_AND_SIGNOFF" if s.timeouts + 1 >= limits.max_timeouts else s.phase,
         )
-    elif action == "SPLIT":
+    elif action == "SPLIT" and s.phase != "SPLIT_AND_SIGNOFF":
         n = replace(n, phase="SPLIT_AND_SIGNOFF")
     elif action in ("SPAWN_FIX", "REWRITE", "CI_REBASE") and head and head != s.head:
         if s.failed_brief and (not brief or brief == s.failed_brief):

@@ -5,11 +5,11 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import re
 import subprocess
 import sys
 import time
 from dataclasses import asdict
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -71,52 +71,113 @@ def loop(raw: Data, root: Path) -> Limits:
     return limits
 
 
-def _parse_expiry_epoch(raw_value: Any) -> float:
-    if isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
-        return float(raw_value)
-    if isinstance(raw_value, str) and raw_value.strip():
-        iso = raw_value.strip()
-        if iso.endswith("Z"):
-            iso = iso[:-1] + "+00:00"
-        dt = datetime.fromisoformat(iso)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
-        return dt.timestamp()
-    raise ValueError("invalid waiver expiry timestamp")
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
 
 
-def verify_gate_receipt(data: Data, expected_head: str, *, now: float | None = None) -> str:
+def _closed(value: Any, fields: str, optional: str = "") -> Data:
+    required = set(fields.split())
+    if not isinstance(value, dict):
+        raise ValueError("expected receipt object")
+    obj = cast(Data, value)
+    if not required <= obj.keys() <= required.union(optional.split()):
+        raise ValueError(f"invalid receipt fields: {fields}")
+    return obj
+
+
+def _hash(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _validate_gate(raw: Any) -> None:
+    gate = _closed(
+        raw,
+        "gate verdict ok tree_clean cache_hit status exit duration executed_counts outputs_digest commands",
+        "duration_seconds cached_from_run error",
+    )
+    counts = _closed(gate["executed_counts"], "discovered executed skipped")
+    if (
+        gate["status"] != "PASSED"
+        or type(gate["exit"]) is not int
+        or gate["exit"] != 0
+        or type(gate["cache_hit"]) is not bool
+        or not _hash(gate["outputs_digest"])
+        or any(type(v) is not int or v < 0 for v in counts.values())
+        or any(
+            type(gate[k]) not in (int, float) or gate[k] < 0
+            for k in ("duration", "duration_seconds")
+            if k in gate
+        )
+        or any(not isinstance(gate[k], str) for k in ("cached_from_run", "error") if k in gate)
+    ):
+        raise ValueError("invalid passing gate")
+    commands = gate["commands"]
+    if not isinstance(commands, list) or not commands:
+        raise ValueError("missing gate commands")
+    for item in cast(list[Any], commands):
+        cmd = _closed(item, "cmd stdout stderr returncode timed_out")
+        if (
+            type(cmd["returncode"]) is not int
+            or cmd["returncode"] != 0
+            or cmd["timed_out"] is not False
+            or not isinstance(cmd["cmd"], list)
+            or not all(isinstance(arg, str) for arg in cast(list[Any], cmd["cmd"]))
+            or not isinstance(cmd["stdout"], str)
+            or not isinstance(cmd["stderr"], str)
+        ):
+            raise ValueError("invalid passing command")
+
+
+def verify_gate_receipt(
+    data: Data, expected_head: str, *, required_targets: list[str] | None = None
+) -> str:
     """Validate a v1 head-bound or v2 gate receipt against expected_head and return its SHA-256."""
     schema_version = data.get("schema_version")
-    current_ts = time.time() if now is None else now
-    ok, errors = verify_receipt(data)
+    if type(schema_version) is not int or data.get("waivers", []) != []:
+        raise ValueError("invalid gate receipt version or waivers")
+    ok, errors = verify_receipt(data, required_targets=required_targets)
     if not ok or data.get("verdict") != "PASSED" or data.get("ok") is not True:
         raise ValueError(f"invalid gate receipt: {errors or data.get('verdict')}")
 
     if schema_version == 2:
-        subject = data.get("subject")
-        if not isinstance(subject, dict):
-            raise ValueError("v2 gate receipt missing subject")
-        subject_dict = cast(Data, subject)
-        if subject_dict.get("head_sha") != expected_head:
-            raise ValueError("gate receipt head_sha mismatch")
-        if subject_dict.get("dirty") is not False:
-            raise ValueError("v2 gate receipt subject must be clean")
-        if data.get("targeted") is not False:
-            raise ValueError("v2 gate receipt must not be targeted")
-        waivers = data.get("waivers", [])
-        if not isinstance(waivers, list):
-            raise ValueError("v2 gate receipt waivers must be a list")
-        for raw_waiver in cast(list[Any], waivers):
-            if not isinstance(raw_waiver, dict):
-                raise ValueError("invalid waiver entry")
-            waiver = cast(Data, raw_waiver)
-            if waiver.get("expired") is True:
-                raise ValueError("gate receipt contains expired waiver")
-            expiry_raw = waiver.get("expires_at", waiver.get("expires_utc"))
-            if expiry_raw is not None and _parse_expiry_epoch(expiry_raw) <= current_ts:
-                raise ValueError("gate receipt contains expired waiver")
-    elif schema_version in (None, 1):
+        _closed(
+            data,
+            "schema_version subject targeted requested_targets expected_targets plan_digest policy_digest toolchain gates waivers receipt_digest run_id project verdict ok timestamp_utc",
+            "error",
+        )
+        subject_dict = _closed(data["subject"], "repo base_sha head_sha tree_sha dirty")
+        if (
+            subject_dict["head_sha"] != expected_head
+            or subject_dict["dirty"] is not False
+            or any(
+                not isinstance(subject_dict[k], str)
+                for k in ("repo", "base_sha", "head_sha", "tree_sha")
+            )
+        ):
+            raise ValueError("invalid gate subject")
+        if data["targeted"] is not False or data["requested_targets"] != []:
+            raise ValueError("targeted gate receipt")
+        if (
+            not isinstance(data["toolchain"], dict)
+            or not all(isinstance(v, str) for v in cast(Data, data["toolchain"]).values())
+            or any(
+                not isinstance(data[k], str)
+                for k in ("project", "run_id", "timestamp_utc", "error")
+                if k in data
+            )
+        ):
+            raise ValueError("invalid gate metadata")
+        if not all(
+            _hash(data[k]) for k in ("plan_digest", "policy_digest", "receipt_digest")
+        ) or data["receipt_digest"] != receipt_digest(
+            {k: v for k, v in data.items() if k != "receipt_digest"}
+        ):
+            raise ValueError("invalid gate digest")
+        if [gate["gate"] for gate in data["gates"]] != data["expected_targets"]:
+            raise ValueError("gate order mismatch")
+        for gate in data["gates"]:
+            _validate_gate(gate)
+    elif schema_version == 1:
         subject = data.get("subject")
         receipt_head = data.get("head_sha")
         if receipt_head is None and isinstance(subject, dict):
@@ -143,7 +204,7 @@ def _load_contained_json(root: Path, raw_path: Path) -> Data:
         raise ValueError("gate receipt path outside root")
     if not resolved.is_file():
         raise ValueError("gate receipt file not found")
-    parsed: Any = json.loads(resolved.read_text(encoding="utf-8"))
+    parsed: Any = json.loads(resolved.read_text(encoding="utf-8"), parse_constant=_reject_constant)
     if not isinstance(parsed, dict):
         raise ValueError("gate receipt must be a JSON object")
     return cast(Data, parsed)
@@ -177,6 +238,7 @@ def parser(sub: Any) -> None:
         if op == "record":
             p.add_argument("--receipt", required=True, type=Path)
             p.add_argument("--id")
+            p.add_argument("--brief", default="")
             p.add_argument(
                 "--builder", action="store_true", help="attest the head author before reviews"
             )
@@ -212,6 +274,7 @@ def _replay_detailed(
     pinned_base, _, _ = verify_commit_range(root, first["base"], head)
     state = State(head, first["kind"], "", limits.initial_budget)
     seen_digests: set[str] = set()
+    seen_ci: set[tuple[str, str]] = set()
     seen_ids: set[str] = set()
     recorded_receipts: list[dict[str, str]] = []
 
@@ -220,12 +283,13 @@ def _replay_detailed(
             r = cast(Data, e["receipt"])
             builder = bool(e.get("builder", False))
             digest = receipt_digest(r)
-            if "receipt_digest" in e and e["receipt_digest"] != digest:
+            if e.get("receipt_digest") != digest:
                 raise ValueError("receipt digest mismatch")
             if digest in seen_digests:
                 raise ValueError("DUPLICATE_RECEIPT")
-            rid_raw = r.get("receipt_id", r.get("id", ""))
-            rid = rid_raw if isinstance(rid_raw, str) else ""
+            rid = text(r, "id")
+            if e.get("receipt_id") != rid:
+                raise ValueError("receipt id mismatch")
             if rid and rid in seen_ids:
                 raise ValueError("DUPLICATE_RECEIPT")
             family = attest(
@@ -264,9 +328,16 @@ def _replay_detailed(
                 gate_receipt = e.get("gate_receipt")
                 if not isinstance(gate_receipt, dict):
                     raise ValueError("CI_GREEN requires verified gate_receipt")
-                ci_digest = verify_gate_receipt(cast(Data, gate_receipt), state.head)
-                if "ci_receipt_digest" in e and e["ci_receipt_digest"] != ci_digest:
+                ci_digest = verify_gate_receipt(
+                    cast(Data, gate_receipt),
+                    state.head,
+                    required_targets=cfg.get("required_targets"),
+                )
+                if e.get("ci_receipt_digest") != ci_digest:
                     raise ValueError("ci receipt digest mismatch")
+                if (state.head, ci_digest) in seen_ci:
+                    raise ValueError("DUPLICATE_RECEIPT")
+                seen_ci.add((state.head, ci_digest))
                 state = advance(state, "CI_GREEN", limits, receipt_digest=ci_digest)
                 continue
             next_base = pinned_base
@@ -316,16 +387,21 @@ def handle(a: argparse.Namespace, root: Path) -> int:
     full_cfg = load_config(root, Path(a.config) if a.config else None)
     sections = full_cfg.sections
     limits: Limits = sections["review_loop"]
-    cfg: Data = sections["review"]
+    required = [name for name, g in full_cfg.gates.items() if g.required]
+    cfg: Data = {**sections["review"], "required_targets": required}
     path = root / limits.state_file
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.with_suffix(path.suffix + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            ledger: dict[str, list[Data]] = json.loads(path.read_text()) if path.exists() else {}
+            ledger: dict[str, list[Data]] = (
+                json.loads(path.read_text(), parse_constant=_reject_constant)
+                if path.exists()
+                else {}
+            )
             key = a.id
             if a.op == "record":
-                r: Data = json.loads(a.receipt.read_text(encoding="utf-8"))
+                r: Data = _load_contained_json(root, a.receipt)
                 if not key:
                     rec_id = r.get("id")
                     if isinstance(rec_id, str) and rec_id in ledger:
@@ -340,14 +416,15 @@ def handle(a: argparse.Namespace, root: Path) -> int:
                             raise ValueError("specify --id")
                         key = matches[0]
                 digest = receipt_digest(r)
-                rid = r.get("receipt_id", r.get("id", ""))
+                rid = text(r, "id")
                 entry: Data = {
                     "receipt": r,
                     "builder": a.builder,
                     "receipt_digest": digest,
                 }
-                if isinstance(rid, str) and rid:
-                    entry["receipt_id"] = rid
+                entry["receipt_id"] = rid
+                if a.builder:
+                    entry["brief"] = a.brief
                 ledger[key].append(entry)
             elif a.op == "init":
                 if key in ledger or not key.strip():
@@ -361,7 +438,7 @@ def handle(a: argparse.Namespace, root: Path) -> int:
                 if not a.apply:
                     if a.action == "CI_GREEN" and a.gate_receipt is not None:
                         gate_data = _load_contained_json(root, a.gate_receipt)
-                        verify_gate_receipt(gate_data, current.head)
+                        verify_gate_receipt(gate_data, current.head, required_targets=required)
                     advance(
                         current,
                         a.action,
@@ -369,16 +446,20 @@ def handle(a: argparse.Namespace, root: Path) -> int:
                         head=a.head or "preview",
                         brief=a.brief,
                         reason=a.reason,
+                        now=time.time(),
                     )
                     return 0
                 if a.action == "CI_GREEN":
                     if a.gate_receipt is None:
                         raise ValueError("CI_GREEN --apply requires --gate-receipt")
                     gate_data = _load_contained_json(root, a.gate_receipt)
-                    ci_digest = verify_gate_receipt(gate_data, current.head)
+                    ci_digest = verify_gate_receipt(
+                        gate_data, current.head, required_targets=required
+                    )
                     ledger[key].append(
                         {
                             "action": "CI_GREEN",
+                            "now": time.time(),
                             "gate_receipt": gate_data,
                             "ci_receipt_digest": ci_digest,
                         }
@@ -386,6 +467,7 @@ def handle(a: argparse.Namespace, root: Path) -> int:
                 else:
                     action_entry: Data = {
                         "action": a.action,
+                        "now": time.time(),
                         "head": a.head,
                         "brief": a.brief,
                         "reason": a.reason,
@@ -396,7 +478,7 @@ def handle(a: argparse.Namespace, root: Path) -> int:
             state, pinned_base, recorded_receipts = _replay_detailed(root, ledger[key], cfg, limits)
             if a.op not in ("status", "verify"):
                 tmp = path.with_suffix(path.suffix + ".tmp")
-                tmp.write_text(json.dumps(ledger), encoding="utf-8")
+                tmp.write_text(json.dumps(ledger, allow_nan=False), encoding="utf-8")
                 tmp.replace(path)
             result = asdict(state)
             result["base"] = pinned_base
@@ -406,7 +488,7 @@ def handle(a: argparse.Namespace, root: Path) -> int:
                 and state.parked_at
                 and time.time() - state.parked_at >= limits.parked_sla_hours * 3600
             )
-            result["alert"] = bool(state.alert or sla_overdue)
+            result["sla_overdue"] = sla_overdue
             if a.op == "verify":
                 expected_head = (
                     resolve_commit(root, a.head, label="head")

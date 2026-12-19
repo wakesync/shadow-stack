@@ -10,12 +10,13 @@ is out of scope here and deferred to W4-D.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from pathlib import Path
 from typing import Any, cast
 
-from shadow_stack.config import canonical_json, sha256_hex
+from shadow_stack.config import sha256_hex
 from shadow_stack.patch_guard import path_matches_any
 
 FAMILIES: dict[str, list[str]] = {
@@ -53,7 +54,9 @@ FINDING_ALLOWED_KEYS: frozenset[str] = frozenset({"file", "severity", "repro", "
 
 def receipt_digest(data: dict[str, Any]) -> str:
     """Return the canonical SHA-256 hex digest of a receipt payload."""
-    return sha256_hex(canonical_json(data))
+    return sha256_hex(
+        json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    )
 
 
 def git(root: Path, *args: str) -> str:
@@ -125,6 +128,10 @@ def validate_receipt_schema(data: dict[str, Any]) -> None:
     missing = sorted(RECEIPT_REQUIRED_KEYS - set(data))
     if missing:
         raise ValueError(f"missing receipt fields: {missing}")
+    if not re.fullmatch(r"[0-9a-fA-F]{40,64}", text(data, "head_sha")):
+        raise ValueError("invalid head_sha")
+    if text(data, "base").strip() != data["base"]:
+        raise ValueError("base")
     for key in RECEIPT_OPTIONAL_STRING_KEYS:
         if key in data:
             text(data, key)

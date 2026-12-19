@@ -6,6 +6,7 @@ import pytest
 
 from shadow_stack.attest import attest, git, identity, receipt_digest
 from shadow_stack.cli import main
+from shadow_stack.extensions.review import verify_gate_receipt
 
 TESTS_DIR = Path(__file__).resolve().parent
 
@@ -60,6 +61,7 @@ def _make_receipt(
 def _make_gate_receipt_v1(head: str, *, passed: bool = True) -> dict[str, Any]:
     verdict = "PASSED" if passed else "FAILED"
     return {
+        "schema_version": 1,
         "run_id": "run-001",
         "project": "demo",
         "head_sha": head,
@@ -89,7 +91,19 @@ def _make_gate_receipt_v2(
         "schema_version": 2,
         "run_id": "run-002",
         "project": "demo",
-        "subject": {"head_sha": head, "dirty": dirty},
+        "subject": {
+            "head_sha": head,
+            "dirty": dirty,
+            "repo": "demo",
+            "base_sha": "a" * 40,
+            "tree_sha": "b" * 40,
+        },
+        "requested_targets": [],
+        "plan_digest": "a" * 64,
+        "policy_digest": "b" * 64,
+        "toolchain": {},
+        "timestamp_utc": "2026-12-18T00:00:00Z",
+        "waivers": [],
         "targeted": targeted,
         "verdict": "PASSED",
         "ok": True,
@@ -100,12 +114,27 @@ def _make_gate_receipt_v2(
                 "verdict": "PASSED",
                 "ok": True,
                 "tree_clean": True,
-                "commands": [],
+                "commands": [
+                    {
+                        "cmd": ["true"],
+                        "returncode": 0,
+                        "timed_out": False,
+                        "stdout": "",
+                        "stderr": "",
+                    }
+                ],
+                "exit": 0,
+                "duration": 1,
+                "cache_hit": False,
+                "status": "PASSED",
+                "executed_counts": {"discovered": 1, "executed": 1, "skipped": 0},
+                "outputs_digest": "c" * 64,
             }
         ],
     }
     if waivers is not None:
         payload["waivers"] = waivers
+    payload["receipt_digest"] = receipt_digest(payload)
     return payload
 
 
@@ -295,9 +324,7 @@ def test_review_cli_pinning_gate_receipt_replay_and_head_check(
         )
 
     # Valid v2 passing gate receipt succeeds and persists ci_receipt_digest
-    valid_v2 = _make_gate_receipt_v2(
-        head, waivers=[{"id": "w1", "expires_at": "2099-01-01T00:00:00Z"}]
-    )
+    valid_v2 = _make_gate_receipt_v2(head)
     gate_path.write_text(json.dumps(valid_v2), encoding="utf-8")
     capsys.readouterr()
     assert (
@@ -330,6 +357,7 @@ def test_review_cli_v1_gate_receipt_accepted(tmp_path: Path) -> None:
     rpath = tmp_path / "r.json"
     for is_builder, provider in ((True, "google"), (False, "claude"), (False, "codex")):
         rec = _make_receipt(head, base, provider=provider, model="m1")
+        rec["id"] = provider
         rpath.write_text(json.dumps(rec), encoding="utf-8")
         cmd = [*args, "record", "--id", "slice-v1", "--receipt", str(rpath)]
         if is_builder:
@@ -358,3 +386,39 @@ def test_author_only_is_not_independent() -> None:
     from shadow_stack.doom_loop import select_next_reviewer_family
 
     assert select_next_reviewer_family(("OpenAI",), author_family="openai") is None
+
+
+def test_gate_contract() -> None:
+    head = "d" * 40
+    for version in (_make_gate_receipt_v1, _make_gate_receipt_v2):
+        for waiver in ([{"expires": "2099"}], {"bad": True}, None):
+            with pytest.raises(ValueError):
+                verify_gate_receipt(dict(version(head), waivers=waiver), head)
+    with pytest.raises(ValueError):
+        verify_gate_receipt(dict(_make_gate_receipt_v1(head), schema_version=True), head)
+    for key in ("status", "requested_targets", "extra", "missing", "digest"):
+        r = _make_gate_receipt_v2(head)
+        del r["receipt_digest"]
+        if key == "status":
+            r["gates"][0]["status"] = "WAIVED"
+        elif key == "missing":
+            del r["project"]
+        elif key != "digest":
+            r[key] = ["lint"]
+        r["receipt_digest"] = "0" * 64 if key == "digest" else receipt_digest(r)
+        with pytest.raises(ValueError):
+            verify_gate_receipt(r, head)
+    with pytest.raises(ValueError):
+        verify_gate_receipt(_make_gate_receipt_v2(head), head, required_targets=["lint"])
+
+
+def test_builder_retry(tmp_path: Path) -> None:
+    base, head = _init_repo(tmp_path)
+    (tmp_path / "shadow-stack.toml").write_text('[gates.test]\ncommands=[["true"]]\n')
+    args = ["--root", str(tmp_path), "review"]
+    assert main([*args, "init", "x", "--kind", "product", "--head", head]) == 0
+    assert main([*args, "check-spawn", "x", "TIMEOUT", "--apply", "--brief", "first"]) == 0
+    (tmp_path / "r.json").write_text(json.dumps(dict(_make_receipt(head, base), id="r")))
+    record = [*args, "record", "--id", "x", "--receipt", "r.json", "--builder", "--brief"]
+    assert main([*record, "first"]) == 3
+    assert main([*record, "changed"]) == 0

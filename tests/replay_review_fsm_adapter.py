@@ -22,7 +22,6 @@ from typing import Any
 
 from replay_support import (
     Mutant,
-    MutantNotApplied,
     ReplayMismatch,
     check,
     load_mutant_module,
@@ -90,6 +89,13 @@ MUTANTS: tuple[Mutant, ...] = (
 )
 
 
+class InvariantFailure(ReplayMismatch):
+    def __init__(self, step: int, invariant: str):
+        super().__init__(f"state {step}: {invariant}")
+        self.step = step
+        self.invariant = invariant
+
+
 def _check_invariants(
     s: Any,
     *,
@@ -99,9 +105,13 @@ def _check_invariants(
     limits: Any,
     idx: int,
 ) -> None:
+    def require(condition: bool, invariant: str) -> None:
+        if not condition:
+            raise InvariantFailure(idx, invariant)
+
     p2_cap = limits.p2_fix_cap[s.kind]
     if s.phase in ("READY_TO_MERGE", "MERGED"):
-        check(
+        require(
             bool(s.author)
             and len(set(s.families)) >= 2
             and s.author not in s.families
@@ -109,31 +119,37 @@ def _check_invariants(
             and s.p0 == 0
             and s.p1 == 0
             and (s.p2 == 0 or bool(s.followup.strip())),
-            f"state {idx}: inv_safe_merge",
+            "inv_safe_merge",
         )
-    check(
+    require(
         s.fixes <= p2_cap
         and not (s.phase == "FIX_REQUIRED" and s.p0 == 0 and s.p1 == 0 and s.fixes >= p2_cap),
-        f"state {idx}: inv_no_p2_doom_loop",
+        "inv_no_p2_doom_loop",
     )
-    check(
+    require(
         (event != "SPAWN_FIX" or prior_streak < 2) and (s.phase != "FIX_REQUIRED" or s.streak < 2),
-        f"state {idx}: inv_no_point_patch_on_attrition",
+        "inv_no_point_patch_on_attrition",
     )
-    check(
-        s.budget >= 0 and (event in ("init", "NEW_PR") or s.budget < prev_budget),
-        f"state {idx}: inv_strict_progress",
+    require(
+        s.budget >= 0
+        and (
+            s.budget == prev_budget
+            if event == "SLA_EXPIRE"
+            else event in ("init", "NEW_PR") or s.budget < prev_budget
+        ),
+        "inv_strict_progress",
     )
-    check(
+    require(
         (s.phase != "PARKED_ON_HUMAN" or s.alert is False)
         and (s.phase != "ESCALATED" or s.alert is True),
-        f"state {idx}: inv_parked_not_alerting",
+        "inv_parked_not_alerting",
     )
-    check(
-        not (
+    require(
+        (s.phase != "PARKED_ON_HUMAN" or not s.sla_expired)
+        and not (
             s.phase == "AWAITING_REVIEW" and len(s.families) == 0 and s.rounds >= limits.max_rounds
         ),
-        f"state {idx}: inv_no_stranded_head",
+        "inv_no_stranded_head",
     )
 
 
@@ -236,57 +252,42 @@ def replay(path: Path, mutant: types.ModuleType | None) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv if argv is None else argv
-    if len(args) != 2:
-        print("usage: replay_review_fsm_adapter.py <trace.itf.json>", file=sys.stderr)
-        return 2
-    trace_path = Path(args[1])
-
-    if os.environ.get("REPLAY_MUTANT") != "1":
-        try:
-            replay(trace_path, None)
-        except ReplayMismatch as exc:
-            print(
-                json.dumps({"ss_verdict": "FAILED", "trace": trace_path.name, "reason": str(exc)}),
-                file=sys.stderr,
-            )
-            print(f"replay mismatch: {exc}", file=sys.stderr)
-            return 1
-        print(f"replay ok: {trace_path.name}")
-        return 0
-
-    survivors: list[str] = []
-    for mutant in MUTANTS:
-        try:
+    mode = os.getenv("REPLAY_MUTANT", "")
+    trace = args[1] if len(args) == 2 else ""
+    record: dict[str, Any] = dict(
+        ss_verdict=1,
+        phase="setup",
+        mutant=mode,
+        trace=trace,
+        step=0,
+        timed_out=False,
+        killed_by=None,
+    )
+    try:
+        if not trace:
+            raise ValueError("expected a trace path")
+        replay(Path(trace), None)
+        if mode in ("", "0"):
+            return 0
+        selected = [m for m in MUTANTS if mode in ("1", m.name)]
+        if not selected:
+            raise ValueError("unknown mutant")
+        killed = 0
+        for mutant in selected:
+            record.update(mutant=mutant.name, step=0, killed_by=None)
             module = load_mutant_module(mutant)
-        except MutantNotApplied as exc:
-            survivors.append(f"{mutant.name} (not applied: {exc})")
-            continue
-        try:
-            replay(trace_path, module)
-        except ReplayMismatch as exc:
-            detail = str(exc)[:160]
-            print(f"mutant killed: {mutant.name}: {detail}", file=sys.stderr)
-            print(
-                json.dumps(
-                    {
-                        "ss_verdict": "KILLED",
-                        "mutant": mutant.name,
-                        "detail": detail,
-                    }
-                ),
-                file=sys.stderr,
-            )
-        except Exception as exc:
-            survivors.append(f"{mutant.name} (crashed instead of mismatching: {exc!r})")
-        else:
-            survivors.append(f"{mutant.name} (survived: {mutant.description})")
-
-    if survivors:
-        for item in survivors:
-            print(f"mutant NOT killed: {item}")
-        return 0
-    print(f"all {len(MUTANTS)} mutants killed", file=sys.stderr)
-    return 1
+            try:
+                replay(Path(trace), module)
+            except InvariantFailure as exc:
+                record.update(step=exc.step, killed_by=exc.invariant)
+                killed += 1
+            print(json.dumps(dict(record, phase="verdict")))
+        return int(killed == len(selected))
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        if mode:
+            print(json.dumps(record))
+        return 2
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 // covered_files: src/shadow_stack/review_fsm.py, src/shadow_stack/attest.py
-// last_checked_digest: e77143c347fe8982d1cec15e4de21043c70f63417736f5b32fc34c162b7453b8
+// last_checked_digest: 97f8bec1079cd43362436326c21a9613712b17bf90bd93d1e164bbbe5c3d127e
 //
 // Formal protocol model for the clean-room review FSM in shadow_stack.review_fsm.
 // Models both product (p2_fix_cap=2) and tooling_or_test (p2_fix_cap=1) PRs,
@@ -258,14 +258,13 @@ module review_lifecycle {
     s' = { ...n, phase: "MERGED", alert: false, event: "MERGE" },
   }
 
+  val canExpire = s.phase == "PARKED_ON_HUMAN" and not(s.slaExpired)
+
   action doSlaExpire: bool = all {
-    s.budget > 0,
-    s.phase == "PARKED_ON_HUMAN",
-    not(s.slaExpired),
+    canExpire,
     s' = {
       ...s,
       previous: s.budget,
-      budget: s.budget - 1,
       priorStreak: s.streak,
       phase: "ESCALATED",
       slaExpired: true,
@@ -347,7 +346,8 @@ module review_lifecycle {
 
   val inv_strict_progress = and {
     s.budget >= 0,
-    (s.event != "init" and s.event != "NEW_PR") implies s.budget < s.previous,
+    s.event == "SLA_EXPIRE" implies s.budget == s.previous,
+    (s.event != "init" and s.event != "NEW_PR" and s.event != "SLA_EXPIRE") implies s.budget < s.previous,
   }
 
   val inv_parked_not_alerting = and {
@@ -355,8 +355,10 @@ module review_lifecycle {
     s.phase == "ESCALATED" implies s.alert,
   }
 
-  val inv_no_stranded_head =
-    (s.phase == "AWAITING_REVIEW" and s.families.size() == 0) implies s.rounds < MAX_ROUNDS
+  val inv_no_stranded_head = and {
+    s.phase == "PARKED_ON_HUMAN" implies canExpire,
+    (s.phase == "AWAITING_REVIEW" and s.families.size() == 0) implies s.rounds < MAX_ROUNDS,
+  }
 
   val inv = and {
     inv_safe_merge,
