@@ -511,3 +511,76 @@ def test_malformed_verus(tmp_path: Path, source: str) -> None:
     start = time.monotonic()
     assert main(["--root", str(tmp_path), "contract", "lock"]) == 1
     assert time.monotonic() - start < 1
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("|x| ≥ 0", "|x| ≥ 1"),
+        ("|x+y| ≤ |x| + |y|", "|x+y| ≤ |x| * |y|"),
+        ("a ||| b = b ||| a", "a ||| c = b ||| a"),
+        ("x |> f = 1", "x |> g = 999"),
+        ("P <| x = 1", "P <| False"),
+        ("f <|> g", "f <|> h"),
+        ("s.end ≥ s.start", "s.end ≥ s.start + 1"),
+        ("s.class = 1", "s.class = 2"),
+        ("x.open = 1", "x.open = 2"),
+        ("{x | P x} = S", "{x | Q x} = S"),
+    ],
+)
+def test_lean_statement_change(tmp_path: Path, before: str, after: str) -> None:
+    _check_edit(
+        tmp_path,
+        "lean",
+        f"theorem foo : {before} := by sorry",
+        f"theorem foo : {after} := by sorry",
+    )
+
+
+def _check_edit(root: Path, language: str, before: str, after: str, expected: int = 1) -> None:
+    (root / "shadow-stack.toml").write_text(
+        f'[contracts]\nlanguages=["{language}"]\n[gates.a]\ncommands=[["true"]]'
+    )
+    path = root / "specs" / ("a.lean" if language == "lean" else "a.rs")
+    path.parent.mkdir()
+    path.write_text(before)
+    cmd = ["--root", str(root), "contract"]
+    assert main([*cmd, "lock"]) == 0
+    assert main([*cmd, "check"]) == 0
+    path.write_text(after)
+    assert main([*cmd, "check"]) == expected
+
+
+def test_equation_body_edit(tmp_path: Path) -> None:
+    src = "theorem foo : Nat → Nat | 0 => 0 | n + 1 => n"
+    _check_edit(tmp_path, "lean", src, src + " + 1", 0)
+
+
+def test_impl_alias(tmp_path: Path) -> None:
+    src = "type Alias = impl Trait;\nproof fn g() ensures true {}"
+    assert contract_lock.extract_statements(src, "verus")[0][0] == "g"
+    _check_edit(tmp_path, "verus", src, src.replace("true", "false"))
+
+
+@pytest.mark.parametrize(("old", "new"), [("Clone", "Send"), ("Copy", "Default")])
+def test_trait_header(tmp_path: Path, old: str, new: str) -> None:
+    body = " { proof fn f() ensures true; }"
+    assert contract_lock.extract_statements("trait Tr" + body, "verus")[0][0] == "Tr::f"
+    src = "trait Tr<A>: Clone where A: Copy" + body
+    _check_edit(tmp_path, "verus", src, src.replace(old, new))
+
+
+def test_unclosed_impl_before_comparison() -> None:
+    with pytest.raises(ValueError, match="unclosed generic angle group"):
+        contract_lock.extract_statements(
+            "impl Foo<T { }\nproof fn bar(x: u8) ensures x > 0 {}", "verus"
+        )
+
+
+@pytest.mark.parametrize(
+    "header", ["Foo<{ 1 }>", "Foo<T, { N + 1 }>", "Foo<[(); { N + 1 }]>", "Foo::<{ 1 }>"]
+)
+def test_const_generic_impl(header: str) -> None:
+    assert contract_lock.extract_statements(
+        "impl " + header + " { proof fn f() ensures true {} }", "verus"
+    )[0][0].endswith("::f")

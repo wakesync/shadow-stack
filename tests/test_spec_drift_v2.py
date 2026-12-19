@@ -323,3 +323,44 @@ def test_anchor_suffix(tmp_path: Path, key: str, suffix: str) -> None:
     cmd = ["--root", str(tmp_path), "drift"]
     assert main(cmd) == 1
     assert main([*cmd, "--pr-range", "HEAD~1..HEAD"]) == 1
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "last_checked_sha: bad",
+        "last_checked_digest: bad",
+        "covered_files:",
+        "covered_files: a.py",
+        "/a.py",
+        "../a.py",
+        "x/../a.py",
+        "x//a.py",
+        "x/./a.py",
+        "x/",
+        "C:/a.py",
+    ],
+)
+def test_invalid_header_all_modes(
+    tmp_path: Path, strict: bool, bad: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _init_repo(tmp_path, strict=strict)
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+    anchor = _git(tmp_path, "rev-parse", "HEAD")
+    path = tmp_path / "specs/a.dfy"
+    path.parent.mkdir()
+    duplicate = bad.startswith(("last_checked", "covered_files"))
+    first = bad + "\n// covered_files: a.py" if duplicate else "covered_files: " + bad
+    path.write_text(
+        f"// {first}\n// last_checked_sha: {anchor}\n// last_checked_digest: " + "a" * 64
+    )
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "spec")
+    for args in ([], ["--pr-range", anchor + "..HEAD"], ["remap", "specs/a.dfy"]):
+        assert main(["--root", str(tmp_path), "drift", *args]) == 1
+        out = capsys.readouterr()
+        assert (
+            "duplicate drift header" if duplicate else "invalid covered_files pattern"
+        ) in out.out + out.err

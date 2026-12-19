@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from shadow_stack.cache import DEFAULT_SKIP_DIRS, expand_input_globs
-from shadow_stack.config import ShadowStackConfig, SpecDriftConfig, validate_git_ref
+from shadow_stack.config import ConfigError, ShadowStackConfig, SpecDriftConfig, validate_git_ref
 
 COVERED_RE = re.compile(r"covered_files\s*:\s*(.+)")
 SHA_RE = re.compile(r"last_checked_sha\s*:\s*([0-9a-fA-F]{64}|[0-9a-fA-F]{7,40})\s*$")
@@ -56,12 +56,13 @@ class DriftFinding:
     changed_files: tuple[str, ...] = ()
 
 
-def parse_spec_header(text: str) -> SpecHeader | None:
-    """Parse covered_files and last_checked_{sha,digest} from spec header lines."""
+def parse_spec_header(text: str, *, reject_duplicates: bool = False) -> SpecHeader | None:
+    """Parse metadata, retaining first-value compatibility outside drift checks."""
     covered: list[str] = []
     sha: str | None = None
     digest: str | None = None
 
+    seen: set[str] = set()
     block_end: str | None = None
     for line in text.splitlines()[:40]:
         if line.lstrip().startswith("/*"):
@@ -71,6 +72,10 @@ def parse_spec_header(text: str) -> SpecHeader | None:
         if block_end and block_end in line:
             line = line.rstrip().removesuffix(block_end)
             block_end = None
+        for key in re.findall(r"(covered_files|last_checked_sha|last_checked_digest)\s*:", line):
+            if reject_duplicates and key in seen:
+                raise ValueError(f"duplicate drift header key: {key}")
+            seen.add(key)
         if not covered:
             m_cov = COVERED_RE.search(line)
             if m_cov:
@@ -84,6 +89,13 @@ def parse_spec_header(text: str) -> SpecHeader | None:
                 for part in raw_items.split(","):
                     cleaned = part.strip().strip("\"'")
                     if cleaned:
+                        pattern = cleaned.replace("\\", "/")
+                        if re.match(r"^[A-Za-z]:", pattern) or any(
+                            part in {"", ".", ".."} for part in pattern.split("/")
+                        ):
+                            raise ConfigError(
+                                f"invalid covered_files pattern: {cleaned!r}; expected a canonical relative path"
+                            )
                         covered.append(cleaned)
         if sha is None:
             m_sha = SHA_RE.search(line)
@@ -184,7 +196,11 @@ def run_spec_drift_check(root: Path, cfg: SpecDriftConfig) -> list[DriftFinding]
     for spec_rel in expand_input_globs(resolved_root, cfg.spec_globs):
         text = (resolved_root / spec_rel).read_text(encoding="utf-8", errors="replace")
         header_block = "\n".join(text.splitlines()[:40])
-        header = parse_spec_header(text)
+        try:
+            header = parse_spec_header(text, reject_duplicates=True)
+        except ValueError as exc:
+            findings.append(DriftFinding(spec_rel, "invalid-drift-header", str(exc)))
+            continue
         if header is None or not header.covered_patterns:
             if cfg.strict:
                 findings.append(
@@ -333,7 +349,11 @@ def _normalize_tree_path(path: str) -> str:
 
 
 def _compile_tree_globs(patterns: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
-    """Compile globs with filesystem-aligned case sensitivity (matching expand_input_globs)."""
+    """Compile globs with filesystem-aligned case sensitivity (matching expand_input_globs).
+
+    Known parity limits: cache.expand_input_globs may prefer a literal [ab].py
+    file over a character class and does not share tree Unicode normalization.
+    """
     flags = re.DOTALL | (re.IGNORECASE if os.name == "nt" else 0)
     compiled: list[re.Pattern[str]] = []
     for raw in patterns:
@@ -445,7 +465,7 @@ def pr_range(cfg: ShadowStackConfig, args: argparse.Namespace) -> int:
         for path, oid in sorted(head_specs.items()):
             text = _git(root, "cat-file", "blob", oid).decode("utf-8", errors="replace")
             header_block = "\n".join(text.splitlines()[:40])
-            header = parse_spec_header(text)
+            header = parse_spec_header(text, reject_duplicates=True)
             if not header or not header.covered_patterns:
                 if policy.strict:
                     raise ValueError(f"{path}: missing-drift-header")
@@ -569,7 +589,7 @@ def remap(cfg: ShadowStackConfig, args: argparse.Namespace) -> int:
             raise ValueError("Invalid spec path")
         text = path.read_text(encoding="utf-8", errors="replace")
         header_block = "\n".join(text.splitlines()[:40])
-        header = parse_spec_header(text)
+        header = parse_spec_header(text, reject_duplicates=True)
         if not header or not header.last_checked_sha or not header.covered_patterns:
             raise ValueError("Expected covered_files and last_checked_sha")
         if not FULL_SHA_RE.fullmatch(header.last_checked_sha):

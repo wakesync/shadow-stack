@@ -814,7 +814,7 @@ _LEAN_STR = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
 _LEAN_FRENCH = re.compile(r"«[^»]*»")
 _LEAN_IDENT = re.compile(r"(?:[^\W\d]|_)[\w\u2080-\u209f\x27]*")
 _LEAN_NUM = re.compile(r"[0-9][0-9A-Za-z_]*")
-_LEAN_OP = re.compile(r":=|=>|->|<-|<=|>=|!=|==|&&|\|\||::")
+_LEAN_OP = re.compile(r"\|\|\||<\|>|\|>\.|&&&|\|>|<\||\|\||&&|:=|=>|->|<-|<=|>=|!=|==|::")
 
 _LEAN_MODS = frozenset(
     {"private", "protected", "noncomputable", "unsafe", "partial", "scoped", "local"}
@@ -972,6 +972,25 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
     def is_attr_start(idx: int) -> bool:
         return toks[idx].text == "@" and _at(toks, idx + 1) == "["
 
+    def declaration_stop(idx: int) -> bool:
+        prev, cur = toks[idx - 1], toks[idx]
+        field = prev.text == "." and prev.offset + len(prev.text) == cur.offset
+        return (not field and cur.text in _LEAN_STOPS) or is_attr_start(idx)
+
+    def equation_arm(idx: int) -> bool:
+        k = idx + 1
+        while k < n:
+            tok = toks[k]
+            if tok.kind != "literal" and tok.text in _OPEN_SET:
+                k = pairs[k] + 1
+                continue
+            if tok.text in {"|", ":=", "where"} or declaration_stop(k):
+                return False
+            if tok.text == "=>":
+                return True
+            k += 1
+        return False
+
     i = 0
     n = len(toks)
     previous = -1
@@ -1023,7 +1042,7 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
                 if toks[j].kind != "literal" and toks[j].text in _OPEN_SET:
                     j = pairs[j] + 1
                     continue
-                if toks[j].text in _LEAN_STOPS or is_attr_start(j):
+                if declaration_stop(j):
                     break
                 j += 1
             ns = active_namespace()
@@ -1059,9 +1078,11 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
                 # expressions own subsequent bars at statement depth.
                 if cw == "match" or (cw == "fun" and _at(toks, j + 1) == "|"):
                     expression_arms = True
-                if (cw == "where" or (cw == "|" and not expression_arms)) and pending_let == 0:
+                if (
+                    cw == "where" or (cw == "|" and not expression_arms and equation_arm(j))
+                ) and pending_let == 0:
                     break
-                if cw in _LEAN_STOPS or is_attr_start(j):
+                if declaration_stop(j):
                     break
                 j += 1
             ns = active_namespace()
@@ -1226,6 +1247,8 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
         k = idx
         while k < limit:
             w = toks[k].text
+            if w == "{" and toks[k - 1].text not in {"<", ",", "=", "const"}:
+                break
             if toks[k].kind != "literal" and w in _OPEN_SET:
                 k = pairs[k] + 1
                 continue
@@ -1267,6 +1290,12 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
                     continue
             break
         return r, mods
+
+    def trait_scope_name(start: int, brace: int) -> str:
+        header = toks[start:brace]
+        if len(header) == 1 and header[0].kind == "word":
+            return header[0].text
+        return "trait " + " ".join(t.text for t in header)
 
     def impl_scope_name(start: int, brace: int) -> str:
         header = toks[start:brace]
@@ -1311,9 +1340,8 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
                     i = j + 1
                 continue
 
-            if w == "trait" and i + 1 < end and toks[i + 1].kind == "word":
-                trait_name = toks[i + 1].text
-                j = i + 2
+            if w == "impl" or (w == "trait" and i + 1 < end and toks[i + 1].kind == "word"):
+                j = i + 1
                 while j < end and toks[j].text not in {"{", ";"}:
                     if toks[j].text == "<":
                         j = skip_angles(j, end)
@@ -1323,28 +1351,11 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
                         continue
                     j += 1
                 if j < end and toks[j].text == "{" and j in pairs:
-                    yield from walk_items(j + 1, pairs[j], (*scope, trait_name))
+                    scope_name = trait_scope_name if w == "trait" else impl_scope_name
+                    yield from walk_items(j + 1, pairs[j], (*scope, scope_name(i + 1, j)))
                     i = pairs[j] + 1
                 else:
                     i = j + 1
-                continue
-
-            if w == "impl":
-                j = i + 1
-                while j < end and toks[j].text != "{":
-                    if toks[j].text == "<":
-                        j = skip_angles(j, end)
-                        continue
-                    if toks[j].kind != "literal" and toks[j].text in _OPEN_SET:
-                        j = pairs[j] + 1
-                        continue
-                    j += 1
-                if j < end and j in pairs:
-                    iname = impl_scope_name(i + 1, j)
-                    yield from walk_items(j + 1, pairs[j], (*scope, iname))
-                    i = pairs[j] + 1
-                else:
-                    i = j
                 continue
 
             if w == "fn" and _at(toks, i + 1) != "(":
