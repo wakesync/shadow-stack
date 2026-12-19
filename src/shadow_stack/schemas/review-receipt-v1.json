@@ -1,0 +1,94 @@
+{
+  "type": "object",
+  "properties": {
+    "head_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+    },
+    "base": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope_mode": {
+      "enum": [
+        "FULL_DIFF",
+        "SCOPED_DELTA",
+        "FINAL_MERGE_GATE"
+      ]
+    },
+    "files_reviewed": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "turns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "provider": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "model",
+          "provider"
+        ]
+      },
+      "minItems": 1
+    },
+    "requested_model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "verdict": {
+      "type": "string",
+      "minLength": 1
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1
+          },
+          "severity": {
+            "enum": [
+              "P0",
+              "P1",
+              "P2",
+              "P3"
+            ]
+          },
+          "repro": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "severity"
+        ]
+      }
+    }
+  },
+  "required": [
+    "head_sha",
+    "base",
+    "scope_mode",
+    "files_reviewed",
+    "turns",
+    "requested_model",
+    "verdict",
+    "findings"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}
