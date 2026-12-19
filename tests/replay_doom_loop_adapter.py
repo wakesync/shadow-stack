@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import shadow_stack.doom_loop as real_doom_loop
-from replay_support import Mutant, check, load_states, run_adapter_main
+from replay_support import Mutant, check, load_states, run_adapter_main, witness
 from shadow_stack.config import DoomLoopConfig
 from shadow_stack.doom_loop import DoomLoopGuard, LoopDecision
 
@@ -371,13 +371,17 @@ def _run_level_payload(failing: frozenset[str], err: str, idx: int) -> dict[str,
 def _learn(mapping: dict[Any, str], key: Any, observed: str, what: str, idx: int) -> None:
     """Record model-key -> implementation-hash and require it to be a bijection."""
     known = mapping.get(key)
-    check(
+    witness(
         known is None or known == observed,
+        what + "Identity",
+        idx,
         f"state {idx}: {what} for {key!r} changed from {known} to {observed}",
     )
     for other_key, other_hash in mapping.items():
-        check(
+        witness(
             other_key == key or other_hash != observed,
+            what + "Identity",
+            idx,
             f"state {idx}: {what} {observed} is shared by {other_key!r} and {key!r}",
         )
     mapping[key] = observed
@@ -445,16 +449,20 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
             )
 
             expected_decision = str(state["lastDecision"])
-            check(
+            witness(
                 decision.decision == expected_decision,
+                "decisionInv",
+                idx,
                 f"state {idx} ({kind}): decision {decision.decision}, model {expected_decision}",
             )
             check(
                 decision.should_escalate == expected_decision.startswith("ESCALATE_"),
                 f"state {idx}: should_escalate={decision.should_escalate} for {expected_decision}",
             )
-            check(
+            witness(
                 (decision.recommended_reviewer_family or "") == state["lastRecommended"],
+                "reviewerInv",
+                idx,
                 f"state {idx}: recommended reviewer {decision.recommended_reviewer_family}, "
                 f"model {state['lastRecommended']!r}",
             )
@@ -463,8 +471,10 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                 failing = sorted(cast(frozenset[str], state["lastGates"]))
                 check(bool(failing), f"state {idx}: model failure names no failing target")
                 by_gate = {sig.rsplit(":", 1)[0]: sig for sig in decision.failure_signatures}
-                check(
+                witness(
                     sorted(by_gate) == failing and len(by_gate) == len(decision.failure_signatures),
+                    "signatureCoverage",
+                    idx,
                     f"state {idx}: failure signatures {decision.failure_signatures} "
                     f"do not cover failing gates {failing}",
                 )
@@ -521,7 +531,12 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                 )
                 for r in saved_attempts
             ]
-            check(rows == saved_rows, f"state {idx}: persisted attempt ledger differs")
+            witness(
+                rows == saved_rows,
+                "ledgerInv",
+                idx,
+                f"state {idx}: persisted attempt ledger differs",
+            )
             witnesses(state, idx)
             check(
                 list(persisted["recent_reviewers"]) == list(state["reviewers"]),

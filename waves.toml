@@ -1,0 +1,35 @@
+[[slice]]
+id = "W3-A"
+wave = 3
+owned_paths = ["src/shadow_stack/packs/quint.py", "src/shadow_stack/conform.py", "tests/test_quint.py", "tests/test_conform.py"]
+
+[[slice]]
+id = "W3-B"
+wave = 3
+owned_paths = ["src/shadow_stack/packs/lean.py", "src/shadow_stack/packs/dafny.py", "tests/test_lean.py", "tests/test_dafny.py"]
+
+[[slice]]
+id = "W3-C"
+wave = 3
+owned_paths = ["src/shadow_stack/packs/rust.py", "tests/test_rust.py"]
+
+[[slice]]
+id = "W3-D"
+wave = 3
+owned_paths = ["src/shadow_stack/packs/structural.py", "src/shadow_stack/arch.py", "tests/test_structural.py", "tests/test_arch.py"]
+
+[[slice]]
+id = "W3-E"
+wave = 3
+owned_paths = ["src/shadow_stack/patch_guard.py", "src/shadow_stack/verifier_intent.py", "tests/test_patch_guard.py", "tests/test_verifier_intent.py"]
+
+[[slice]]
+id = "W3-F"
+wave = 3
+owned_paths = ["src/shadow_stack/properties/**", "tests/properties/**"]
+
+[[slice]]
+id = "W3-Z"
+wave = 3
+owned_paths = ["shadow-stack.toml", "README.md", "waves.toml", "src/shadow_stack/extensions/**"]
+depends_on = ["W3-A", "W3-B", "W3-C", "W3-D", "W3-E", "W3-F"]

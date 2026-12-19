@@ -1,0 +1,9 @@
+[project]
+name = "pool-proxy"
+
+[doom_loop]
+max_retries_per_signature = 2
+
+[gates.test]
+commands = [["node", "--test"]]
+allow_cache = false

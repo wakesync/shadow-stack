@@ -182,14 +182,12 @@ def _run_mutant(root: Path, adapter: ReplayAdapterConfig, mutant: str, rel: str)
         status = "SURVIVED"
     elif rc < 0:
         status = "INCONCLUSIVE"
-    elif not typed:
-        status = "KILLED"
-    elif not record:
-        status = "INCONCLUSIVE"
     elif reported_timeout:
         status = "KILLED" if allowed else "INFRA_FAIL"
         killer = allowed or "timeout"
-    elif not killer or killer != killer.strip() or killer.lower() == "timeout":
+    elif not typed:
+        status = "KILLED"
+    elif not record or not killer or killer != killer.strip() or killer.lower() == "timeout":
         status = "INCONCLUSIVE"
     elif expected and killer not in expected:
         status = "WRONG_KILL"

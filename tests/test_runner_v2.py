@@ -195,7 +195,8 @@ commands=[["{sys.executable}","-c","import time; print('diag'); time.sleep(30)"]
     assert "diag" in json.loads(run.receipt_path.read_text())["gates"][0]["commands"][0]["stdout"]
 
 
-def test_globs_plan_and_isolation(tmp_path: Path):
+def test_globs_plan_and_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("CI", raising=False)
     (tmp_path / ".venv/bin").mkdir(parents=True)
     for name in (".venv/bin/python", ".env"):
         (tmp_path / name).symlink_to(sys.executable)
@@ -414,6 +415,7 @@ def test_patch_guard_frozen_approval(tmp_path: Path, monkeypatch: pytest.MonkeyP
         return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
 
     git("init", "-q")
+    git("config", "commit.gpgsign", "false")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.org")
     (tmp_path / "shadow-stack.toml").write_text(f'''[patch_guard]

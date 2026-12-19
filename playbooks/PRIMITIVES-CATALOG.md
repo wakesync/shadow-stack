@@ -22,3 +22,11 @@ Shadow Stack is a living catalog of deterministic coding primitives that reduce 
 - Optional TypeScript Smithers sidecar bridge (`@smthrs/targets` + `@smthrs/step-cache` native execution) for repos already running Node/Effect.
 - Per-language replay adapter packs (TypeScript/Bun, Go, Rust, Solidity/Foundry).
 - Cross-run regression ledger for benchmarked software factory metrics.
+
+## Wave 2 checks
+
+- `plan --json --explain-cache`: inspect DAG order, executable preflight and context-sensitive reuse. Verify receipt-v2 evidence separately from pass status.
+- `drift --pr-range BASE..HEAD` checks PR anchors; `drift remap` proposes replacements. `contracts check` compares formal statements to the reviewed lock.
+- `replay`: require transition witnesses and named `ss_verdict` kills. Setup failures are infrastructure errors, not evidence.
+- `wave validate` checks path ownership and dependencies. Lane leases bind writers to generations; `sequence check` inspects migration ordering.
+- `review record` attests runtime identity. `review verify` replays round transitions and evidence.

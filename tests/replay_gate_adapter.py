@@ -2,7 +2,7 @@
 """ITF trace replay adapter for specs/gate_lifecycle.qnt.
 
 Replays Quint ITF states directly against real StepCache and DoomLoopGuard code.
-When REPLAY_MUTANT=1 is set, weakens identical-diff escalation so the replay
+When REPLAY_MUTANT=ignore-identical-diff is set, weakens identical-diff escalation so the replay
 harness proves it can catch a protocol regression.
 """
 
@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from replay_support import AttributedMismatch, MutantNotApplied, load_mutant_module, witness
 from shadow_stack.cache import StepCache, digest
 from shadow_stack.config import DoomLoopConfig
 from shadow_stack.doom_loop import DoomLoopGuard
@@ -155,8 +156,11 @@ def replay_trace(trace_path: Path, *, mutant: bool) -> None:
                     receipt_path=receipt_file,
                     diff_text=last_diff,
                 )
-                assert decision.should_escalate == expected_escalated, (
-                    f"state {idx}: escalated={decision.should_escalate}, expected={expected_escalated}"
+                witness(
+                    decision.should_escalate == expected_escalated,
+                    "identicalDiffInv",
+                    idx,
+                    f"state {idx}: identical diff escalation mismatch",
                 )
             else:
                 raise AssertionError(f"Unknown ITF action: {action}")
@@ -165,7 +169,7 @@ def replay_trace(trace_path: Path, *, mutant: bool) -> None:
                 assert cache.get(cached_key, "digest-1") is not None
 
 
-def replay_doom_loop() -> int:
+def replay_doom_loop(mutant: str) -> int:
     """Supply bound pass fixtures to the legacy trace driver, including every mutant.
 
     Keep its negative fixtures, guard implementation and model comparisons untouched.
@@ -183,18 +187,45 @@ def replay_doom_loop() -> int:
         return path
 
     with patch.object(driver, "_write_receipt", write_state):
-        return driver.main([sys.argv[0], *sys.argv[2:]])
+        if not mutant or mutant == "1":  # Preserve the legacy aggregate self-test.
+            return driver.main([sys.argv[0], *sys.argv[2:]])
+        selected = next((m for m in driver.MUTANTS if m.name == mutant), None)
+        if selected is None:
+            raise MutantNotApplied(mutant)
+        driver.replay_trace(Path(sys.argv[2]), load_mutant_module(selected))
+        return 0
 
 
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: replay_gate_adapter.py <trace.itf.json>", file=sys.stderr)
         return 2
-    if sys.argv[1] == "--doom-loop":
-        return replay_doom_loop()
-    mutant = os.environ.get("REPLAY_MUTANT") == "1"
-    replay_trace(Path(sys.argv[1]), mutant=mutant)
-    return 0
+    mutant = os.environ.get("REPLAY_MUTANT", "")
+    trace = sys.argv[-1]
+    try:
+        if sys.argv[1] == "--doom-loop":
+            return replay_doom_loop(mutant)
+        if mutant and mutant != "ignore-identical-diff":
+            raise MutantNotApplied(mutant)
+        replay_trace(Path(trace), mutant=bool(mutant))
+        return 0
+    except (AttributedMismatch, MutantNotApplied) as exc:
+        setup = isinstance(exc, MutantNotApplied)
+        print(
+            json.dumps(
+                dict(
+                    ss_verdict=1,
+                    mutant=mutant,
+                    trace=trace,
+                    timed_out=False,
+                    phase="setup" if setup else "verdict",
+                    step=exc.step if isinstance(exc, AttributedMismatch) else 0,
+                    killed_by=exc.invariant if isinstance(exc, AttributedMismatch) else None,
+                )
+            )
+        )
+        print(exc, file=sys.stderr)
+        return 2 if setup else 1
 
 
 if __name__ == "__main__":

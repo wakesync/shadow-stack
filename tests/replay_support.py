@@ -25,6 +25,18 @@ class ReplayMismatch(AssertionError):
     """The implementation diverged from the model at a specific trace state."""
 
 
+class AttributedMismatch(ReplayMismatch):
+    def __init__(self, invariant: str, step: int, message: str) -> None:
+        super().__init__(message)
+        self.invariant = invariant
+        self.step = step
+
+
+def witness(ok: bool, invariant: str, step: int, message: str) -> None:
+    if not ok:
+        raise AttributedMismatch(invariant, step, message)
+
+
 class MutantNotApplied(RuntimeError):
     """A mutant's source anchor was not found, so no mutation took place."""
 
