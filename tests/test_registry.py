@@ -182,7 +182,7 @@ def test_missing_register(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_retry_discovery(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     attempts = 0
 
@@ -198,6 +198,10 @@ def test_retry_discovery(
 
     with registry.isolated_registry(), monkeypatch.context() as patch:
         patch.setattr(registry, "_DISCOVERED", False)
+        for package in (extensions, packs):
+            folder = tmp_path / package.__name__
+            folder.mkdir()
+            patch.setattr(package, "__path__", [str(folder)])
         ep = importlib.metadata.EntryPoint(
             name="example", value="plugin:register", group="shadow_stack.extensions"
         )
