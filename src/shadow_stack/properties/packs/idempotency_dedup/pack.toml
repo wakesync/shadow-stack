@@ -1,0 +1,36 @@
+name = "idempotency_dedup"
+version = "1"
+description = "One key with two payloads and finite retention"
+template = "adapter_template.py"
+actions = ["submit", "alternate", "tick", "evict"]
+witness_steps = 8
+
+[parameters.TTL]
+default = 2
+description = "Positive retention ticks"
+
+[expected_kills]
+double_apply = "invCached"
+accept_conflict = "invConflict"
+early_evict = "invActive"
+cache_forever = "invExpired"
+
+[[invariants]]
+id = "invCached"
+val = "invCached"
+description = "Matching payload returns original outcome once"
+
+[[invariants]]
+id = "invConflict"
+val = "invConflict"
+description = "Reject different payload during retention"
+
+[[invariants]]
+id = "invActive"
+val = "invActive"
+description = "Active entries survive eviction"
+
+[[invariants]]
+id = "invExpired"
+val = "invExpired"
+description = "Expired keys permit new application"

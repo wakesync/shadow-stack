@@ -1,0 +1,36 @@
+name = "review_fsm"
+version = "1"
+description = "Exact-head CI and two independent families with capped retries"
+template = "adapter_template.py"
+actions = ["authorVote", "familyA", "familyB", "green", "pushHead", "merge", "retry"]
+witness_steps = 21
+
+[parameters.CAP]
+default = 2
+description = "Positive P2 retry limit"
+
+[expected_kills]
+self_approve = "invAuthor"
+one_family = "invFamilies"
+stale_ci = "invGreen"
+unbounded = "invCap"
+
+[[invariants]]
+id = "invAuthor"
+val = "invAuthor"
+description = "Author cannot sign"
+
+[[invariants]]
+id = "invFamilies"
+val = "invFamilies"
+description = "Two distinct signoffs match HEAD"
+
+[[invariants]]
+id = "invGreen"
+val = "invGreen"
+description = "Green CI must match HEAD"
+
+[[invariants]]
+id = "invCap"
+val = "invCap"
+description = "At retry limit change parks"
