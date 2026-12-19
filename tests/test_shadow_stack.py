@@ -3336,3 +3336,37 @@ def test_diverged_pr_ignores_base_only_frozen_edit(tmp_path: Path) -> None:
     base = _git(tmp_path, "merge-base", "main", "HEAD").strip()
     report = run_patch_guard(tmp_path, _GUARD_CFG, base=base)
     assert report.verdict == "PASSED" and report.files_checked == 1
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("No tests found, exiting with code 0", ["jest-zero-tests"]),
+        ("Tests:     12 skipped, 12 total", ["jest-all-skipped"]),
+        ("Tests: 1 skipped, 2 total", []),
+        ("Tests: 1 skipped, 1 passed, 2 total", []),
+        ("  0 passing (1ms)", ["mocha-zero-tests"]),
+        ("  10 passing (1ms)", []),
+    ],
+)
+def test_jest_mocha_summaries(output: str, expected: list[str]) -> None:
+    assert [f.rule for f in check_test_output_vacuity("test", output)] == expected
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "it.sequential.only",
+        "describe.shuffle.only",
+        "test.serial.parallel.only",
+        "check.concurrent.sequential.shuffle.only.each",
+        "spec.shuffle.only",
+    ],
+)
+def test_vitest_modifier_chains(call: str) -> None:
+    from shadow_stack.vacuity import check_test_file_vacuity
+
+    text = f"import {{test as check, it as spec}} from 'vitest';\n{call}('case');"
+    assert [(f.rule, f.line) for f in check_test_file_vacuity("a.test.ts", text)] == [
+        ("js-test-only", 2)
+    ]

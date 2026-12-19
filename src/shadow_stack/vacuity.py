@@ -7,16 +7,22 @@ nothing:
 - Dafny verification bypasses (`{:verify false}`, `{:axiom}`, `assume false`, `ensures true`)
 - Zero-test or skipped-everything test suite outputs
 - Missing spec-drift headers on formal specifications
+
+The optional Dafny audit checks CLI availability and exit status only. It does
+not parse version-dependent audit reports, including findings printed on success.
 """
 
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from shadow_stack import dafny_vacuity
 from shadow_stack.cache import expand_input_globs
 from shadow_stack.config import VacuityConfig
 
@@ -28,15 +34,9 @@ QUINT_TRIVIAL_INV = re.compile(
 )
 QUINT_ASSUME_FALSE = re.compile(r"\bassume\s*\(\s*false\s*\)")
 
-DAFNY_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("dafny-verify-false", re.compile(r"\{:verify\s+false\}")),
-    ("dafny-axiom", re.compile(r"\{:axiom\}")),
-    ("dafny-assume-false", re.compile(r"\bassume\s+(?:\{:axiom\}\s+)?false\b")),
-    ("dafny-ensures-true", re.compile(r"^\s*ensures\s+true\s*$")),
-    ("dafny-decreases-star", re.compile(r"\bdecreases\s+\*")),
-)
-
 ZERO_TEST_OUTPUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("jest-zero-tests", re.compile(r"\bNo tests found, exiting with code 0\b")),
+    ("mocha-zero-tests", re.compile(r"(?m)^\s*0 passing\b")),
     ("pytest-zero-tests", re.compile(r"\b(?:collected 0 items|no tests ran)\b", re.IGNORECASE)),
     ("node-zero-tests", re.compile(r"(?m)^\s*(?:#|\u2139)\s*tests\s+0\s*$")),
     ("bun-zero-tests", re.compile(r"\bRan\s+0\s+tests\b", re.IGNORECASE)),
@@ -48,6 +48,10 @@ JS_ZERO_TESTS = re.compile(r"\b0\s+pass(?:ed)?\b.*\b0\s+fail", re.IGNORECASE)
 ANY_NONZERO_PASS = re.compile(r"\b[1-9]\d*\s+pass(?:ed)?\b", re.IGNORECASE)
 
 ALL_SKIPPED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "jest-all-skipped",
+        re.compile(r"^Tests:\s+([1-9]\d*) skipped,\s+\1 total$"),
+    ),
     (
         "pytest-all-skipped",
         re.compile(
@@ -73,8 +77,10 @@ JS_TOKEN = re.compile(
     + r"|(?P<jsx>(?<=\>)[^<>{}\n]+(?=</))|[`{}]"
 )
 JS_TEMPLATE_TOKEN = re.compile(r"\\[\s\S]|\$\{|`|[^\\`$]+|.", re.DOTALL)
-JS_FOCUS_TAIL = r"(?:\s*\.\s*concurrent)?\s*\.\s*only(?:\s*\.\s*each)?"
-JS_TEST_CHAIN = r"(?:\s*\.\s*describe(?:\s*\.\s*(?:serial|parallel))?)?"
+JS_FOCUS_TAIL = (
+    r"(?:\s*\.\s*(?:concurrent|sequential|shuffle|serial|parallel))*\s*\.\s*only(?:\s*\.\s*each)?"
+)
+JS_TEST_CHAIN = r"(?:\s*\.\s*describe)?"
 JS_TEST_NAMES = frozenset({"test"})
 JS_RUNNER_NAMES = frozenset({"it", "describe", "suite", "context", "specify"})
 JS_FOCUSED_NAMES = frozenset({"fit", "fdescribe"})
@@ -299,7 +305,13 @@ def check_quint_spec(rel_path: str, text: str, require_headers: bool) -> list[Va
     return findings
 
 
-def check_dafny_spec(rel_path: str, text: str, require_headers: bool) -> list[VacuityFinding]:
+def check_dafny_spec(
+    rel_path: str,
+    text: str,
+    require_headers: bool,
+    *,
+    allowed_abstract_modules: tuple[str, ...] = (),
+) -> list[VacuityFinding]:
     """Audit one Dafny specification for verification bypasses."""
     findings: list[VacuityFinding] = []
     if require_headers and not _has_spec_drift_header(text):
@@ -312,19 +324,35 @@ def check_dafny_spec(rel_path: str, text: str, require_headers: bool) -> list[Va
             )
         )
 
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        stripped = line.split("//", 1)[0]
-        for rule, pattern in DAFNY_BYPASS_PATTERNS:
-            if pattern.search(stripped):
-                findings.append(
-                    VacuityFinding(
-                        path=rel_path,
-                        line=lineno,
-                        rule=rule,
-                        message=f"Dafny spec contains verification bypass ({rule})",
-                    )
-                )
+    for rule, line in dafny_vacuity.scan(text, allowed_abstract_modules):
+        findings.append(
+            VacuityFinding(rel_path, line, rule.value, f"Dafny policy violation ({rule})")
+        )
     return findings
+
+
+def _audit_dafny(root: Path, rel: str) -> list[VacuityFinding]:
+    """Supplement, never replace, the lexical checks with a bounded CLI audit."""
+    executable = shutil.which("dafny")
+    if executable is None:
+        return [VacuityFinding(rel, 1, "dafny-audit-unavailable", "Dafny not found on PATH")]
+    try:
+        subprocess.run(
+            [executable, "audit", str(root / rel)],
+            cwd=root,
+            timeout=30,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [
+            VacuityFinding(
+                rel, 1, "dafny-audit-failed", f"Dafny audit failed: {type(exc).__name__}"
+            )
+        ]
+    return []
 
 
 def _argv_has_quint_run_without_inv(argv: list[str]) -> bool:
@@ -519,7 +547,16 @@ def run_vacuity_check(root: Path, cfg: VacuityConfig) -> list[VacuityFinding]:
 
     for rel in expand_input_globs(resolved_root, cfg.dafny_globs):
         text = (resolved_root / rel).read_text(encoding="utf-8", errors="replace")
-        findings.extend(check_dafny_spec(rel, text, cfg.require_spec_headers))
+        findings.extend(
+            check_dafny_spec(
+                rel,
+                text,
+                cfg.require_spec_headers,
+                allowed_abstract_modules=cfg.dafny_allowed_abstract_modules,
+            )
+        )
+        if cfg.dafny_audit:
+            findings.extend(_audit_dafny(resolved_root, rel))
 
     for rel in expand_input_globs(resolved_root, cfg.command_files):
         text = (resolved_root / rel).read_text(encoding="utf-8", errors="replace")

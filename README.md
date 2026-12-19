@@ -222,6 +222,35 @@ include_untracked = true
 
 Globs are anchored at the repository root: `*` and `?` stay within one path segment, `**` crosses directories, and a trailing `/` covers a whole directory. Matching is case-insensitive. Frozen-path matching is lexical, so freeze the real location of a file rather than an in-repo symlink alias to it. An intentional frozen edit is allowed for one run with `--allow-frozen <glob>`. In CI (`CI` or `GITHUB_ACTIONS` set) a clean checkout has nothing to compare against HEAD, so the guard requires a base: pass `--base` or export `SHADOW_STACK_PATCH_GUARD_BASE` with the trusted base commit, otherwise the run is an `INFRA_FAIL`. Outside CI the default stays working tree vs HEAD. Exit code is `0` only for a clean change set; violations and collection errors (not a git work tree, unknown base ref, unreadable diff) both exit `1`.
 
+### Dafny policy
+
+The Python lexer is a fast defense-in-depth static pre-check, not a complete Dafny compiler front-end. Wave 3 should pair it with `dafny audit` and `dafny verify --allow-axioms:false`. It flags `@VerifyOnly`, unchecked `witness *`, trivial true postconditions and placeholder-only refinement proof bodies. Inherited method statement splices (`...;`) remain distinct from bare `...` placeholders.
+
+The vacuity gate checks Dafny tokens even without a local solver. It rejects `assume`, verification bypass attributes, replaceable modules and missing proof, loop and `forall` statement bodies. Direct non-static trait members may omit proof bodies. Where tokens alone are ambiguous the check reports a missing body, so parenthesize a type test or conversion such as `(x as T<A, B>)` that ends a comma-separated clause. Headers are parsed, not guessed: each clause expression is read by a recursive-descent expression parser, and a parse failure fails closed. A loop, a `forall` statement or a declaration of any kind (lemma, method, function, predicate, constructor, iterator) whose header does not parse is reported as missing its body even when a body follows.
+
+The scanner is a token-level approximation of the Dafny reference grammar, not an implementation of it. It follows the grammar in these points:
+
+- At the top level of a `requires`, `ensures`, `decreases`, `reads` or `modifies` clause of a declaration, a `;` is the deprecated clause terminator after any expression, also after a call. `method M() requires Valid(); modifies Repr; ensures Valid(); { }` is clean.
+- Inside an open construct (parentheses, an `if` arm, a `var`, a `match` arm) a `;` continues a statement expression such as `K(); e`.
+- The body of a lemma, method, constructor, iterator, loop or `forall` statement is a block of statements. A brace that holds an expression (`{1}`, `{x}`, `{1, 2}`, `{a + b}`, a comprehension) is never a body, so `decreases K(); {1}` is reported.
+- An `@` directly after a name or its type arguments, or after `old`, `fresh` or `unchanged`, and in front of arguments is a state label (`K@L()`, `old@L(x)`), and a labeled call is a call like any other. Every other `@` starts an attribute.
+- A `match` whose arms are all empty or blocks of statements is a statement wherever a statement can start in a body, also after other statements.
+
+It is deliberately stricter than the grammar in these points, which are all reported as missing bodies:
+
+- A block that holds nothing but empty blocks, such as `{ { } }`, also reads as a display and is not accepted as a body.
+- In a function or predicate, whose body is an expression, a `;` directly after a call in front of the body (`ensures Valid(); { 1 }`): drop the `;`.
+- In a loop clause, a `;` directly after a call in front of the body (`invariant Valid(); { }`), and in a `forall` statement clause any `;` in front of the body: drop the `;`.
+- Nesting too deep to read (thousands of nested brackets) in a header or a body: the declaration, loop or `forall` statement is reported even if a body follows.
+- An unparenthesized statement expression such as `K(); P(x)` at the end of a loop or `forall` statement clause: write `(K(); P(x))`.
+- A type test or conversion with several type arguments at the end of a comma-separated clause, as described above.
+
+Two seeded grammar fuzz tests check that generated headers without a body are always reported and that their twins with a real body are clean, apart from these documented exceptions.
+
+In `[vacuity]`, `dafny_allowed_abstract_modules = ["Contracts.API"]` exempts only missing bodies in the named abstract module, not nested modules or other rules. The default list is empty.
+
+Set `dafny_audit = true` to also run `dafny audit` on each matched file using the CLI on `PATH`. A missing CLI, a nonzero exit or a 30-second timeout fails the gate. This optional exit-status check does not interpret audit reports or replace proof verification.
+
 ## Dogfooding
 
 Shadow Stack runs its own gates on itself from commit 1:
