@@ -65,6 +65,7 @@ function emitVerdict(phase: "setup" | "verdict"): void {
   }));
 }
 
+// This demo template toggles only mutant "1" via REPLAY_MUTANT.
 runItfReplay((trace, { mutant }) => {
   const pool = new SeatLeasePool(2, mutant);
 

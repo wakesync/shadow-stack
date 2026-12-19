@@ -74,12 +74,15 @@ def validate_itf_trace(trace_path: Path, *, seen: set[str] | None = None) -> tup
                 continue
             fields = cast(dict[str, Any], state)
             meta = fields.get("#meta")
-            actions = [fields.get(k) for k in ("mbt::actionTaken", "action_taken", "event")]
-            if isinstance(meta, dict):
-                actions.append(cast(dict[str, Any], meta).get("action"))
+            actions = [
+                fields.get("mbt::actionTaken"),
+                cast(dict[str, Any], meta).get("action") if isinstance(meta, dict) else None,
+                fields.get("action_taken"),
+                fields.get("event"),
+            ]
             for action in actions:
-                if isinstance(action, str) and action:
-                    seen.add(action)
+                if isinstance(action, str) and action.strip():
+                    seen.add(action.strip())
                     break
     return True, f"{len(cast(list[Any], states))} states"
 
@@ -123,9 +126,10 @@ def _finite_float(value: str) -> float:
     return number
 
 
-def _verdict(stdout: str, mutant: str) -> dict[str, Any]:
+def _verdict(stdout: str, mutant: str, root: Path, rel: str) -> dict[str, Any]:
     """Only the last tagged stdout object is authoritative. Ignore ordinary logs."""
-    for line in reversed(stdout.splitlines()):
+    for raw_line in reversed(stdout.split("\n")):
+        line = raw_line.rstrip("\r")
         try:
             obj: Any = json.loads(line, parse_constant=_reject_number, parse_float=_finite_float)
         except (ValueError, RecursionError):
@@ -135,19 +139,24 @@ def _verdict(stdout: str, mutant: str) -> dict[str, Any]:
         if not isinstance(obj, dict) or "ss_verdict" not in obj:
             continue
         record = cast(dict[str, Any], obj)
+        trace = record.get("trace")
         if (
             type(record["ss_verdict"]) is int
             and record["ss_verdict"] == 1
             and record.get("phase") in ("setup", "verdict")
             and record.get("mutant") == mutant
-            and isinstance(record.get("trace"), str)
+            and isinstance(trace, str)
+            and trace.strip()
             and type(record.get("step")) is int
             and record["step"] >= 0
             and type(record.get("timed_out")) is bool
             and "killed_by" in record
             and isinstance(record["killed_by"], str | None)
         ):
-            return record
+            try:
+                return record if (root / trace).resolve() == (root / rel).resolve() else {}
+            except (OSError, ValueError):
+                return {}
         return {}
     return {}
 
@@ -158,17 +167,15 @@ def _run_mutant(root: Path, adapter: ReplayAdapterConfig, mutant: str, rel: str)
     rc, hung, stdout, _ = _run_cmd(
         [*adapter.command, rel], root, adapter.timeout_seconds, {adapter.mutant_env_var: mutant}
     )
-    record = _verdict(stdout, mutant) if typed else {}
+    record = _verdict(stdout, mutant, root, rel)
     phase = record.get("phase")
     killer = record.get("killed_by")
-    timeout = hung or record.get("timed_out", False)
+    reported_timeout = bool(record.get("timed_out", False))
+    allowed = next((name for name in expected if name.lower() == "timeout"), None)
     status: KillStatus
-    if rc == 127:
-        status = "INCONCLUSIVE" if typed else "INFRA_FAIL"
-    elif phase == "setup":
+    if phase == "setup" or rc == 127:
         status = "INFRA_FAIL"
-    elif timeout:
-        allowed = next((name for name in expected if name.lower() == "timeout"), None)
+    elif hung:
         status = "KILLED" if allowed else "INFRA_FAIL"
         killer = allowed or "timeout"
     elif rc == 0:
@@ -177,10 +184,13 @@ def _run_mutant(root: Path, adapter: ReplayAdapterConfig, mutant: str, rel: str)
         status = "KILLED"
     elif not record or rc < 0:
         status = "INCONCLUSIVE"
+    elif reported_timeout:
+        status = "KILLED" if allowed else "INFRA_FAIL"
+        killer = allowed or "timeout"
+    elif not killer or killer != killer.strip() or killer.lower() == "timeout":
+        status = "INCONCLUSIVE"
     elif expected and killer not in expected:
         status = "WRONG_KILL"
-    elif not killer or not killer.strip() or killer.lower() == "timeout":
-        status = "INCONCLUSIVE"
     else:
         status = "KILLED"
     return MutantResult(
@@ -190,7 +200,7 @@ def _run_mutant(root: Path, adapter: ReplayAdapterConfig, mutant: str, rel: str)
         expected,
         phase,
         record.get("step"),
-        timeout,
+        hung or reported_timeout,
         rc,
         record.get("trace", rel),
     )
@@ -258,18 +268,26 @@ def run_adapter(
     missing = tuple(sorted(set(declared) - seen))
     extra = tuple(sorted(seen.difference(declared))) if declared else ()
     warnings: list[str] = []
+    if adapter.strict_kills and not adapter.expected_kills:
+        warnings.append("unconstrained_kill")
     if extra:
         warnings.append("undeclared_action")
     results: list[MutantResult] = []
     if verify_mutant and adapter.require_mutant_fail:
         if not adapter.strict_kills and not adapter.expected_kills:
             warnings.append("legacy_kill_semantics")
+        priority = {"SURVIVED": 0, "INCONCLUSIVE": 1, "WRONG_KILL": 2}
         for mutant in tuple(adapter.expected_kills) or (adapter.mutant_env_value,):
+            best: MutantResult | None = None
             for rel in traces:
                 result = _run_mutant(root, adapter, mutant, rel)
-                if result.status != "SURVIVED" or rel == traces[-1]:
-                    results.append(result)
+                if result.status in ("KILLED", "INFRA_FAIL"):
+                    best = result
                     break
+                if best is None or priority[result.status] > priority[best.status]:
+                    best = result
+            assert best is not None  # Empty trace sets fail before baseline replay.
+            results.append(best)
 
     killed = bool(results) and all(r.status == "KILLED" for r in results)
     verdict: GateVerdict = "PASSED"

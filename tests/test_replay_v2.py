@@ -1,4 +1,5 @@
 import json
+import shutil
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -22,10 +23,11 @@ RECORD = dict(
 
 def adapter(root: Path, output: str = "", code: int = 1) -> ReplayAdapterConfig:
     (root / "a.json").write_text('{"states":[{"mbt::actionTaken":"init"},{"event":"go"}]}')
-    script = f"""import os, sys, time
+    script = f"""import os, signal, sys, time
 if os.getenv('REPLAY_MUTANT'):
     print('log')
-    print({output!r})
+    print({output!r}, flush=True)
+    if {code} == -9: os.kill(os.getpid(), signal.SIGKILL)
     print('  ')
     if {code} == -1: time.sleep(10)
     sys.exit({code})
@@ -39,6 +41,16 @@ if os.getenv('REPLAY_MUTANT'):
     ("changes", "status"),
     [
         ({}, "KILLED"),
+        ({"extra": "a\u2028b\u2029c"}, "KILLED"),
+        ({"trace": "./a.json"}, "KILLED"),
+        *[
+            ({"trace": t}, "INCONCLUSIVE")
+            for t in ("", "   ", "other.json", "../../etc/passwd", "\0")
+        ],
+        *[
+            ({"killed_by": k}, "INCONCLUSIVE")
+            for k in (None, "", "   ", "timeout", " timeout ", f" {INV} ")
+        ],
         ({"phase": "setup"}, "INFRA_FAIL"),
         ({"killed_by": "inv_other"}, "WRONG_KILL"),
         ({"timed_out": True}, "INFRA_FAIL"),
@@ -50,19 +62,25 @@ if os.getenv('REPLAY_MUTANT'):
     ],
 )
 def test_attribution(tmp_path: Path, changes: dict[str, object], status: str) -> None:
-    cfg = adapter(tmp_path, json.dumps({**RECORD, **changes}))
+    cfg = adapter(tmp_path, json.dumps({**RECORD, **changes}, ensure_ascii=False))
     result = run_adapter(tmp_path, replace(cfg, strict_kills=False, expected_kills={"m": (INV,)}))
     assert result.mutant_results[0].status == status
-    assert (result.verdict == "PASSED") == (status == "KILLED")
+    assert result.verdict == {"KILLED": "PASSED", "INFRA_FAIL": "INFRA_FAIL"}.get(status, "FAILED")
     assert status in result.message
     assert status in json.dumps(asdict(result))
 
 
-@pytest.mark.parametrize("code", [0, 1, 127])
-def test_no_verdict(tmp_path: Path, code: int) -> None:
-    result = run_adapter(tmp_path, adapter(tmp_path, '{"ss_verdict":', code))
-    assert result.verdict == "FAILED"
-    assert result.mutant_results[0].status == ("SURVIVED" if not code else "INCONCLUSIVE")
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [(0, "SURVIVED"), (1, "INCONCLUSIVE"), (2, "INCONCLUSIVE"), (127, "INFRA_FAIL")],
+)
+def test_no_verdict(tmp_path: Path, code: int, status: str) -> None:
+    cfg = adapter(tmp_path, '{"ss_verdict":' if code == 1 else "", code)
+    result = run_adapter(tmp_path, cfg)
+    assert result.verdict == ("INFRA_FAIL" if code == 127 else "FAILED")
+    assert result.mutant_results[0].status == status
+    if code == 127:
+        assert run_adapter(tmp_path, replace(cfg, strict_kills=False)).verdict == "INFRA_FAIL"
 
 
 def test_each_mutant_needs_its_own_verdict(tmp_path: Path) -> None:
@@ -93,3 +111,104 @@ def test_legacy_and_coverage(tmp_path: Path) -> None:
     missing = run_adapter(tmp_path, replace(cfg, declared_actions=("stop",)))
     assert missing.verdict == "FAILED" and "missing_witness" in missing.message
     assert missing.missing_actions == ("stop",)
+
+
+@pytest.mark.parametrize(
+    ("phase", "code", "status"),
+    [
+        ("setup", 0, "INFRA_FAIL"),
+        ("setup", 127, "INFRA_FAIL"),
+        ("verdict", 127, "INFRA_FAIL"),
+        ("verdict", 0, "SURVIVED"),
+        ("verdict", -9, "INCONCLUSIVE"),
+        ("verdict", 2, "KILLED"),
+    ],
+)
+def test_reported_timeout(tmp_path: Path, phase: str, code: int, status: str) -> None:
+    cfg = adapter(tmp_path, json.dumps(dict(RECORD, phase=phase, timed_out=True)), code)
+    result = run_adapter(tmp_path, replace(cfg, expected_kills={"m": ("timeout",)}))
+    r = result.mutant_results[0]
+    assert r.status == status and r.timed_out and r.exit_code == code
+    assert result.verdict == {"KILLED": "PASSED", "INFRA_FAIL": "INFRA_FAIL"}.get(status, "FAILED")
+
+
+def test_unconstrained(tmp_path: Path) -> None:
+    result = run_adapter(tmp_path, adapter(tmp_path, json.dumps(RECORD)))
+    assert result.verdict == "PASSED" and "unconstrained_kill" in result.warnings
+    cfg = adapter(tmp_path, json.dumps(dict(RECORD, killed_by=" timeout ")))
+    assert run_adapter(tmp_path, cfg).mutant_results[0].status == "INCONCLUSIVE"
+
+
+def test_action_priority(tmp_path: Path) -> None:
+    cfg = replace(adapter(tmp_path), declared_actions=("go", "init"))
+    (tmp_path / "a.json").write_text(
+        json.dumps(
+            {
+                "states": [
+                    {"mbt::actionTaken": " init ", "#meta": {"action": "fake"}},
+                    {
+                        "mbt::actionTaken": " ",
+                        "#meta": {"action": " go "},
+                        "action_taken": "fake",
+                        "event": "fake",
+                    },
+                    {"event": "   "},
+                ]
+            }
+        )
+    )
+    result = run_adapter(tmp_path, cfg, verify_mutant=False)
+    assert result.verdict == "PASSED" and result.seen_actions == ("go", "init")
+    assert (
+        run_adapter(tmp_path, replace(cfg, declared_actions=("fake",)), verify_mutant=False).verdict
+        == "FAILED"
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "status", "trace"),
+    [
+        ("other", INV, "KILLED", "b.json"),
+        (None, INV, "KILLED", "b.json"),
+        ("other", None, "WRONG_KILL", "a.json"),
+        (None, "other", "WRONG_KILL", "b.json"),
+        (None, "survive", "INCONCLUSIVE", "a.json"),
+        ("setup", INV, "INFRA_FAIL", "a.json"),
+    ],
+)
+def test_multi_trace(
+    tmp_path: Path, first: str | None, second: str | None, status: str, trace: str
+) -> None:
+    cfg = adapter(tmp_path)
+    shutil.copy(tmp_path / "a.json", tmp_path / "b.json")
+    script = f"""import json, os, sys
+if os.getenv('REPLAY_MUTANT'):
+    trace=sys.argv[1]
+    killer={first!r} if trace=='a.json' else {second!r}
+    print(json.dumps(dict({RECORD!r},trace=trace,killed_by=killer,phase='setup' if killer=='setup' else 'verdict')))
+    sys.exit(int(killer!='survive'))
+"""
+    result = run_adapter(
+        tmp_path, replace(cfg, command=(sys.executable, "-c", script), expected_kills={"m": (INV,)})
+    )
+    (r,) = result.mutant_results
+    assert (r.status, r.trace) == (status, trace)
+    assert (result.verdict == "PASSED") == (status == "KILLED")
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node")
+def test_node_adapter() -> None:
+    from shadow_stack.replay import _run_mutant  # pyright: ignore[reportPrivateUsage]
+
+    root = Path(__file__).resolve().parents[1] / "examples/ts-replay-adapter"
+    cfg = ReplayAdapterConfig(
+        "node",
+        "example.itf.json",
+        ("node", "example_adapter.ts"),
+        strict_kills=True,
+        expected_kills={"1": ("active_set",)},
+        declared_actions=("init", "acquire", "release"),
+    )
+    assert run_adapter(root, cfg).verdict == "PASSED"
+    missing = _run_mutant(root, cfg, "1", "missing.json")
+    assert missing.phase == "setup" and missing.status == "INFRA_FAIL"
