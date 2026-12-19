@@ -7,13 +7,16 @@ patterns when adopting them. The Python report exposes `classifications` and
 for committed changes. Local patch guard checks the index and working tree.
 Standalone diff files lack trusted preimages and get no automatic exemption.
 
-* `mechanical_header`: in configured formal specs, only leading line-comment
-  metadata (`covered_files`, `last_checked_sha`, `last_checked_digest`) may
-  change. The resulting full SHA must be reachable from the trusted base.
-  All other lines, including blank lines and invariant comments, must match.
-* `registry_append`: a configured existing regular file keeps its mode and
-  every byte through the last newline. The longer result must parse as TOML.
-  The default registry is `verify/mutation_targets.toml`.
+* `mechanical_header`: only the full hexadecimal `last_checked_sha` token in
+  an existing leading line-comment header can change. Both headers require
+  coverage and a full SHA. The new commit must be reachable from the trusted
+  base. Any digest must be 64 hex digits. Coverage, digest, comments, line
+  endings and body must remain byte-identical. Only LF and CRLF delimit
+  header lines; controls other than tab and Unicode line separators are rejected.
+* `registry_append`: preserve mode and the entire newline-terminated prefix
+  (or empty file). Append only new `[[targets]]` tables with unique nonblank
+  names. The original, suffix and result must parse separately as TOML, with
+  no changes to prior tables or root keys. Default: `verify/mutation_targets.toml`.
 * `substantive`: everything else, including `verify/contracts.lock` and
   `contract_lock_paths` even if also listed in `append_only_registries`.
   Structural and binary checks remain independent of approvals.
@@ -48,7 +51,8 @@ environment can impersonate an approver. The existing exact-path
 `SHADOW_STACK_FROZEN_APPROVAL` mechanism remains independent.
 
 `[sandbox].lane_user` enables advisory doctor checks of Unix owner, group
-and other write bits. These checks do not model ACLs or replace isolation.
+and other write bits, including replacement via writable, searchable ancestor
+directories up to the project root, subject to sticky-bit ownership. These checks do not model ACLs or replace isolation.
 
 ## Verification receipts
 
@@ -56,3 +60,10 @@ and other write bits. These checks do not model ACLs or replace isolation.
 `tests/test_intent.py` checks creation, verification, forgery, revocation,
 digest mismatch and stale HEAD rejection. Run both with the existing CLI,
 shadow-stack and Wave 2 integration suites before merging.
+
+## W3-Z handoff
+
+Expose `classifications`, `intent_verified` and `intent_error` in `patch-guard
+--json`. Frozen findings already include the rejection reason. In CI, provision
+trusted signer configuration independently of the checkout, including the SSH
+allowed-signers file. `log.showSignature` need not be disabled globally.

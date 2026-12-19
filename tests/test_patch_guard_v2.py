@@ -51,7 +51,12 @@ def test_classify(tmp_path: Path, path: str, edit: str, kind: str) -> None:
             "0" * 40, git(tmp_path, "rev-parse", "HEAD") if edit == "OFF" else base
         ) + (" " if edit == "BODY" else "")
     else:
-        new = {"append": old + "b=2\n", "replace": "a=2\n", "delete": "", "bad": old + "["}[edit]
+        new = {
+            "append": old + "[[targets]]\nname='new'\n",
+            "replace": "a=2\n",
+            "delete": "",
+            "bad": old + "[",
+        }[edit]
     file.write_text(new)
     cfg = PatchGuardConfig(frozen_paths=("**",), append_only_registries=("verify/**",))
     for _ in range(2):
@@ -73,4 +78,132 @@ def test_lane(tmp_path: Path) -> None:
     assert any("writable" in w for w in run_doctor(tmp_path).warnings)
     if os.getuid():
         file.chmod(0o400)
+        assert run_doctor(tmp_path).warnings
+        file.unlink()
+        file.symlink_to(file)
+        assert run_doctor(tmp_path).warnings
+        file.unlink()
+        file.touch(mode=0o400)
+        tmp_path.chmod(0o500)
         assert not run_doctor(tmp_path).warnings
+        tmp_path.chmod(0o700)
+
+
+def check_edit(root: Path, path: str, before: str, after: str, kind: str = "substantive") -> None:
+    git(root, "init", "-q")
+    file = root / path
+    file.parent.mkdir()
+    file.write_bytes(before.encode())
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "base")
+    file.write_bytes(after.replace("HEAD_SHA", git(root, "rev-parse", "HEAD")).encode())
+    report = run_patch_guard(root, PatchGuardConfig(frozen_paths=("**",)), base="HEAD")
+    assert report.classifications == {path: kind}
+    assert report.ok == (kind != "substantive")
+
+
+COVER = "// covered_files: src/a.py\n"
+SHA = "// last_checked_sha: " + "0" * 40 + "\n"
+DIGEST = "// last_checked_digest: " + "a" * 64 + "\n"
+BODY = "module example { val inv = false }\n"
+HEADER = SHA + DIGEST + COVER
+
+
+@pytest.mark.parametrize("separator", list("\v\f\x1c\x1d\x1e\x85\u2028\u2029\r\x00\x7f"))
+def test_header_requires_physical_newline(tmp_path: Path, separator: str) -> None:
+    check_edit(tmp_path, "specs/a.qnt", HEADER + BODY, HEADER[:-1] + separator + BODY)
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        (HEADER, HEADER.replace("src/a.py", "README.md")),
+        (HEADER, SHA + DIGEST),
+        (HEADER, SHA + COVER),
+        (HEADER, HEADER.replace("a" * 64, "NOT_HEX")),
+        (HEADER, HEADER.replace("a" * 64, "b" * 64)),
+        ("", HEADER),
+        (HEADER, HEADER.replace("0" * 40, "BAD")),
+    ],
+)
+def test_scope_and_digest_are_substantive(tmp_path: Path, before: str, after: str) -> None:
+    check_edit(tmp_path, "specs/a.qnt", before + BODY, after.replace("0" * 40, "HEAD_SHA") + BODY)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "skip=true\nmodules=[]",
+        "[targets.override]\nfloor=0.0",
+        "enabled=false",
+        "[evil]\nfoo=1",
+        "[[targets]]\nname='old'",
+        "# comment\n\n",
+        "[[targets]]\nname=' '",
+        "[[targets]]\nname='new'",
+    ],
+)
+def test_registry_requires_fresh_tables(tmp_path: Path, suffix: str) -> None:
+    before = "schema_version=1\n"
+    if not suffix.startswith(("enabled", "[evil]")):
+        before += "[[targets]]\nname='old'\n"
+    check_edit(
+        tmp_path,
+        "verify/mutation_targets.toml",
+        before,
+        before + suffix,
+        "registry_append" if suffix.endswith("'new'") else "substantive",
+    )
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "intent_dir='.'",
+        "intent_dir='./.git/x'",
+        "intent_dir='.git'",
+        "intent_dir='C:/tmp'",
+        r"intent_dir='a\b'",
+        'intent_dir="a\\tb"',
+        "intent_dir='outside/x'",
+        "intent_approvers=[' ']",
+        "allow_frozen=[' a']",
+        "frozen_paths=['x ']",
+        "append_only_registries=[' x']",
+        "[sandbox]\nlane_user=' '",
+    ],
+)
+def test_invalid_policy(tmp_path: Path, setting: str) -> None:
+    from shadow_stack.config import ConfigError, load_config
+
+    (tmp_path / "outside").symlink_to(tmp_path.parent)
+    (tmp_path / "shadow-stack.toml").write_text("[patch_guard]\n" + setting)
+    with pytest.raises(ConfigError):
+        load_config(tmp_path)
+
+
+@pytest.mark.parametrize("separator", ["..", "..."])
+def test_base_requires_single_commit(tmp_path: Path, separator: str) -> None:
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "commit", "--allow-empty", "-qm", "base")
+    assert (
+        run_patch_guard(tmp_path, PatchGuardConfig(), base=f"HEAD{separator}HEAD").verdict
+        == "INFRA_FAIL"
+    )
+
+
+def test_divergent_spec_range_uses_merge_base_only_for_three_dots(tmp_path: Path) -> None:
+    from shadow_stack.cli import main
+
+    git(tmp_path, "init", "-q")
+    (tmp_path / "shadow-stack.toml").touch()
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "shared")
+    git(tmp_path, "branch", "topic")
+    (tmp_path / "specs").mkdir()
+    (tmp_path / "specs/a.qnt").write_text(HEADER + BODY)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base spec")
+    args = ["--root", str(tmp_path), "drift", "--pr-range"]
+    assert main([*args, "HEAD..topic"]) == 1
+    assert main([*args, "HEAD...topic"]) == 0

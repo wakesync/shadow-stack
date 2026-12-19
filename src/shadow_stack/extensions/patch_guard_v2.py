@@ -12,7 +12,11 @@ from shadow_stack.patch_guard import PatchGuardError, _env_base, classify_change
 
 def sandbox(raw: dict[str, Any], root: Path) -> str:
     user = raw.get("lane_user", "")
-    if set(raw) - {"lane_user"} or not isinstance(user, str):
+    if (
+        set(raw) - {"lane_user"}
+        or not isinstance(user, str)
+        or ("lane_user" in raw and not user.strip())
+    ):
         raise ConfigError("Expected sandbox.lane_user string")
     return user
 

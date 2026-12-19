@@ -50,7 +50,9 @@ def _identity(root: Path, cfg: PatchGuardConfig, head: str, source: str) -> str:
         principal = os.environ.get(cfg.approver_env_var, "")
     elif source == "git-signer":
         signature = (
-            _git_ok(root, ["log", "-1", "--format=%G?%n%GS", head, "--"]).decode().splitlines()
+            _git_ok(root, ["log", "-1", "--no-show-signature", "--format=%G?%n%GS", head, "--"])
+            .decode()
+            .splitlines()
         )
         if len(signature) != 2 or signature[0] != "G":
             raise ValueError("Missing trusted commit signature")
@@ -63,6 +65,7 @@ def _identity(root: Path, cfg: PatchGuardConfig, head: str, source: str) -> str:
 
 
 def _digests(root: Path, cfg: PatchGuardConfig, base: str, head: str) -> dict[str, str]:
+    root = root.resolve()
     if resolve_base_tree(root, "HEAD") != head:
         raise ValueError("Intent requires current HEAD")
     paths = classify_changes(root, cfg, base, head)
@@ -74,11 +77,18 @@ def _digests(root: Path, cfg: PatchGuardConfig, base: str, head: str) -> dict[st
         if _git_ok(root, ["status", "--porcelain", "--untracked-files=all", "--", literal]):
             raise ValueError("Uncommitted frozen edit")
         entry = _git_ok(root, ["ls-tree", "-z", head, "--", literal])
-        files[path] = (
-            sha256_hex(_git_ok(root, ["cat-file", "blob", f"{head}:{path}"]))
-            if entry
-            else "deleted"
-        )
+        if not entry:
+            files[path] = "deleted"
+            continue
+        meta, _, name = entry.partition(b"\t")
+        mode, kind, oid = meta.split()
+        if (
+            mode not in (b"100644", b"100755")
+            or kind != b"blob"
+            or name != os.fsencode(path) + b"\0"
+        ):
+            raise ValueError("Expected a regular frozen blob")
+        files[path] = sha256_hex(_git_ok(root, ["cat-file", "blob", oid.decode("ascii")]))
     if not files:
         raise ValueError("No substantive frozen edits")
     return files

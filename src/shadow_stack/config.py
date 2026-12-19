@@ -677,17 +677,27 @@ def load_config(
         raw_guard.get("contract_lock_paths", list(PatchGuardConfig.contract_lock_paths)),
         "patch_guard.contract_lock_paths",
     )
-    for pattern in (directory, *registries, *locks):
+    frozen = _as_glob_tuple(raw_guard.get("frozen_paths", []), "patch_guard.frozen_paths")
+    allowed = _as_glob_tuple(raw_guard.get("allow_frozen", []), "patch_guard.allow_frozen")
+    for pattern in (directory, *registries, *locks, *frozen, *allowed):
         if (
             not isinstance(pattern, str)
             or pattern.strip() != pattern
             or not pattern.isprintable()
             or any(c in pattern for c in (":", chr(92)))
-            or any(part.casefold() in ("", ".", "..", ".git") for part in pattern.split("/"))
+            or any(
+                part.casefold() in ("", ".", "..", ".git")
+                for part in pattern.removesuffix("/").split("/")
+            )
         ):
             raise ConfigError("expected canonical repository-relative patch_guard path")
-    if any(c in directory for c in "*?[]"):
+    if directory.endswith("/") or any(c in directory for c in "*?[]"):
         raise ConfigError("expected literal intent_dir")
+    parent = resolved_root
+    for component in directory.split("/"):
+        parent /= component
+        if parent.is_symlink():
+            raise ConfigError("Symlink in intent_dir")
     patch_guard = PatchGuardConfig(
         spec_globs=spec_drift.spec_globs,
         intent_approvers=_nonempty_strings(
@@ -697,8 +707,8 @@ def load_config(
         approver_env_var=env,
         append_only_registries=registries,
         contract_lock_paths=locks,
-        frozen_paths=_as_glob_tuple(raw_guard.get("frozen_paths", []), "patch_guard.frozen_paths"),
-        allow_frozen=_as_glob_tuple(raw_guard.get("allow_frozen", []), "patch_guard.allow_frozen"),
+        frozen_paths=frozen,
+        allow_frozen=allowed,
         allow_binary_globs=_as_glob_tuple(
             raw_guard.get("allow_binary_globs", []), "patch_guard.allow_binary_globs"
         ),

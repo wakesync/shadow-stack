@@ -876,19 +876,36 @@ def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str
     except (ImportError, KeyError, OSError, ValueError):
         return (f"Cannot resolve sandbox lane_user {user}",)
     warnings: list[str] = []
-    for directory, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in {".git", ".venv"}]
+    uid = account.pw_uid
+
+    def permissions(info: os.stat_result) -> int:
+        shift = 6 if uid == info.st_uid else 3 if info.st_gid in groups else 0
+        return (info.st_mode >> shift) & 7
+
+    def writable(path: Path) -> bool:
+        entry = path.lstat()
+        if uid == 0 or (not stat.S_ISLNK(entry.st_mode) and permissions(entry) & 2):
+            return True
+        while path != root:
+            path = path.parent
+            parent = path.lstat()
+            if permissions(parent) & 3 == 3 and (
+                not parent.st_mode & stat.S_ISVTX or uid in (entry.st_uid, parent.st_uid)
+            ):
+                return True
+            entry = parent
+        return False
+
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in {".git", ".venv", "node_modules", "__pycache__"}]
         for name in dirs + files:
             path = Path(directory) / name
             rel = path.relative_to(root).as_posix()
             if not path_matches_any(rel, patterns):
                 continue
             try:
-                info = path.stat()
-            except OSError:
+                if writable(path):
+                    warnings.append(f"Frozen path {rel} is writable by lane_user {user}")
+            except (OSError, RuntimeError):
                 warnings.append(f"Cannot inspect frozen path {rel}")
-                continue
-            shift = 6 if account.pw_uid == info.st_uid else 3 if info.st_gid in groups else 0
-            if account.pw_uid == 0 or (info.st_mode >> shift) & 2:
-                warnings.append(f"Frozen path {rel} is writable by lane_user {user}")
     return tuple(warnings)

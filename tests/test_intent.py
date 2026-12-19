@@ -35,6 +35,9 @@ def test_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert run_patch_guard(tmp_path, cfg, base=base).ok
     assert not run_patch_guard(tmp_path, PatchGuardConfig(frozen_paths=("oracle",)), base=base).ok
     monkeypatch.delenv(env)
+    rejected = run_patch_guard(tmp_path, cfg, base=base)
+    assert rejected.intent_error == "Unauthorized intent approver"
+    assert rejected.intent_error in rejected.findings[0].message
     assert not run_patch_guard(tmp_path, cfg, base=base).ok
     monkeypatch.setenv(env, "alice")
     file = tmp_path / cfg.intent_dir / f"{head}.json"
@@ -59,3 +62,66 @@ def test_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     git(tmp_path, "commit", "-qam", "move")
     assert cli("verify", "--head", head) != 0
     assert not run_patch_guard(tmp_path, cfg, base=base).ok
+
+
+@pytest.mark.parametrize("decoy", [True, False])
+def test_monorepo_blob(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decoy: bool) -> None:
+    import hashlib
+
+    from shadow_stack import intent
+
+    git(tmp_path, "init", "-q")
+    root = tmp_path / "app"
+    root.mkdir()
+    if decoy:
+        (tmp_path / "oracle").write_text("wrong")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "--allow-empty", "-qm", "base")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    (root / "oracle").write_text("correct")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "edit")
+    head = git(root, "rev-parse", "HEAD")
+    cfg = PatchGuardConfig(frozen_paths=("oracle",), intent_approvers=("alice",))
+    monkeypatch.setenv(cfg.approver_env_var, "alice")
+    alias = tmp_path / "alias"
+    alias.symlink_to(root)
+    receipt = intent.create(alias, cfg, base, head, "review", None)
+    assert json.loads(receipt.read_text())["files"] == {
+        "oracle": hashlib.sha256(b"correct").hexdigest()
+    }
+    assert intent.verify(root, cfg, base, head) == {"oracle"}
+
+
+def test_git_signer_with_signature_display(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    import subprocess
+
+    from shadow_stack import intent
+
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("requires ssh-keygen")
+    key = tmp_path / "sign"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    allowed = tmp_path / "allowed"
+    allowed.write_text("alice " + key.with_suffix(".pub").read_text())
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    for option, value in [
+        ("gpg.format", "ssh"),
+        ("user.signingkey", str(key)),
+        ("gpg.ssh.allowedSignersFile", str(allowed)),
+        ("log.showSignature", "true"),
+    ]:
+        git(root, "config", option, value)
+    git(root, "commit", "--allow-empty", "-qm", "base")
+    base = git(root, "rev-parse", "HEAD")
+    (root / "oracle").write_text("approved")
+    git(root, "add", ".")
+    git(root, "commit", "-S", "-qm", "signed")
+    head = git(root, "rev-parse", "HEAD")
+    cfg = PatchGuardConfig(frozen_paths=("oracle",), intent_approvers=("alice",))
+    monkeypatch.delenv(cfg.approver_env_var, raising=False)
+    intent.create(root, cfg, base, head, "review", None)
+    assert intent.verify(root, cfg, base, head) == {"oracle"}

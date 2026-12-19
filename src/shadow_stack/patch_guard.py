@@ -26,7 +26,6 @@ sidestep a frozen path.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import posixpath
 import re
@@ -36,7 +35,7 @@ import tomllib
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from shadow_stack.config import GateVerdict, PatchGuardConfig
 
@@ -138,6 +137,7 @@ class PatchGuardReport:
     error: str = ""
     classifications: dict[str, str] = field(default_factory=dict[str, str])
     intent_verified: bool = False
+    intent_error: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -1172,6 +1172,7 @@ def run_patch_guard(
     resolved_root = root.resolve()
     approved: frozenset[str] = frozenset()
     classifications: dict[str, str] = {}
+    intent_error = None
     verified_paths: frozenset[str] = frozenset()
     parse_findings: list[PatchGuardFinding] = []
     if diff_text is not None:
@@ -1210,10 +1211,12 @@ def run_patch_guard(
                 if cfg.intent_approvers and "substantive" in classifications.values():
                     from shadow_stack.intent import verify
 
-                    with contextlib.suppress(OSError, ValueError, RecursionError, PatchGuardError):
+                    try:
                         verified_paths = verify(
                             resolved_root, cfg, tree, resolve_base_tree(resolved_root, "HEAD")
                         )
+                    except (OSError, ValueError, RecursionError, PatchGuardError) as exc:
+                        intent_error = str(exc)
         except PatchGuardError as exc:
             return PatchGuardReport(
                 verdict="INFRA_FAIL", source=source, files_checked=0, error=str(exc)
@@ -1231,12 +1234,19 @@ def run_patch_guard(
             | frozenset(path for path, kind in classifications.items() if kind != "substantive"),
         ),
     ]
-    for finding in findings:
+    for i, finding in enumerate(findings):
         if finding.rule == "frozen-path":
+            if intent_error:
+                findings[i] = PatchGuardFinding(
+                    finding.path,
+                    finding.rule,
+                    f"{finding.message}; intent rejected: {intent_error}",
+                )
             classifications.setdefault(finding.path, "substantive")
     return PatchGuardReport(
         classifications=classifications,
         intent_verified=bool(verified_paths),
+        intent_error=intent_error,
         verdict="FAILED" if findings else "PASSED",
         source=source,
         files_checked=len(entries),
@@ -1247,30 +1257,81 @@ def run_patch_guard(
 EditKind = Literal["mechanical_header", "registry_append", "substantive"]
 
 
-def _without_metadata(text: str, marker: str) -> tuple[list[str], str]:
+def _masked_spec(text: str, marker: str) -> tuple[str, str]:
+    """Mask only an existing SHA token, preserving every other byte."""
+    from shadow_stack.spec_drift import parse_spec_header
+
+    lines = text.split("\n")
     metadata: list[str] = []
-    lines = text.splitlines(keepends=True)
-    kept: list[str] = []
-    for index, line in enumerate(lines):
-        stripped = line.lstrip(" \t")
-        if index >= 40 or (stripped.strip() and not stripped.startswith(marker)):
-            kept.extend(lines[index:])
+    for i, raw in enumerate(lines[:40]):
+        line = raw.removesuffix("\r") if i < len(lines) - 1 else raw
+        if re.search(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]", line):
+            raise ValueError("Invalid header character")
+        if line.strip() and not line.lstrip(" \t").startswith(marker):
             break
-        if not re.fullmatch(
-            marker
-            + r"[ \t]*(covered_files|last_checked_sha|last_checked_digest)[ \t]*:[^\r\n]+(?:\r?\n)?",
-            stripped,
-        ):
-            kept.append(line)
-        else:
-            metadata.append(line)
-    return kept, "".join(metadata)
+        match = re.fullmatch(
+            r"[ \t]*"
+            + marker
+            + r"[ \t]*(covered_files|last_checked_sha|last_checked_digest)[ \t]*:[ \t]*(.*?)[ \t]*",
+            line,
+        )
+        if not match:
+            continue
+        metadata.append(line)
+        key, value = match.groups()
+        if key == "last_checked_sha":
+            if not re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", value):
+                raise ValueError("Invalid SHA")
+            lines[i] = raw[: match.start(2)] + raw[match.end(2) :]
+        elif key == "last_checked_digest" and not re.fullmatch(r"[a-fA-F0-9]{64}", value):
+            raise ValueError("Invalid digest")
+    header = parse_spec_header("\n".join(metadata), reject_duplicates=True)
+    if (
+        not header
+        or not header.covered_patterns
+        or not header.last_checked_sha
+        or header != parse_spec_header(text, reject_duplicates=True)
+    ):
+        raise ValueError("Incomplete spec header")
+    return "\n".join(lines), header.last_checked_sha
+
+
+def _registry_append(before: bytes, after: bytes) -> bool:
+    if (before and not before.endswith(b"\n")) or not after.startswith(before):
+        return False
+    suffix = after[len(before) :].decode()
+    old = tomllib.loads(before.decode())
+    new = tomllib.loads(after.decode())
+    extra = tomllib.loads(suffix)
+    prior = old.pop("targets", [])
+    targets = new.pop("targets", None)
+    added = extra.get("targets")
+    if (
+        old != new
+        or set(extra) != {"targets"}
+        or not isinstance(prior, list)
+        or not isinstance(targets, list)
+        or not isinstance(added, list)
+        or not added
+        or targets != prior + added
+        or not re.search(r"(?m)^[ \t]*\[\[[ \t]*targets[ \t]*\]\]", suffix)
+    ):
+        return False
+    names: set[str] = set()
+    for target in cast(list[object], targets):
+        if not isinstance(target, dict):
+            return False
+        name = cast(dict[str, object], target).get("name")
+        if not isinstance(name, str) or not name.strip() or name in names:
+            return False
+        names.add(name)
+    return True
 
 
 def _classify(
     root: Path, cfg: PatchGuardConfig, base: str, path: str, fields: list[bytes]
 ) -> EditKind:
-    from shadow_stack.spec_drift import _ancestor, parse_spec_header  # pyright: ignore[reportPrivateUsage]
+    from shadow_stack.spec_drift import _ancestor  # pyright: ignore[reportPrivateUsage]
 
     old_mode, mode, old_oid, oid, status = fields
     if (
@@ -1293,24 +1354,13 @@ def _classify(
                 return "substantive"
             after = disk.read_bytes()
         if registry:
-            if (
-                (not before or before.endswith(b"\n"))
-                and after.startswith(before)
-                and len(after) > len(before)
-            ):
-                tomllib.loads(after.decode())
+            if _registry_append(before, after):
                 return "registry_append"
         elif path.endswith((".qnt", ".dfy", ".lean", ".rs")):
             marker = "--" if path.endswith(".lean") else "//"
-            body, metadata = _without_metadata(after.decode(), marker)
-            parse_spec_header(after.decode(), reject_duplicates=True)
-            header = parse_spec_header(metadata, reject_duplicates=True)
-            if (
-                header
-                and header.last_checked_sha
-                and _without_metadata(before.decode(), marker)[0] == body
-            ):
-                _ancestor(root, header.last_checked_sha, base)
+            body, sha = _masked_spec(after.decode(), marker)
+            if _masked_spec(before.decode(), marker)[0] == body:
+                _ancestor(root, sha, base)
                 return "mechanical_header"
     except (OSError, ValueError, RecursionError):
         return "substantive"
