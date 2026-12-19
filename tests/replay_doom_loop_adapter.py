@@ -368,21 +368,21 @@ def _run_level_payload(failing: frozenset[str], err: str, idx: int) -> dict[str,
     return payload
 
 
-def _learn(mapping: dict[Any, str], key: Any, observed: str, what: str, idx: int) -> None:
+def _learn(mapping: dict[Any, str], key: Any, observed: str, invariant: str, idx: int) -> None:
     """Record model-key -> implementation-hash and require it to be a bijection."""
     known = mapping.get(key)
     witness(
         known is None or known == observed,
-        what + "Identity",
+        invariant,
         idx,
-        f"state {idx}: {what} for {key!r} changed from {known} to {observed}",
+        f"state {idx}: {invariant} for {key!r} changed from {known} to {observed}",
     )
     for other_key, other_hash in mapping.items():
         witness(
             other_key == key or other_hash != observed,
-            what + "Identity",
+            invariant,
             idx,
-            f"state {idx}: {what} {observed} is shared by {other_key!r} and {key!r}",
+            f"state {idx}: {invariant} {observed} is shared by {other_key!r} and {key!r}",
         )
     mapping[key] = observed
 
@@ -451,7 +451,11 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
             expected_decision = str(state["lastDecision"])
             witness(
                 decision.decision == expected_decision,
-                "decisionInv",
+                {
+                    "ESCALATE_RETRY_BUDGET": "retryCapInv",
+                    "ESCALATE_IDENTICAL_DIFF": "identicalDiffInv",
+                    "ESCALATE_STAGNANT_FAILURE": "stagnationInv",
+                }.get(expected_decision, "decisionInv"),
                 idx,
                 f"state {idx} ({kind}): decision {decision.decision}, model {expected_decision}",
             )
@@ -479,9 +483,15 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                     f"do not cover failing gates {failing}",
                 )
                 for gate in failing:
-                    _learn(sig_hashes, (gate, state["lastErr"]), by_gate[gate], "signature", idx)
+                    _learn(
+                        sig_hashes,
+                        (gate, state["lastErr"]),
+                        by_gate[gate],
+                        "signatureIdentity",
+                        idx,
+                    )
             if kind != "missing" and diff_id != "":
-                _learn(diff_hashes, diff_id, decision.diff_hash, "diff hash", idx)
+                _learn(diff_hashes, diff_id, decision.diff_hash, "diffHashIdentity", idx)
 
             persisted = guard.load_state(TASK_ID)
             model_attempts = cast(list[dict[str, Any]], state["attempts"])

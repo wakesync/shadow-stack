@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from shadow_stack.cache import compute_gate_input_digest
 from shadow_stack.config import load_config
 from shadow_stack.replay import run_adapter
+from shadow_stack.toolchain import gate_env
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,6 +22,11 @@ def test_legacy_policy(name: str, tmp_path: Path) -> None:
     (tmp_path / "shadow-stack.toml").write_bytes(fixture.read_bytes())
     cfg = load_config(tmp_path)
     assert cfg.schema_version == 1 and not cfg.strict
+    plan = json.loads(cli("--root", str(tmp_path), "plan", "--json"))
+    assert set(plan["execution_order"]) == set(cfg.gates)
+    assert gate_env(cfg, cfg.gates["test"], create=False)["PYTHONDONTWRITEBYTECODE"] == "1"
+    opted_out = replace(cfg, forbidden_artifacts=())
+    assert "PYTHONDONTWRITEBYTECODE" not in gate_env(opted_out, cfg.gates["test"], create=False)
     assert not cfg.sections["toolchain"]
     assert not {"contracts", "wave"}.intersection(cfg.gates)
     assert all(not a.strict_kills for a in cfg.replay.adapters)
@@ -56,3 +63,23 @@ def test_named_kills(name: str, count: int) -> None:
     unknown = replace(adapter, expected_kills={"unknown": ("decisionInv",)})
     failure = run_adapter(ROOT, unknown).mutant_results[0]
     assert failure.status == "INFRA_FAIL" and failure.phase == "setup"
+
+
+@pytest.mark.parametrize(
+    "gate,path",
+    [
+        ("wave", "src/shadow_stack/wave.py"),
+        ("contracts", "src/shadow_stack/extensions/drift_contracts.py"),
+        ("vacuity", "src/shadow_stack/vacuity.py"),
+        ("test", "examples/ts-replay-adapter/example_adapter.ts"),
+        ("hygiene", "examples/ts-replay-adapter/README.md"),
+    ],
+)
+def test_cache_inputs(tmp_path: Path, gate: str, path: str) -> None:
+    spec = load_config(ROOT).gates[gate]
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    target.write_bytes((ROOT / path).read_bytes())
+    before = compute_gate_input_digest(tmp_path, spec)
+    target.write_bytes(target.read_bytes() + b"\n")
+    assert compute_gate_input_digest(tmp_path, spec).digest != before.digest

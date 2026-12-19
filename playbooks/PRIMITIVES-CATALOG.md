@@ -11,7 +11,7 @@ Shadow Stack is a living catalog of deterministic coding primitives that reduce 
 | Public hygiene scanner | SwarmLab, Steward | Leaked API keys, private keys, local home paths, em dashes, internal identifiers | `shadow-stack hygiene` |
 | Anti-vacuity checker | Verified-but-Vacuous, Steward, SwarmLab | `quint run` without `--invariant`, trivial invariants, Dafny bypasses, 0-test suites | `shadow-stack vacuity` |
 | Spec-to-code drift detector | Steward, SwarmLab | Formal models silently going stale after implementation edits | `shadow-stack drift` |
-| ITF trace replay + `REPLAY_MUTANT=1` gate | Vibestack, Steward | Model-to-code divergence and checks that can never fail | `shadow-stack replay` |
+| ITF trace replay + `REPLAY_MUTANT=<name>` gate | Vibestack, Steward | Model-to-code divergence and checks that can never fail | `shadow-stack replay` |
 | Production log-trace invariant checker | SwarmLab, Steward | Real-world budget/timing/state violations missed by synthetic traces | `shadow-stack replay` |
 | Anti-doom-loop circuit breaker | Shadow Stack | Infinite retry loops on same error, identical diffs twice, stagnant failures, same-family self-review | `shadow-stack loop` |
 | Patch guard | Shadow Stack | Path traversal, symlink escapes outside the repo, unintended binary blobs, and edits to frozen oracle/verifier paths | `shadow-stack patch-guard` |

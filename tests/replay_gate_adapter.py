@@ -15,10 +15,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from replay_support import AttributedMismatch, MutantNotApplied, load_mutant_module, witness
+from replay_support import AttributedMismatch, Mutant, MutantNotApplied, load_mutant_module, witness
+from shadow_stack import doom_loop
 from shadow_stack.cache import StepCache, digest
 from shadow_stack.config import DoomLoopConfig
-from shadow_stack.doom_loop import DoomLoopGuard
 from shadow_stack.receipts import write_receipt
 
 
@@ -85,12 +85,30 @@ def replay_trace(trace_path: Path, *, mutant: bool) -> None:
         cache = StepCache(tmp / "step-cache.sqlite")
         cfg = DoomLoopConfig(
             max_retries_per_signature=2,
-            max_identical_diff_count=99 if mutant else 2,
+            max_identical_diff_count=2,
             max_consecutive_same_test_fail=99,
             reviewer_families=("anthropic", "openai", "google"),
             state_dir=str(tmp / "loop"),
         )
-        guard = DoomLoopGuard(tmp / "loop", cfg)
+        module = (
+            load_mutant_module(
+                Mutant(
+                    name="ignore-identical-diff",
+                    description="Disable identical diff escalation",
+                    module="shadow_stack.doom_loop",
+                    replacements=(
+                        (
+                            "and diff_counts[diff_hash] >= self._cfg.max_identical_diff_count",
+                            "and False",
+                            1,
+                        ),
+                    ),
+                )
+            )
+            if mutant
+            else doom_loop
+        )
+        guard = module.DoomLoopGuard(tmp / "loop", cfg)
         last_diff = "diff --git a/x.py b/x.py\n+x = 1\n"
         diff_counter = 0
 
@@ -158,7 +176,7 @@ def replay_trace(trace_path: Path, *, mutant: bool) -> None:
                 )
                 witness(
                     decision.should_escalate == expected_escalated,
-                    "identicalDiffInv",
+                    "inv",
                     idx,
                     f"state {idx}: identical diff escalation mismatch",
                 )

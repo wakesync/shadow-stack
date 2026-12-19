@@ -1,35 +1,101 @@
 [[slice]]
 id = "W3-A"
 wave = 3
-owned_paths = ["src/shadow_stack/packs/quint.py", "src/shadow_stack/conform.py", "tests/test_quint.py", "tests/test_conform.py"]
+owned_paths = [
+  "src/shadow_stack/packs/__init__.py",
+  "src/shadow_stack/packs/quint.py",
+  "src/shadow_stack/conform.py",
+  "src/shadow_stack/vacuity.py",
+  "src/shadow_stack/extensions/quint_pack.py",
+  "tests/test_pack_quint.py",
+  "tests/test_conform.py",
+  "tests/fixtures/quint_pack/**",
+  "playbooks/QUINT-PACK.md",
+  "docs/slices/w3-a.md"
+]
 
 [[slice]]
 id = "W3-B"
 wave = 3
-owned_paths = ["src/shadow_stack/packs/lean.py", "src/shadow_stack/packs/dafny.py", "tests/test_lean.py", "tests/test_dafny.py"]
+owned_paths = [
+  "src/shadow_stack/packs/lean.py",
+  "src/shadow_stack/packs/dafny.py",
+  "src/shadow_stack/extensions/proof_packs.py",
+  "tests/test_pack_lean.py",
+  "tests/test_pack_dafny.py",
+  "tests/fixtures/lean_pack/**",
+  "tests/fixtures/dafny_pack/**",
+  "playbooks/PROOF-PACKS.md",
+  "docs/slices/w3-b.md"
+]
 
 [[slice]]
 id = "W3-C"
 wave = 3
-owned_paths = ["src/shadow_stack/packs/rust.py", "tests/test_rust.py"]
+owned_paths = [
+  "src/shadow_stack/packs/rust.py",
+  "src/shadow_stack/extensions/rust_pack.py",
+  "templates/rust-itf-adapter/**",
+  "tests/test_pack_rust.py",
+  "tests/fixtures/rust_pack/**",
+  "docs/slices/w3-c.md"
+]
 
 [[slice]]
 id = "W3-D"
 wave = 3
-owned_paths = ["src/shadow_stack/packs/structural.py", "src/shadow_stack/arch.py", "tests/test_structural.py", "tests/test_arch.py"]
+owned_paths = [
+  "src/shadow_stack/structural.py",
+  "src/shadow_stack/arch.py",
+  "src/shadow_stack/extensions/structural_pack.py",
+  "rules/anti-cheat/**",
+  "tests/test_structural.py",
+  "tests/test_arch.py",
+  "tests/fixtures/structural/**",
+  "docs/slices/w3-d.md"
+]
 
 [[slice]]
 id = "W3-E"
 wave = 3
-owned_paths = ["src/shadow_stack/patch_guard.py", "src/shadow_stack/verifier_intent.py", "tests/test_patch_guard.py", "tests/test_verifier_intent.py"]
+owned_paths = [
+  "src/shadow_stack/patch_guard.py",
+  "src/shadow_stack/intent.py",
+  "src/shadow_stack/extensions/patch_guard_v2.py",
+  "verify/mutation_targets.toml",
+  "tests/test_patch_guard_v2.py",
+  "tests/test_intent.py",
+  "tests/fixtures/patch_guard_v2/**",
+  "docs/slices/w3-e.md"
+]
 
 [[slice]]
 id = "W3-F"
 wave = 3
-owned_paths = ["src/shadow_stack/properties/**", "tests/properties/**"]
+owned_paths = [
+  "src/shadow_stack/properties/**",
+  "src/shadow_stack/extensions/properties_pack.py",
+  "tests/properties/**",
+  "NOTICE.md",
+  "docs/slices/w3-f.md"
+]
 
 [[slice]]
 id = "W3-Z"
 wave = 3
-owned_paths = ["shadow-stack.toml", "README.md", "waves.toml", "src/shadow_stack/extensions/**"]
+owned_paths = [
+  "shadow-stack.toml",
+  "waves.toml",
+  "README.md",
+  "AGENTS.md",
+  "CONTRIBUTING.md",
+  "playbooks/PRIMITIVES-CATALOG.md",
+  "playbooks/ADVERSARIAL-REVIEW.md",
+  "playbooks/FORMAL-VERIFICATION.md",
+  "playbooks/SPEC-TO-CODE.md",
+  "specs/**",
+  "verify/contracts.lock",
+  ".github/workflows/**",
+  "tests/test_w3_integration.py"
+]
 depends_on = ["W3-A", "W3-B", "W3-C", "W3-D", "W3-E", "W3-F"]

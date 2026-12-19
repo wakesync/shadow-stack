@@ -99,17 +99,26 @@ Imports only flow downward. Each Layer 1 module is a pure checker or state machi
 The ideas that hold it together:
 
 - **Fail closed.** An unknown gate target is a configuration error (exit `1`), not `INFRA_FAIL`. An empty target list, a duplicate result, a missing executable, a timeout, or a command that edits the source tree is an `INFRA_FAIL`, never a pass. Verdicts are typed: `PASSED`, `FAILED`, or `INFRA_FAIL`.
-- **Receipts beat self-reports.** Every run writes `.runs/gates/receipt-<timestamp>-<scope>-<id>.json` and an atomically replaced `latest.json`. The receipt lists the expected targets, each gate's commands, exit codes, output, and the watched-tree digest before and after. `gate --verify-receipt` checks receipt structure and digest consistency. Even a failed run verifies with exit `0` if its receipt is internally consistent. CI must also require the gate command itself to succeed.
+- **Receipts beat self-reports.** Every run writes `.runs/gates/receipt-<timestamp>-<scope>-<id>.json` and an atomically replaced `latest.json`. The receipt lists the expected targets, each gate's commands, exit codes, output, and the watched-tree digest before and after. `gate --verify-receipt` requires a full clean pass and rejects failed runs. The `verify_integrity` API checks tamper evidence without certifying a pass.
 - **Honest caching.** A gate is cached only if it declares `inputs`, passed, and left the tree clean. The cache key is a SHA-256 over the gate name, commands, environment, toolchain, and the content of every input file. `FAILED` and `INFRA_FAIL` results are never cached.
-- **A check you have never seen fail proves nothing.** Replay adapters must fail when `REPLAY_MUTANT=1` is set, and test output that ran zero tests is treated as a failure.
+- **A check you have never seen fail proves nothing.** With `strict_kills = true`, each `REPLAY_MUTANT=<name>` must fail on an invariant listed for it in `expected_kills`. `REPLAY_MUTANT=1` is legacy unattributed mode. Test output that ran zero tests is treated as a failure.
 
 ## Commands
 
 Global options go before the command: `--root <dir>` (default `.`), `--config <path>` (default `<root>/shadow-stack.toml`), and `--version`.
 
+Run `uv run --locked shadow-stack ...` so the pinned virtual environment tools (`ruff`, `pyright`, `pytest`) come first on `PATH` for `required_tools`.
+
 | Command | Purpose | Exit code |
 | --- | --- | --- |
 | `init` | Scaffold `shadow-stack.toml` and `playbooks/` | `0` |
+| `plan` | Show the gate execution order | `0` on success |
+| `contract` / `contracts` | Lock or check contract statements | `0` on success |
+| `lane` | Manage worktree leases | `0` on success |
+| `review` | Manage review state | `0` on success |
+| `sequence` | Check or renumber migrations | `0` on success |
+| `waive` | Manage gate waivers | `0` on success |
+| `wave` | Validate slice ownership and integration | `0` on success |
 | `doctor` | Check config, watched tree, and tools | `0` healthy, `1` otherwise |
 | `gate` | Run gates, or verify a receipt | `0` passed, `1` otherwise |
 | `hygiene` | Scan for secrets and public-release hazards | `0` clean, `1` findings |
@@ -277,7 +286,7 @@ Use `shadow-stack drift --pr-range BASE..HEAD` to check anchors across a PR. `sh
 
 ### Coordinate ownership and review
 
-`shadow-stack wave validate` checks the dependency graph and disjoint ownership in `waves.toml`. Use `wave check` for a slice and `wave merge-tree` to test integration. Inspect `lane status --json`, then `lane acquire ID --expected-head SHA --pid PID` for the persistent owner. Use `lane heartbeat` and `lane release` with its generation. Silence alone does not authorize takeover. For configured migration sequences, run `sequence check --check-compat` and inspect `sequence renumber` before adding `--apply`.
+`shadow-stack wave validate` checks the dependency graph and disjoint ownership in `waves.toml`. Use `wave check` for a slice and `wave merge-tree` to test integration. Inspect `lane status --json`, then `lane acquire ID --expected-head SHA --pid PID` for the persistent owner. Use `lane heartbeat` and `lane release` with its generation. Silence alone does not authorize takeover. For configured migration sequences, run `sequence check --check-compat` and inspect `sequence renumber --to next` before adding `--apply`.
 
 `[review]` requires attestation and can customize `families` and `require_files_cover`; `[review_loop]` sets circuit limits. Start `shadow-stack review init ID --kind product --head SHA --base BASE`. Run `review record --id ID --builder --receipt FILE` for the builder, then record each independent reviewer without `--builder`. The `attest` function runs inside review recording and verification, not as a standalone CLI. It checks runtime identity and commit evidence rather than trusting a requested model name. Consult `review status` and `review check-spawn` before another round, `review park` when blocked and `review verify` before merge.
 

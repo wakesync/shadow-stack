@@ -6,7 +6,7 @@ By contributing you agree that your work is licensed under the [MIT License](LIC
 
 ## Ground rules
 
-1. **Never weaken a check to make it pass.** Do not loosen an assertion, delete an invariant, drop `--invariant` from a `quint run`, or skip the `REPLAY_MUTANT=1` proof. If a check is wrong, say so in the pull request and fix the check on its own merits.
+1. **Never weaken a check to make it pass.** Do not loosen an assertion, delete an invariant, drop `--invariant` from a `quint run`, or skip the `REPLAY_MUTANT=<name>` proof. If a check is wrong, say so in the pull request and fix the check on its own merits.
 2. **Receipts beat claims.** A change is ready when `gate all` passes and the receipt verifies, not when it looks right.
 3. **Fail closed.** New code paths that cannot determine a result must report `INFRA_FAIL` or raise, never pass.
 4. **Keep the tree public-clean.** No secrets, no absolute home directory paths, no private hostnames, no em dashes. The `hygiene` gate enforces most of this.
@@ -78,7 +78,7 @@ If you edit a file listed in a spec's `covered_files` header, the `drift` gate f
    quint run --invariant=inv --max-samples=300 --max-steps=20 specs/gate_lifecycle.qnt
    ```
 
-3. If the model changed, regenerate the trace with `--invariant=inv --mbt --out-itf=specs/traces/<name>.itf.json` and confirm the replay adapter still passes at baseline and still fails with `REPLAY_MUTANT=1`.
+3. If the model changed, regenerate the trace with `--invariant=inv --mbt --out-itf=specs/traces/<name>.itf.json` and confirm the replay adapter still passes at baseline and kills each `REPLAY_MUTANT=<name>` on its declared `expected_kills` invariant.
 4. Update the anchor from the output of `uv run --locked shadow-stack drift --print-digests`.
 
 Updating the digest without doing steps 1 to 3 defeats the purpose of the gate. Reviewers will ask what was re-verified.
