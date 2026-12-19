@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from shadow_stack.cache import StepCache, compute_gate_input_digest, expand_input_globs
+from shadow_stack.cache import StepCache, UnsafeInput, compute_gate_input_digest, expand_input_globs
 from shadow_stack.config import (
     ConfigError,
     DoomLoopConfig,
@@ -277,7 +277,7 @@ def test_spec_drift_sha_anchor_outside_git_fails_closed(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_expand_input_globs_tracks_symlinks_skips_dirs_and_skip_dirs(tmp_path: Path) -> None:
+def test_expand_input_globs_skips_links_and_excluded_dirs(tmp_path: Path) -> None:
     (tmp_path / "src" / "pkg").mkdir(parents=True)
     (tmp_path / "src" / "a.py").write_text("a", encoding="utf-8")
     (tmp_path / "src" / "pkg" / "b.py").write_text("b", encoding="utf-8")
@@ -289,21 +289,34 @@ def test_expand_input_globs_tracks_symlinks_skips_dirs_and_skip_dirs(tmp_path: P
 
     assert expand_input_globs(tmp_path, ("src/**/*.py",)) == (
         "src/a.py",
-        "src/link.py",
         "src/pkg/b.py",
     )
     # Directories matched by a glob are not files; duplicates collapse; output is sorted.
     assert expand_input_globs(tmp_path, ("src/*", "src/pkg/b.py", "src/a.py")) == (
         "src/a.py",
-        "src/link.py",
         "src/pkg/b.py",
     )
     # Direct paths obey the same skip rules as globbed ones.
-    assert expand_input_globs(tmp_path, (".venv/d.py", "src/link.py", "missing.py")) == (
+    assert expand_input_globs(tmp_path, (".venv/d.py", "src/link.py", "missing.py")) == ()
+    (tmp_path / "alias").symlink_to(tmp_path / "src")
+    assert expand_input_globs(tmp_path, ("alias/*.py", "alias/pkg/b.py"), strict=False) == ()
+    assert expand_input_globs(tmp_path, ("src/*.py",), strict=True, include_symlinks=True) == (
+        "src/a.py",
         "src/link.py",
     )
     assert expand_input_globs(tmp_path, (".venv/d.py",), skip_dirs=frozenset()) == (".venv/d.py",)
     assert expand_input_globs(tmp_path, ()) == ()
+
+
+def test_input_links_must_resolve_inside_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (tmp_path / "outside").write_text("outside")
+    for name in ("outside", "dangling"):
+        (root / name).symlink_to(tmp_path / name)
+        assert expand_input_globs(root, (name,), include_symlinks=True) == ()
+        with pytest.raises(UnsafeInput):
+            expand_input_globs(root, (name,), strict=True, include_symlinks=True)
 
 
 def test_gate_input_digest_covers_commands_env_toolchain_and_undeclared(tmp_path: Path) -> None:

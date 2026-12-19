@@ -94,8 +94,9 @@ def expand_input_globs(
     skip_dirs: frozenset[str] = DEFAULT_SKIP_DIRS,
     *,
     strict: bool = False,
+    include_symlinks: bool = False,
 ) -> tuple[str, ...]:
-    """Expand workspace-relative globs into sorted POSIX file paths."""
+    """Expand workspace-relative globs into sorted paths, skipping links unless file links are requested."""
     matched: set[str] = set()
     for pattern in patterns:
         if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
@@ -108,14 +109,17 @@ def expand_input_globs(
             if any(part in skip_dirs for part in rel.parts):
                 continue
             try:
+                linked_parent = any(
+                    root.joinpath(*rel.parts[:k]).is_symlink() for k in range(1, len(rel.parts))
+                )
+                if (
+                    not strict
+                    and not include_symlinks
+                    and (linked_parent or candidate.is_symlink())
+                ):
+                    continue
                 safe = (
-                    not (
-                        strict
-                        and any(
-                            root.joinpath(*rel.parts[:k]).is_symlink()
-                            for k in range(1, len(rel.parts))
-                        )
-                    )
+                    not linked_parent
                     and candidate.resolve().is_relative_to(root.resolve())
                     and (not candidate.is_symlink() or candidate.is_file())
                 )
@@ -126,7 +130,7 @@ def expand_input_globs(
                     raise UnsafeInput(f"Unsafe input glob: {pattern}")
                 # Planning lists only readable workspace files; fingerprinting must not omit links.
                 continue
-            if candidate.is_file():
+            if (include_symlinks or not candidate.is_symlink()) and candidate.is_file():
                 matched.add(rel.as_posix())
     return tuple(sorted(matched))
 
@@ -151,7 +155,7 @@ def compute_gate_input_digest(
             files=(),
         )
 
-    files = expand_input_globs(root, gate.inputs, strict=True)
+    files = expand_input_globs(root, gate.inputs, strict=True, include_symlinks=True)
     file_digests: list[dict[str, str]] = []
     for rel in files:
         full = root / rel
@@ -207,6 +211,7 @@ def fingerprint(
                 "go.sum",
             ),
             strict=True,
+            include_symlinks=True,
         )
         lock_hashes = {name: _file_digest(root / name) for name in locks}
     except (UnsafeInput, RuntimeError, OSError):
