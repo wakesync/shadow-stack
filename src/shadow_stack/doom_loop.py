@@ -152,7 +152,7 @@ def select_next_reviewer_family(
     author = author_family.strip().lower() if author_family else None
     candidates = [f for f in unique_families if f != author]
     if not candidates:
-        candidates = unique_families
+        return None
 
     history = [r.strip().lower() for r in (recent_reviewers or []) if r.strip()]
     if not history:

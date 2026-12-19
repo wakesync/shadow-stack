@@ -1108,8 +1108,8 @@ def test_extract_failure_signatures_from_gate_entries() -> None:
 def test_reviewer_selection_edge_cases() -> None:
     assert select_next_reviewer_family(()) is None
     assert select_next_reviewer_family(("", "  ")) is None
-    # A lone family has to review itself; there is nobody else.
-    assert select_next_reviewer_family(("anthropic",), author_family="anthropic") == "anthropic"
+    # A pool containing only the author's family yields no reviewer: self-review is not allowed.
+    assert select_next_reviewer_family(("anthropic",), author_family="anthropic") is None
     # Case, whitespace, and duplicates are normalized.
     families = (" Anthropic ", "OPENAI", "anthropic", "google")
     assert select_next_reviewer_family(families, author_family="ANTHROPIC ") == "openai"

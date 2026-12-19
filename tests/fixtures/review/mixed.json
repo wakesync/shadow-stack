@@ -1,0 +1,1 @@
+{"turns":[{"model":"opus","provider":"anthropic"},{"model":"astra","provider":"openai"}],"requested_model":"opus"}

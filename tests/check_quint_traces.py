@@ -6,7 +6,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-MODELS = {"gate_lifecycle": (1, 20), "doom_loop": (562, 20), "step_cache": (15, 60)}
+MODELS = {
+    "review_lifecycle": (1, 100),
+    "gate_lifecycle": (1, 20),
+    "doom_loop": (562, 20),
+    "step_cache": (15, 60),
+}
 
 
 def quint_command(model: str, trace: Path | None) -> list[str]:
