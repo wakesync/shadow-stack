@@ -1,6 +1,8 @@
 """Wave manifests: base, shared_allow and [[slice]] tables with id and optional head."""
 
+import os
 import subprocess
+import tempfile
 import tomllib
 import unicodedata
 from graphlib import TopologicalSorter
@@ -14,8 +16,8 @@ from shadow_stack.patch_guard import path_matches_any
 type Table = dict[str, Any]
 
 
-def git(root: Path, *args: str) -> str:
-    p = subprocess.run(["git", *args], cwd=root, capture_output=True)
+def git(root: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    p = subprocess.run(["git", *args], cwd=root, env=env, capture_output=True)
     if p.returncode:
         raise ValueError((p.stderr + p.stdout).decode(errors="replace") or f"git {args[0]} failed")
     return p.stdout.decode(errors="surrogateescape")
@@ -53,28 +55,42 @@ def transitions(s: str) -> list[tuple[str, str]]:
 
 
 def overlaps(a: str, b: str, shared: tuple[str, ...]) -> bool:
-    # Product of glob automata and a trie of explicitly exempt paths.
-    a, b = (norm(p) + ("**" if norm(p).endswith("/") else "") for p in (a, b))
-    pending = [(a, b, tuple(map(norm, shared)))]
-    seen: set[tuple[str, str, tuple[str, ...]]] = set()
+    # Determinize each NFA lazily. Exemptions form one union NFA.
+    def closure(states: set[str]) -> frozenset[str]:
+        todo = list(states)
+        while todo:
+            for symbol, target in transitions(todo.pop()):
+                if not symbol and target not in states:
+                    states.add(target)
+                    todo.append(target)
+        return frozenset(states)
+
+    def advance(states: frozenset[str], char: str) -> frozenset[str]:
+        return closure(
+            {
+                target
+                for state in states
+                for symbol, target in transitions(state)
+                if symbol and (symbol == char or symbol == "**" or (symbol == "*" and char != "/"))
+            }
+        )
+
+    patterns = [p + "**" if p.endswith("/") else p for p in map(norm, (a, b, *shared))]
+    # Literal classes, slash, and a representative for all other characters.
+    alphabet = set("".join(patterns)) - {"*", "?"} | {"/", "\0"}
+    pending = [(closure({patterns[0]}), closure({patterns[1]}), closure(set(patterns[2:])))]
+    seen: set[tuple[frozenset[str], frozenset[str], frozenset[str]]] = set()
     while pending:
         node = pending.pop()
         if node in seen:
             continue
         seen.add(node)
         x, y, allowed = node
-        if not x and not y and "" not in allowed:
+        if "" in x and "" in y and "" not in allowed:
             return True
-        left, right = transitions(x), transitions(y)
-        pending.extend((u, y, allowed) for c, u in left if not c)
-        pending.extend((x, v, allowed) for d, v in right if not d)
-        for (c, u), (d, v) in product(left, right):
-            if not c or not d:
-                continue
-            if c in ("*", "**"):
-                c, d = d, c
-            if c == d or d == "**" or (d == "*" and c != "/"):
-                pending.append((u, v, tuple(t[1:] for t in allowed if t.startswith(c))))
+        for char in alphabet:
+            if (u := advance(x, char)) and (v := advance(y, char)):
+                pending.append((u, v, advance(allowed, char)))
     return False
 
 
@@ -100,12 +116,15 @@ def validate(rows: dict[str, Table], shared: tuple[str, ...] = ()) -> None:
         strings(rows[k], "exclusive_resources")
     for i, j in combinations(rows, 2):
         a, b = rows[i], rows[j]
-        if a.get("wave") == b.get("wave") and any(
-            overlaps(x, y, shared) for x, y in product(a["owned_paths"], b["owned_paths"])
-        ):
-            raise ValueError(f"overlapping ownership: {i}, {j}")
         if any(row.get("state") in ("done", "merged") for row in (a, b)):
             continue
+        if (
+            i not in graph[j]
+            and j not in graph[i]
+            and (a.get("wave") == b.get("wave") or (a.get("head") and b.get("head")))
+            and any(overlaps(x, y, shared) for x, y in product(a["owned_paths"], b["owned_paths"]))
+        ):
+            raise ValueError(f"overlapping ownership: {i}, {j}")
         if ((i not in graph[j] and j not in graph[i]) or (a.get("head") and b.get("head"))) and set(
             a.get("exclusive_resources", [])
         ).intersection(b.get("exclusive_resources", [])):
@@ -119,6 +138,7 @@ def check(root: Path, base: str, head: str, allowed: tuple[str, ...]) -> None:
         "--no-renames",
         "--name-only",
         "-z",
+        "--merge-base",
         resolve(root, base),
         resolve(root, head),
         "--",
@@ -143,28 +163,36 @@ def merge_tree(root: Path, base: str, heads: list[str], inputs: tuple[str, ...])
         ).split("\0"):
             if path and path_matches_any(path, inputs):
                 raise ValueError(f"adapter input removed by sibling: {path}")
-    for tip in tips:
-        try:
-            tree = git(root, "merge-tree", "--write-tree", current, tip).strip()
-        except ValueError as e:
-            raise ValueError(
-                f"merge conflict or unsupported git merge-tree --write-tree: {e}"
-            ) from e
-        current = git(
-            root,
-            "-c",
-            "user.name=wave",
-            "-c",
-            "user.email=wave@example.org",
-            "commit-tree",
-            tree,
-            "-p",
-            current,
-            "-p",
-            tip,
-            "-m",
-            "wave preview",
-        ).strip()
+    common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    with tempfile.TemporaryDirectory() as objects:
+        env = dict(
+            os.environ,
+            GIT_OBJECT_DIRECTORY=objects,
+            GIT_ALTERNATE_OBJECT_DIRECTORIES=str(Path(common) / "objects"),
+        )
+        for tip in tips:
+            try:
+                tree = git(root, "merge-tree", "--write-tree", current, tip, env=env).strip()
+            except ValueError as e:
+                raise ValueError(
+                    f"merge conflict or unsupported git merge-tree --write-tree: {e}"
+                ) from e
+            current = git(
+                root,
+                "-c",
+                "user.name=wave",
+                "-c",
+                "user.email=wave@example.org",
+                "commit-tree",
+                tree,
+                "-p",
+                current,
+                "-p",
+                tip,
+                "-m",
+                "wave preview",
+                env=env,
+            ).strip()
     return current
 
 
@@ -206,7 +234,15 @@ def run(
         base = resolve(root, base)
         if not row.get("head") and len(active) >= settings["max_concurrent"]:
             raise ValueError("no available wave slot")
+        head = resolve(root, head)
+        if row.get("head") and resolve(root, row["head"]) != head:
+            raise ValueError("declared head mismatch")
         for dep in row.get("depends_on", []):
+            state = rows[dep].get("state")
+            if state == "merged":
+                continue
+            if state in ("pending", "running", "in_progress", "blocked"):
+                raise ValueError(f"unmerged dependency {dep}")
             dependency = resolve(root, rows[dep]["head"]) if rows[dep].get("head") else None
             if not dependency or git(root, "merge-base", dependency, base).strip() != dependency:
                 raise ValueError(f"unmerged dependency {dep}")

@@ -5,7 +5,6 @@ import json
 import os
 import re
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -61,12 +60,19 @@ def lane_parser(sub: Any) -> None:
     for name in ("acquire", "heartbeat", "release"):
         p = actions.add_parser(name)
         p.add_argument("lane_id")
+        p.add_argument(
+            "--pid",
+            type=int,
+            help="persistent owner PID (default SHADOW_STACK_HOLDER_PID, then direct parent PID)",
+        )
         if name == "acquire":
+            p.add_argument("--accept-head")
             p.add_argument("--expected-head", required=True)
             p.add_argument("--steal", action="store_true")
         else:
             p.add_argument("--generation", type=int)
         if name == "heartbeat":
+            p.add_argument("--head", dest="expected_head")
             p.add_argument("--state", choices=lanes.STATES)
 
 
@@ -94,12 +100,17 @@ def handle(args: argparse.Namespace, root: Path) -> int:
                 a.get("expected_head", ""),
                 a.get("steal", False),
                 a.get("state"),
-                pid=os.getppid(),
+                pid=a.get("pid")
+                if a.get("pid") is not None or action == "status"
+                else int(os.environ.get("SHADOW_STACK_HOLDER_PID", str(os.getppid()))),
+                accept_head=a.get("accept_head"),
                 generation=a.get("generation"),
             )
             sys.stdout.write(json.dumps(result) + "\n")
             return 0
-        cfg = load_config(root)
+        cfg = load_config(
+            root, Path(args.config).resolve() if getattr(args, "config", None) else None
+        )
         base = cfg.spec_drift.base_ref
         if "base" in a:
             for rule in cfg.sections["sequence"]:
@@ -114,14 +125,16 @@ def handle(args: argparse.Namespace, root: Path) -> int:
                     sys.stdout.write(line + "\n")
         else:
             inputs = [adapter.trace_glob for adapter in cfg.replay.adapters]
-            for adapter in (
-                tomllib.loads((root / "shadow-stack.toml").read_text())
-                .get("replay", {})
-                .get("adapters", [])
-            ):
-                for key in ("files", "specs", "inputs", "declared_files", "spec", "spec_glob"):
-                    value = adapter.get(key, [])
-                    inputs.extend([value] if isinstance(value, str) else value)
+            inputs.extend(c.log_glob for c in cfg.replay.log_checkers)
+            for runner in (*cfg.replay.adapters, *cfg.replay.log_checkers):
+                for arg in runner.command:
+                    path = Path(arg.split("=", 1)[-1])
+                    if (
+                        not path.is_absolute()
+                        and ".." not in path.parts
+                        and (path.suffix or "/" in arg or (root / path).is_file())
+                    ):
+                        inputs.append(path.as_posix())
             sys.stdout.write(
                 wave.run(
                     root,
@@ -135,7 +148,7 @@ def handle(args: argparse.Namespace, root: Path) -> int:
                 + "\n"
             )
         return 0
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as e:
+    except (OverflowError, ValueError, OSError, KeyError, TypeError, AttributeError) as e:
         sys.stderr.write(f"{action}: {e}\n")
         return 1
 

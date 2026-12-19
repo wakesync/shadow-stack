@@ -8,22 +8,65 @@ from typing import Any
 from shadow_stack.patch_guard import path_matches_any
 from shadow_stack.wave import git, resolve
 
-DDL = re.compile(
-    r"\b(?:drop\s+(?:table|column)|alter\s+column\s+[^;]+?\btype|truncate|rename\s+column)\b", re.I
+TOKEN = re.compile(r"--[^\r\n]*|/\*|[Ee]?'|\"|\$(?:[^\W\d]\w*)?\$|[\w][\w$]*|\s+|.")
+DDL = re.compile(r"\b(?:drop (?:table|column)|truncate)\b", re.I)
+ALTER = re.compile(
+    r"\balter table\b[^;]*?\b(?:drop (?!constraint\b|default\b)\w+|alter (?:column )?[\w$]+ (?:set data )?type|rename (?:(?:column )?[\w$]+ )?to)\b",
+    re.I,
 )
 
 
 def compatible(sql: str) -> bool:
     reviewed = False
-
-    def token(match: re.Match[str]) -> str:
-        nonlocal reviewed
-        if re.match(r"-- shadow-stack: allow-destructive[ \t]+\S", match[0]):
-            reviewed = True
-        return " "
-
-    stripped = re.sub(r"/\*.*?\*/|--[^\n]*|'(?:''|[^'])*'", token, sql, flags=re.S)
-    return reviewed or not DDL.search(stripped)
+    tokens: list[str] = []
+    i = 0
+    while i < len(sql):
+        match = TOKEN.match(sql, i)
+        if not match:
+            return False
+        token = match[0]
+        i = match.end()
+        if token.isspace():
+            continue
+        if token.startswith("--"):
+            if re.match(r"-- shadow-stack: allow-destructive[ \t]+\S", token):
+                reviewed = True
+        elif token == "/*":
+            depth = 1
+            while depth and i < len(sql):
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth:
+                return False
+        elif token[-1] in ("'", '"'):
+            quote = token[-1]
+            while i < len(sql):
+                if (len(token) == 2 and sql[i] == "\\") or sql.startswith(quote * 2, i):
+                    i += 2
+                elif sql[i] == quote:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            else:
+                return False
+            tokens.append("IDENT" if quote == '"' else "LITERAL")
+        elif token.startswith("$") and len(token) > 1:
+            end = sql.find(token, i)
+            if end < 0:
+                return False
+            i = end + len(token)
+            tokens.append("LITERAL")
+        else:
+            tokens.append(token)
+    clean = " ".join(tokens)
+    return reviewed or not (DDL.search(clean) or ALTER.search(clean))
 
 
 def scan(
@@ -52,7 +95,10 @@ def scan(
     def tree(tip: str) -> dict[str, re.Match[str]]:
         return files(git(root, "ls-tree", "-rz", "--name-only", tip))
 
+    root = root.resolve()
     original = tree(base)
+    blobs: set[tuple[str, str]] = set()
+    collisions: set[int] = set()
     floor = max((int(m[1]) for m in original.values()), default=-1)
     highest = floor
     seen: dict[int, str] = {}
@@ -63,29 +109,39 @@ def scan(
         for name, m in entries.items():
             if directory and not (directory / name).exists():
                 continue
-            if name in original:
-                continue
+            if directory:
+                source = directory / name
+                if not source.resolve().is_relative_to(directory):
+                    raise ValueError("outside worktree")
+                blob = git(directory, "hash-object", "--", name).strip()
+            else:
+                blob = git(root, "rev-parse", label + ":" + name).strip()
             number = int(m[1])
-            highest = max(highest, number)
-            if directory == root:
+            if directory == root and name not in original:
                 local[name] = m
-            if renumber:
+            if (name, blob) in blobs:
                 continue
-            if number <= floor:
-                raise ValueError(f"{name} not above base {floor}")
-            if number in seen:
-                raise ValueError(f"duplicate {number}: {seen[number]} and {label}:{name}")
-            seen[number] = f"{label}:{name}"
-            if compat or rule.get("check_expand_contract"):
-                if directory:
-                    source = directory / name
-                    if not source.resolve().is_relative_to(directory):
-                        raise ValueError("outside worktree")
-                    sql = source.read_text()
-                else:
-                    sql = git(root, "show", label + ":" + name)
+            blobs.add((name, blob))
+            if name in original and git(root, "rev-parse", base + ":" + name).strip() == blob:
+                continue
+            if not renumber and (compat or rule.get("check_expand_contract")):
+                sql = (
+                    (directory / name).read_text()
+                    if directory
+                    else git(root, "show", label + ":" + name)
+                )
                 if not compatible(sql):
                     raise ValueError(f"destructive migration: {name}")
+            if name in original:
+                continue
+            highest = max(highest, number)
+            if not renumber and number <= floor:
+                raise ValueError(f"{name} not above base {floor}")
+            if number in seen:
+                collisions.add(number)
+                if not renumber:
+                    raise ValueError(f"duplicate {number}: {seen[number]} and {label}:{name}")
+            seen[number] = f"{label}:{name}"
 
     checked: set[str] = set()
     if scope != "branches" or renumber:
@@ -94,7 +150,11 @@ def scan(
                 continue
             fields = block.split("\0")
             directory = Path(fields[0].removeprefix("worktree ")).resolve()
-            if "bare" in fields:
+            if (
+                "bare" in fields
+                or not directory.is_dir()
+                or any(f.startswith("prunable") for f in fields)
+            ):
                 continue
             checked.update(s[7:] for s in fields if s.startswith("branch "))
             visit(
@@ -111,7 +171,11 @@ def scan(
                 visit(tip, tree(tip))
     moves: list[tuple[Path, Path]] = []
     plan: list[str] = []
-    for name, m in sorted(local.items()) if renumber else []:
+    for name, m in (
+        sorted(local.items(), key=lambda pair: (int(pair[1][1]), pair[0])) if renumber else []
+    ):
+        if int(m[1]) > floor and int(m[1]) not in collisions:
+            continue
         highest += 1
         source = root / name
         start, end = m.span(1)

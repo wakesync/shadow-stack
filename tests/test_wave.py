@@ -83,3 +83,52 @@ def test_merge(tmp_path: Path) -> None:
     git(r, "commit", "-m", "remove")
     with pytest.raises(ValueError, match="adapter input"):
         merge_tree(r, "main", ["one", "two"], ("tr*",))
+
+
+def test_glob_exemptions() -> None:
+    from shadow_stack.wave import overlaps
+
+    assert not overlaps("locks/**", "locks/**", ("locks/**",))
+    assert not overlaps("locks/a.lock", "locks/*.lock", ("locks/*.lock",))
+    assert not overlaps("docs/", "docs/a.md", ("docs/",))
+    assert overlaps("src/**", "src/a.py", ("docs/**",))
+    assert overlaps("src/*", "src/*", ("src/?",))
+    with pytest.raises(ValueError, match="ownership"):
+        validate({k: dict(wave=k, head=k, owned_paths=["src/"]) for k in ("a", "b")})
+
+
+def test_diverged(tmp_path: Path) -> None:
+    repo(tmp_path)
+    git(tmp_path, "checkout", "-b", "feature")
+    commit(tmp_path, "owned", "a")
+    git(tmp_path, "checkout", "main")
+    commit(tmp_path, "other", "b")
+    check(tmp_path, "main", "feature", ("owned",))
+    objects = tmp_path / ".git/objects"
+    before = set(objects.rglob("*"))
+    merge_tree(tmp_path, "main", ["feature"], ())
+    assert before == set(objects.rglob("*"))
+
+
+def test_dependency_state_and_config(tmp_path: Path) -> None:
+    from shadow_stack.cli import main
+
+    repo(tmp_path)
+    config = tmp_path / "custom.toml"
+    git(tmp_path, "checkout", "-b", "topic")
+    commit(tmp_path, "owned", "ok")
+    config.write_text('[wave]\nmanifest="plan.toml"\n')
+    args = ["--root", str(tmp_path), "--config", str(config), "wave", "check", "b", "--head"]
+    for state, ref in [("running", "main"), ("merged", "deleted")]:
+        (tmp_path / "plan.toml").write_text(f'''base="main"
+[slices.a]
+state="{state}"
+head="{ref}"
+owned_paths=["owned"]
+[slices.b]
+head="topic"
+depends_on=["a"]
+owned_paths=["owned"]
+''')
+        assert main([*args, "topic"]) == int(state == "running")
+        assert main([*args, "main"]) == 1

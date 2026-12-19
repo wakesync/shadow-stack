@@ -6,7 +6,7 @@ import os
 import socket
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from shadow_stack.wave import resolve
 
@@ -46,6 +46,7 @@ def lease(
     state: str | None = None,
     *,
     pid: int | None = None,
+    accept_head: str | None = None,
     generation: int | None = None,
 ) -> dict[str, Any]:
     directory = root / ".runs"
@@ -60,22 +61,46 @@ def lease(
             record = {"generation": 0, "state": "done"}
         else:
             with os.fdopen(source) as stream:
-                record = json.load(stream)
+                raw: Any = json.load(stream)
+            if not isinstance(raw, dict):
+                raise ValueError("invalid lane.lock")
+            record = cast(dict[str, Any], raw)
+            if not (
+                all(
+                    isinstance(record.get(k), str) and record[k]
+                    for k in ("holder", "host", "expected_head")
+                )
+                and type(record.get("generation")) is int
+                and record["generation"] >= 1
+                and type(record.get("pid")) is int
+                and record["pid"] > 0
+                and record.get("state") in STATES
+            ):
+                raise ValueError("invalid lane.lock")
         held = record["state"] != "done"
         if action == "status":
             return {**record, "alive": alive(record) if held else False}
         if not lane_id.strip():
             raise ValueError("empty lane id")
         owner = os.getpid() if pid is None else pid
+        if type(owner) is not int or owner <= 0:
+            raise ValueError("invalid holder pid")
         if action == "acquire":
             head = resolve(root, "HEAD")
-            if expected_head != head:
+            if resolve(root, expected_head) != head:
                 raise ValueError("expected head mismatch")
-            if held and (
-                not steal or alive(record) is not False or record["expected_head"] != head
-            ):
+            if held and (not steal or alive(record) is not False):
                 raise ValueError("lease held")
+            if accept_head is not None and not (held and steal):
+                raise ValueError("accept-head requires takeover")
+            if held and record["expected_head"] != (
+                resolve(root, accept_head) if accept_head is not None else head
+            ):
+                raise ValueError("head mismatch")
+            if alive(dict(pid=owner, host=socket.gethostname())) is not True:
+                raise ValueError("dead holder pid")
             record = dict(
+                holder=lane_id,
                 lane_id=lane_id,
                 generation=record["generation"] + 1,
                 pid=owner,
@@ -86,12 +111,17 @@ def lease(
         else:
             if (
                 not held
-                or record["lane_id"] != lane_id
+                or record["holder"] != lane_id
                 or record["pid"] != owner
                 or record["host"] != socket.gethostname()
                 or generation not in (None, record["generation"])
             ):
                 raise ValueError("not lease owner")
+            if action == "heartbeat" and expected_head:
+                head = resolve(root, "HEAD")
+                if resolve(root, expected_head) != head:
+                    raise ValueError("head mismatch")
+                record["expected_head"] = head
             if action == "release":
                 record["state"] = "done"
             elif action != "heartbeat" or (state is not None and state not in STATES):
@@ -100,13 +130,16 @@ def lease(
                 record["state"] = state
         record["heartbeat"] = time.time()
         tmp = ".lease-" + os.urandom(16).hex()
-        with os.fdopen(
-            os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd), "w"
-        ) as out:
-            json.dump(record, out)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp, "lane.lock", src_dir_fd=fd, dst_dir_fd=fd)
+        temp_fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(temp_fd, "w") as out:
+                json.dump(record, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, "lane.lock", src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            os.unlink(tmp, dir_fd=fd)
+            raise
         os.fsync(fd)
         return record
     finally:
