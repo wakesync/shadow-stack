@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 MODELS = {
+    "review_lifecycle": (1, 100),
     "lane_lease": (2, 40),
     "gate_lifecycle": (1, 20),
     "doom_loop": (562, 20),

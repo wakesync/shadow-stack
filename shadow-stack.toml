@@ -94,7 +94,7 @@ timeout_seconds = 60
 
 [gates.drift]
 commands = [["uv", "run", "--locked", "shadow-stack", "drift"]]
-inputs = ["specs/**/*", "src/shadow_stack/cache.py", "src/shadow_stack/doom_loop.py", "src/shadow_stack/lanes.py"]
+inputs = ["specs/**/*", "src/shadow_stack/cache.py", "src/shadow_stack/doom_loop.py", "src/shadow_stack/review_fsm.py", "src/shadow_stack/attest.py", "src/shadow_stack/lanes.py"]
 allow_cache = false
 timeout_seconds = 60
 
@@ -119,7 +119,7 @@ timeout_seconds = 180
 
 [gates.replay]
 commands = [["uv", "run", "--locked", "shadow-stack", "replay"]]
-inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/replay_doom_loop_adapter.py", "tests/replay_step_cache_adapter.py", "tests/replay_support.py", "tests/replay_lane_lease_adapter.py", "tests/check_receipt_logs.py", "shadow-stack.toml"]
+inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/replay_doom_loop_adapter.py", "tests/replay_step_cache_adapter.py", "tests/replay_review_fsm_adapter.py", "tests/replay_lane_lease_adapter.py", "tests/replay_support.py", "tests/check_receipt_logs.py", "shadow-stack.toml"]
 depends_on = ["test"]
 timeout_seconds = 120
 
@@ -129,6 +129,16 @@ allow_cache = false
 commands = [["uv", "run", "--locked", "python", "-B", "tests/check_quint_traces.py"]]
 inputs = ["specs/**/*", "tests/check_quint_traces.py", "shadow-stack.toml"]
 timeout_seconds = 120
+
+[[replay.adapters]]
+name = "review-lifecycle-itf"
+trace_glob = "specs/traces/review_lifecycle.itf.json"
+command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_review_fsm_adapter.py"]
+mutant_env_var = "REPLAY_MUTANT"
+require_mutant_fail = true
+strict_kills = true
+expected_kills = { p2-cap = "inv_no_p2_doom_loop", attrition-point-patch = "inv_no_point_patch_on_attrition", unsafe-merge = "inv_safe_merge", parked-alert = "inv_parked_not_alerting" }
+declared_actions = ["doBuilder", "doCiGreen", "doFollowup", "doMerge", "doNewPr", "doPark", "doReview", "doRewrite", "doSlaExpire", "doSpawnFix", "doSplit", "init"]
 
 [[replay.adapters]]
 name = "lane-lease-itf"
