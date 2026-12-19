@@ -49,10 +49,27 @@ class SeatLeasePool {
   }
 }
 
+// Only explicit comparisons can kill a mutant. Decode and runtime errors
+// remain setup failures. Example: expected_kills = { "1" = "active_set" }.
+let step = 0;
+let killedBy: string | null = null;
+function check<T>(actual: T, expected: T, invariant: string, message: string): void {
+  if (actual !== expected) killedBy = invariant;
+  assertEqual(actual, expected, message);
+}
+
+function emitVerdict(phase: "setup" | "verdict"): void {
+  console.log(JSON.stringify({
+    ss_verdict: 1, phase, killed_by: killedBy, mutant: process.env.REPLAY_MUTANT ?? "",
+    trace: process.argv[2] ?? "", step, timed_out: false,
+  }));
+}
+
 runItfReplay((trace, { mutant }) => {
   const pool = new SeatLeasePool(2, mutant);
 
   for (let idx = 0; idx < trace.states.length; idx += 1) {
+    step = idx;
     const state = trace.states[idx];
     const meta = state["#meta"] ?? {};
     const action = typeof meta.action === "string" ? meta.action : "";
@@ -72,9 +89,10 @@ runItfReplay((trace, { mutant }) => {
 
     const expectedActive = decodeItfSet<string>(state.active).slice().sort();
     const actualActive = Array.from(pool.active).sort();
-    assertEqual(
+    check(
       JSON.stringify(actualActive),
       JSON.stringify(expectedActive),
+      "active_set",
       `State ${idx}: active set mismatch`,
     );
 
@@ -84,17 +102,20 @@ runItfReplay((trace, { mutant }) => {
     const actualOwners = Array.from(pool.owners.entries()).sort((a, b) =>
       a[0].localeCompare(b[0]),
     );
-    assertEqual(
+    check(
       JSON.stringify(actualOwners),
       JSON.stringify(expectedOwners),
+      "owner_map",
       `State ${idx}: owner map mismatch`,
     );
 
     const expectedRejected = decodeItfBigInt(state.rejected);
-    assertEqual(pool.rejected, expectedRejected, `State ${idx}: rejected counter mismatch`);
+    check(pool.rejected, expectedRejected, "rejected_count", `State ${idx}: rejected counter mismatch`);
   }
+  emitVerdict("verdict");
 }).catch((err: unknown) => {
+  emitVerdict(killedBy === null ? "setup" : "verdict");
   const msg = err instanceof Error ? err.message : String(err);
   process.stderr.write(`[ts-replay-adapter] FAIL: ${msg}\n`);
-  process.exit(1);
+  process.exitCode = 1;
 });
