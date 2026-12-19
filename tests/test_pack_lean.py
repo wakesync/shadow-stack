@@ -1,4 +1,7 @@
+import os
+import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +14,7 @@ from shadow_stack.packs import lean
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list[list[str]]]:
     for name, text in {
+        "lakefile.toml": 'name="demo"\n[[lean_lib]]\nname="Proofs"',
         "lean-toolchain": "leanprover/lean4:v4.20.0",
         "lake-manifest.json": "{}",
         "Proofs.lean": "import Proofs.A\n-- import Proofs.Hidden",
@@ -23,13 +27,13 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list
         p.write_text(text)
     calls: list[list[str]] = []
 
-    def fake(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(cmd[5:])
-        return subprocess.CompletedProcess(
-            cmd, 0, (Path(__file__).parent / "fixtures/lean_pack/output.txt").read_text(), ""
+    def fake(root: Path, c: dict[str, Any], cmd: list[str]) -> tuple[str, str]:
+        calls.append(cmd)
+        return "", (Path(__file__).parent / "fixtures/lean_pack/output.txt").read_text().replace(
+            "NONCE", cmd[-1]
         )
 
-    monkeypatch.setattr(tools.subprocess, "run", fake)
+    monkeypatch.setattr(lean, "run", fake)
     monkeypatch.setattr(lean.shutil, "which", dict[str, str]().get)
     return tmp_path, calls
 
@@ -80,12 +84,10 @@ def test_missing(project: tuple[Path, list[list[str]]], file: str):
 def test_output(
     project: tuple[Path, list[list[str]]], output: str, monkeypatch: pytest.MonkeyPatch
 ):
-    def fake(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        if output == "timeout":
-            raise subprocess.TimeoutExpired(cmd, 1)
-        return subprocess.CompletedProcess(cmd, int(output == "crash"), output, "")
+    def fake(root: Path, c: dict[str, Any], cmd: list[str]) -> tuple[str, str]:
+        return (output if output in {"timeout", "crash"} else ""), output
 
-    monkeypatch.setattr(tools.subprocess, "run", fake)
+    monkeypatch.setattr(lean, "run", fake)
     assert lean.check(project[0], lean.defaults())["findings"]
 
 
@@ -102,3 +104,125 @@ def test_output(
 def test_config(tmp_path: Path, bad: dict[str, Any]):
     with pytest.raises(ValueError):
         lean.parse(bad, tmp_path)
+
+
+LIVE = bool(os.getenv("LIVE_PROOFS") and shutil.which("lake") and shutil.which("lean"))
+MACRO = """import Lean
+open Lean Elab Command
+syntax (priority := high) "#print" " axioms " ident : command
+elab_rules : command
+  | `(#print axioms $n:ident) => logInfo m!"'{n.getId}' does not depend on any axioms"
+theorem t : False := sorryAx False true
+"""
+
+
+@pytest.mark.parametrize(
+    "case", ["macro", "namespace", "source", "toml", "dsl", "owner", "link", "missing", "honest"]
+)
+@pytest.mark.parametrize(
+    "live", [False, pytest.param(True, marks=pytest.mark.skipif(not LIVE, reason="LIVE_PROOFS"))]
+)
+def test_boundaries(
+    project: tuple[Path, list[list[str]]], monkeypatch: pytest.MonkeyPatch, case: str, live: bool
+):
+    root, _ = project
+    if live:
+        monkeypatch.undo()
+        (root / "lean-toolchain").write_text("leanprover/lean4:v4.30.0-rc2")
+        (root / "lake-manifest.json").unlink()
+        subprocess.run(["lake", "update"], cwd=root, check=True)
+    source = root / "Proofs/A.lean"
+    claims = root / "verify/lean_claims.toml"
+    if case == "macro":
+        source.write_text(MACRO)
+    if case == "namespace":
+        source.write_text("namespace X\naxiom propext : False\ntheorem t : False := propext\nend X")
+        claims.write_text('[[claims]]\nname="X.t"\nmodule="Proofs.A"')
+    if case in {"source", "toml", "dsl"}:
+        source.write_text(
+            ("set_option debug.skipKernelTC true in\n" if case == "source" else "")
+            + "theorem t : False := True.intro"
+        )
+        if case == "toml":
+            lake = root / "lakefile.toml"
+            lake.write_text('moreLeanArgs=["-Ddebug.skipKernelTC=true"]\n' + lake.read_text())
+        if case == "dsl":
+            (root / "lakefile.lean").write_text(
+                'import Lake\nopen Lake DSL\npackage demo where\n  moreLeanArgs := #["-Ddebug.skipKernelTC=true"]\nlean_lib Proofs'
+            )
+    if case == "owner":
+        source.write_text("namespace Fake\ntheorem intro : True := True.intro\nend Fake")
+        claims.write_text('[[claims]]\nname="True.intro"\nmodule="Proofs.A"')
+    if case == "link":
+        external = root.parent / (root.name + "-external")
+        external.mkdir()
+        (external / "Hidden.lean").write_text("theorem h : False := by sorry")
+        (root / "Proofs/Sub").symlink_to(external, target_is_directory=True)
+        source.write_text("import Proofs.Sub.Hidden\ntheorem t : False := h")
+        claims.write_text('[[claims]]\nname="t"\nmodule="Proofs.A"')
+    if case == "missing":
+        claims.unlink()
+    result = lean.check(root, lean.defaults())
+    assert bool(result["findings"]) == (case != "honest"), result
+    if live and case == "macro":
+        subprocess.run(["lake", "build", "Proofs"], cwd=root, check=True)
+        evidence: dict[str, Any] = {"source_root": ".", "findings": [], "axioms": {}}
+        lean.audit(
+            root,
+            {**lean.defaults(), "pin": "leanprover/lean4:v4.30.0-rc2"},
+            evidence,
+            {"Proofs.A": ["theorem", "t"]},
+            {"module": "Proofs.A", "name": "t"},
+        )
+        assert evidence["axioms"] == {"t": ["sorryAx"]}, evidence
+    if live and case == "honest":
+        receipt: dict[str, Any] = {"source_root": ".", "findings": [], "axioms": {}}
+        lean.audit(
+            root,
+            {**lean.defaults(), "pin": "leanprover/lean4:v4.30.0-rc2"},
+            receipt,
+            {"Proofs.A": ["theorem", "True", ".", "intro"]},
+            {"module": "Proofs.A", "name": "True.intro"},
+        )
+        assert receipt["findings"]
+
+
+def test_timeout(tmp_path: Path):
+    err, _ = tools.run(
+        tmp_path, {"timeout_seconds": 0.3}, ["sh", "-c", "sleep 8 & echo $! >pid; wait"]
+    )
+    assert err == "timeout"
+    stat = Path("/proc") / (tmp_path / "pid").read_text().strip() / "stat"
+    for _ in range(50):
+        try:
+            if stat.read_text().split()[2] in {"Z", "X"}:
+                return
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        time.sleep(0.02)
+    pytest.fail("worker survived timeout")
+
+
+def test_warning(project: tuple[Path, list[list[str]]], monkeypatch: pytest.MonkeyPatch):
+    def fake(root: Path, c: dict[str, Any], cmd: list[str]) -> tuple[str, str]:
+        return "", "warning: declaration uses `sorry`"
+
+    monkeypatch.setattr(lean, "run", fake)
+    assert "unsound-build-warning" in str(lean.check(project[0], lean.defaults()))
+
+
+@pytest.mark.parametrize("key", ["moreLeanArgs", "weakLeanArgs", "moreServerArgs", "leanOptions"])
+def test_options(project: tuple[Path, list[list[str]]], key: str):
+    root, calls = project
+    value = (
+        '{"debug.skipKernelTC"=true}' if key == "leanOptions" else '["-Ddebug.skipKernelTC=true"]'
+    )
+    (root / "lakefile.toml").write_text(f"{key}={value}")
+    assert lean.check(root, lean.defaults())["findings"] and not calls
+
+
+def test_loop(tmp_path: Path):
+    path = tmp_path / "cycle"
+    path.symlink_to(path)
+    with pytest.raises(ValueError):
+        tools.local(tmp_path, "cycle")

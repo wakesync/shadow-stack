@@ -1,6 +1,9 @@
 """Independent Dafny lexical, audit and solver evidence."""
 
+import csv
 import re
+import tempfile
+from collections import Counter
 from pathlib import Path
 
 from shadow_stack import dafny_vacuity
@@ -32,16 +35,84 @@ def parse(raw: Table, root: Path) -> Table:
     return c
 
 
+def closure(root: Path, paths: set[Path]) -> None:
+    done: set[Path] = set()
+    active: set[Path] = set()
+
+    def visit(p: Path) -> None:
+        if p in active:
+            raise ConfigError(f"include cycle:{p}")
+        if p in done:
+            return
+        active.add(p)
+        tokens = [t.text for t in dafny_vacuity.lex(p.read_text())]
+        for i, t in enumerate(tokens):
+            if t != "include":
+                continue
+            arg = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if not re.fullmatch(r'"[a-zA-Z0-9_./ -]+"', arg) or Path(arg[1:-1]).is_absolute():
+                raise ConfigError("unsafe include:" + arg)
+            target = (p.parent / arg[1:-1]).resolve(strict=True)
+            if not target.is_relative_to(root.resolve()) or target not in paths:
+                raise ConfigError("unmatched include:" + arg)
+            visit(target)
+        active.remove(p)
+        done.add(p)
+
+    for p in sorted(paths):
+        visit(p)
+
+
+def obligations(tokens: list[str]) -> tuple[int, Counter[tuple[str, str]]]:
+    starts = [
+        i
+        for i, t in enumerate(tokens)
+        if t in {"lemma", "method", "function", "predicate", "constructor", "iterator"}
+        and not (t == "method" and i and tokens[i - 1] in {"by", "function", "predicate"})
+    ]
+    expected: Counter[tuple[str, str]] = Counter()
+    for k, i in enumerate(starts):
+        body = tokens[i + 1 : starts[k + 1] if k + 1 < len(starts) else None]
+        while body[:2] == ["{", ":"]:
+            body = body[body.index("}") + 1 :]
+        name = body[0] if body else ""
+        if tokens[i] == "constructor" and name == "(":
+            name = "_ctor"
+        if tokens[i] in {"function", "predicate"}:
+            if not ({"ensures", "decreases"}.intersection(body) or name in body[1:]):
+                continue
+            kind = "well-formedness"
+        else:
+            kind = "correctness"
+        expected[name, kind] += 1
+    return len(starts), expected
+
+
+def accounted(log: Path, expected: Counter[tuple[str, str]], verified: int | None) -> bool:
+    actual: Counter[tuple[str, str]] = Counter()
+    with log.open(newline="", encoding="utf-8-sig") as f:
+        rows = csv.DictReader(f)
+        if not rows.fieldnames or rows.fieldnames[:2] != [
+            "TestResult.DisplayName",
+            "TestResult.Outcome",
+        ]:
+            return False
+        for row in rows:
+            if row["TestResult.Outcome"] != "Passed":
+                return False
+            name, _, kind = row["TestResult.DisplayName"].partition(" (")
+            actual[name.split(".")[-1], kind.rstrip(")")] += 1
+    return actual >= expected and actual.total() == verified
+
+
 def inspect(root: Path, path: Path, c: Table) -> Table:
     text = path.read_text(encoding="utf8")
     name = path.relative_to(root).as_posix()
     errors: list[str] = []
     tokens = [t.text for t in dafny_vacuity.lex(text)]
-    count = sum(
-        t in ("lemma", "method", "function", "predicate", "constructor")
-        and not (t == "method" and i and tokens[i - 1] in ("by", "function", "predicate"))
-        for i, t in enumerate(tokens)
-    )
+    count, expected = obligations(tokens)
+    if any(tokens[i : i + 3] == ["{", ":", "axiom"] for i in range(len(tokens))):
+        errors.append("axiom-attribute")
     if not count:
         errors.append("no-declarations")
     if c["run_static_precheck"]:
@@ -66,14 +137,22 @@ def inspect(root: Path, path: Path, c: Table) -> Table:
         cmd = ["dafny", "verify", "--allow-axioms:false", f"--resource-limit:{c['resource_limit']}"]
         if seed:
             cmd += ["--boogie", f"/randomSeed:{seed}"]
-        err, out = run(root, c, [*cmd, "./" + name])
-        m = re.fullmatch(r"Dafny program verifier finished with (\d+) verified, 0 errors", out)
-        verified = int(m[1]) if m else None
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "results.csv"
+            err, out = run(root, c, [*cmd, "--log-format", f"csv;LogFileName={log}", "./" + name])
+            m = re.fullmatch(
+                r"Dafny program verifier finished with (\d+) verified, 0 errors(?:\s+Results File: "
+                + re.escape(str(log))
+                + r")?",
+                out,
+            )
+            verified = int(m[1]) if m else None
+            complete = bool(m and log.is_file() and accounted(log, expected, verified))
         issue = re.search(r"unknown|timed? out|timeout|inconclusive", out, re.I)
         status = (
             err or (issue[0] if issue else "unparseable")
             if not m
-            else err or ("passed" if verified == count else "count-mismatch")
+            else err or ("passed" if complete else "count-mismatch")
         )
         if status != "passed":
             errors.append(f"{seed}:{status}")
@@ -84,7 +163,7 @@ def inspect(root: Path, path: Path, c: Table) -> Table:
     return dict(file=name, declared=count, audit=audit, runs=runs, findings=errors)
 
 
-def check(root: Path, c: Table) -> Table:
+def check_files(root: Path, c: Table) -> Table:
     parse(c, root)
     paths: set[Path] = set()
     errors: list[str] = []
@@ -94,7 +173,8 @@ def check(root: Path, c: Table) -> Table:
         if not matches:
             errors.append("no-spec:" + pattern)
         for p in matches:
-            paths.add(local(root, p.relative_to(root).as_posix()))
+            paths.add(local(root, p.relative_to(root).as_posix()).resolve(strict=True))
+    closure(root, paths)
     for path in sorted(paths):
         row = inspect(root, path, c)
         files.append(row)
@@ -105,3 +185,18 @@ def check(root: Path, c: Table) -> Table:
         files=files,
         findings=errors,
     )
+
+
+def check(root: Path, c: Table) -> Table:
+    try:
+        return check_files(root, c)
+    except (
+        ValueError,
+        OSError,
+        RuntimeError,
+        csv.Error,
+        TypeError,
+        AttributeError,
+        KeyError,
+    ) as exc:
+        return {"findings": [str(exc)]}

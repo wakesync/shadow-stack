@@ -1,0 +1,3 @@
+TestResult.DisplayName,TestResult.Outcome,TestResult.Duration,TestResult.ResourceCount,RandomSeed
+L (correctness),Passed,00:00:00.0729461,3053,0
+Pos (well-formedness),Passed,00:00:00.0729230,3122,0

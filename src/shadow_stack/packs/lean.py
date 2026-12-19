@@ -1,7 +1,11 @@
 """Lean module closure, pin evidence, elaboration and axiom checks."""
 
+import json
+import os
 import re
+import secrets
 import shutil
+import tempfile
 import tomllib
 from pathlib import Path
 from typing import cast
@@ -54,30 +58,117 @@ def dotted(tokens: list[str], i: int) -> str:
     return "".join(tokens[i:end])
 
 
+DRIVER = """import Lean
+open Lean
+def main (args : List String) : IO Unit := do
+  let [mod, decl, nonce] := args | throw (IO.userError "args")
+  initSearchPath (← findSysroot)
+  let env ← importModules #[{module := mod.toName}] {}
+  let n := decl.toName
+  let some idx := env.getModuleIdxFor? n | throw (IO.userError "missing")
+  unless env.contains n && env.header.moduleNames[idx.toNat]! == mod.toName do
+    throw (IO.userError "owner")
+  unless (env.find? n).any (·.isTheorem) do throw (IO.userError "not theorem")
+  let (axs, _) ← (collectAxioms n : CoreM _).toIO {fileName := "", fileMap := default} {env}
+  IO.println (toJson (nonce, axs.map toString)).compress
+"""
+
+BANNED = {
+    "sorry",
+    "admit",
+    "sorryAx",
+    "native_decide",
+    "axiom",
+    "axioms",
+    "opaque",
+    "unsafe",
+    "partial",
+    "extern",
+    "implemented_by",
+    "ofReduceBool",
+    "trustCompiler",
+    "skipKernelTC",
+}
+SAFE_OPTIONS = {"maxHeartbeats", "maxRecDepth", "autoImplicit", "warningAsError"}
+
+
+def lake_options(table: Table) -> None:
+    for key, value in table.items():
+        if key in {"moreLeanArgs", "weakLeanArgs", "moreServerArgs", "weakServerArgs"}:
+            if not isinstance(value, list) or any(
+                not re.fullmatch(
+                    r"-D(?:maxHeartbeats|maxRecDepth|autoImplicit|warningAsError)=(?:true|false|[0-9]+)",
+                    a,
+                )
+                for a in cast(list[str], value)
+            ):
+                raise ValueError("unsafe Lake arguments:" + key)
+        elif key == "leanOptions":
+            if not isinstance(value, dict) or not set(cast(Table, value)) <= SAFE_OPTIONS:
+                raise ValueError("unsafe leanOptions")
+        elif isinstance(value, dict):
+            lake_options(cast(Table, value))
+        elif isinstance(value, list):
+            for item in cast(list[object], value):
+                if isinstance(item, dict):
+                    lake_options(cast(Table, item))
+
+
+def sources(base: Path) -> list[Path]:
+    result: list[Path] = []
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    for folder, dirs, files in os.walk(base, followlinks=False, onerror=fail):
+        for name in dirs + files:
+            path = Path(folder) / name
+            if path.is_symlink():
+                raise ValueError(f"symlink:{path}")
+        result.extend(Path(folder) / name for name in files if name.endswith(".lean"))
+        dirs[:] = [d for d in dirs if d not in {".git", ".lake", ".venv"}]
+    return sorted(result)
+
+
+def declared(tokens: list[str]) -> set[str]:
+    scope: list[str] = []
+    names: set[str] = set()
+    for i, t in enumerate(tokens):
+        if t == "namespace":
+            scope.append(dotted(tokens, i + 1))
+        elif t == "section":
+            scope.append("")
+        elif t == "end" and scope:
+            scope.pop()
+        elif t in {"theorem", "lemma"}:
+            n = dotted(tokens, i + 1)
+            names.add(n[7:] if n.startswith("_root_.") else ".".join(filter(None, [*scope, n])))
+    return names
+
+
 def graph(root: Path, c: Table, r: Table) -> dict[str, list[str]]:
     modules: dict[str, list[str]] = {}
     edges: dict[str, list[str]] = {}
     paths: dict[str, str] = {}
-    base = root
+    if local(root, "lakefile.lean").exists():
+        raise ValueError("unsupported lakefile.lean")
     lake = local(root, "lakefile.toml")
-    if lake.is_file():
-        base = local(root, tomllib.loads(lake.read_text()).get("srcDir", "."))
+    table = tomllib.loads(lake.read_text())
+    lake_options(table)
+    base = local(root, table.get("srcDir", "."))
     r["source_root"] = base.relative_to(root).as_posix()
-    for p in sorted(base.rglob("*.lean")):
-        if ".lake" in p.parts or p == root / "lakefile.lean":
-            continue
+    for p in sources(root):
         rel = p.relative_to(root).as_posix()
         local(root, rel)
-        module = ".".join(p.relative_to(base).with_suffix("").parts)
         tokens = [t.text for t in _lex_lean(p.read_text(encoding="utf8"))]
-        modules[module] = tokens
-        paths[module] = rel
-        edges[module] = []
+        if p.is_relative_to(base):
+            module = ".".join(p.relative_to(base).with_suffix("").parts)
+            modules[module] = tokens
+            paths[module] = rel
+            edges[module] = [dotted(tokens, i + 1) for i, t in enumerate(tokens) if t == "import"]
         for i, t in enumerate(tokens):
-            if t == "import":
-                edges[module].append(dotted(tokens, i + 1))
-            if t in ("sorry", "admit", "native_decide") or (
-                t == "axiom" and dotted(tokens, i + 1) not in c["allowed_axioms"]
+            if t.strip("«»") in BANNED or (
+                t == "set_option" and dotted(tokens, i + 1) not in SAFE_OPTIONS
             ):
                 r["findings"].append(f"{rel}:{t}")
     pending = list(c["targets"])
@@ -115,27 +206,45 @@ def audit(root: Path, c: Table, r: Table, modules: dict[str, list[str]], claim: 
     if module not in modules:
         r["findings"].append("unreachable-claimed-file:" + module)
         return
-    tokens = modules[module]
-    if not any(
-        t in ("theorem", "lemma") and dotted(tokens, i + 1) in (name, name.split(".")[-1])
-        for i, t in enumerate(tokens)
-    ):
+    if name not in declared(modules[module]):
         r["findings"].append("missing-theorem:" + name)
         return
-    err, out = run(
-        root,
-        c,
-        ["lake", "env", "lean", f"-j{c['max_jobs']}", f"-M{c['max_memory_mb']}", "--stdin"],
-        f"import {module}\n#print axioms {name}\n",
-    )
-    m = re.fullmatch(
-        rf"'{re.escape(name)}' (?:does not depend on any axioms|depends on axioms:\s*\[({NAME}(?:,\s*{NAME})*)\])",
-        out,
-    )
-    if err or not m:
+    nonce = secrets.token_hex(16)
+    with tempfile.TemporaryDirectory() as d:
+        driver = Path(d) / "Audit.lean"
+        driver.write_text(DRIVER)
+        err, out = run(
+            root,
+            c,
+            [
+                "lake",
+                "env",
+                "lean",
+                f"-j{c['max_jobs']}",
+                f"-M{c['max_memory_mb']}",
+                "--run",
+                str(driver),
+                module,
+                name,
+                nonce,
+            ],
+        )
+    try:
+        response = json.loads(out)
+        if (
+            err
+            or not isinstance(response, list)
+            or len(cast(list[object], response)) != 2
+            or response[0] != nonce
+            or not isinstance(response[1], list)
+        ):
+            raise ValueError
+        axioms = cast(list[object], response[1])
+        if not all(isinstance(a, str) and re.fullmatch(NAME, a) for a in axioms):
+            raise ValueError
+    except ValueError:
         r["findings"].append(f"axiom-audit:{name}:{err or 'invalid-output'}")
         return
-    axioms = re.split(r",\s*", m[1]) if m[1] else []
     r["axioms"][name] = axioms
     for ax in axioms:
         if ax not in c["allowed_axioms"]:
@@ -143,7 +252,12 @@ def audit(root: Path, c: Table, r: Table, modules: dict[str, list[str]], claim: 
 
 
 def check(root: Path, c: Table) -> Table:
-    r: Table = dict(mode=c["mode"], findings=[], axioms={}, kernel_replay="not-run")
+    r: Table = dict(
+        mode=c["mode"],
+        findings=[],
+        axioms={},
+        kernel_replay="skipped-fast" if c["mode"] == "fast" else "unavailable",
+    )
     try:
         parse(c, root)
         for key in ("toolchain_file", "manifest_file"):
@@ -158,6 +272,12 @@ def check(root: Path, c: Table) -> Table:
                 raise ValueError("invalid pin:" + key)
         c = {**c, "pin": local(root, c["toolchain_file"]).read_text().strip()}
         modules = graph(root, c, r)
+        path = local(root, c["claimed_theorems_file"])
+        claims = tomllib.loads(path.read_text())["claims"]
+        if not isinstance(claims, list) or not claims:
+            raise ValueError("invalid claims")
+        if r["findings"]:
+            return r
         targets = c["targets"]
         full = c["mode"] == "full"
         commands = (
@@ -166,12 +286,31 @@ def check(root: Path, c: Table) -> Table:
             else [["lake", "build", *["+" + t for t in targets]]]
         )
         if full or c["require_kernel_replay"]:
+            r["kernel_replay"] = "unavailable"
             if shutil.which("lean4checker"):
+                r["kernel_replay"] = "pending"
                 commands.extend(["lake", "env", "lean4checker", m] for m in sorted(modules))
             elif c["require_kernel_replay"]:
                 r["findings"].append("missing-lean4checker")
         for cmd in commands:
-            err, _ = run(root, c, cmd)
+            if "build" in cmd:
+                raw = (root / "lakefile.toml").read_text()
+                config = tomllib.loads(raw)
+                key = next((k for k in ("weakLeanArgs", "moreLeanArgs") if k not in config), None)
+                if not key:
+                    raise ValueError("reserve one Lake argument array for limits")
+                with tempfile.NamedTemporaryFile(mode="w", dir=root, suffix=".toml") as f:
+                    f.write(f'{key}=["-j{c["max_jobs"]}","-M{c["max_memory_mb"]}"]\n' + raw)
+                    f.flush()
+                    err, out = run(root, c, ["lake", "-f", Path(f.name).name, *cmd[1:]])
+                if re.search(
+                    r"declaration uses .sorry.|warning:.*(?:sorry|axiom|unsafe|skipKernelTC)",
+                    out,
+                    re.I,
+                ):
+                    err = "unsound-build-warning"
+            else:
+                err, _ = run(root, c, cmd)
             if err:
                 if "lean4checker" in cmd:
                     r["kernel_replay"] = "failed"
@@ -182,13 +321,8 @@ def check(root: Path, c: Table) -> Table:
         for key in ("toolchain_file", "manifest_file"):
             if sha256_hex(local(root, c[key]).read_bytes()) != r[key + "_sha256"]:
                 r["findings"].append("pin-changed:" + key)
-        path = local(root, c["claimed_theorems_file"])
-        if path.exists() or c["claimed_theorems_file"] != defaults()["claimed_theorems_file"]:
-            claims = tomllib.loads(path.read_text())["claims"]
-            if not isinstance(claims, list) or not claims:
-                raise ValueError("invalid claims")
-            for claim in cast(list[Table], claims):
-                audit(root, c, r, modules, claim)
+        for claim in cast(list[Table], claims):
+            audit(root, c, r, modules, claim)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         r["findings"].append(str(exc).replace(str(root) + "/", ""))
     return r

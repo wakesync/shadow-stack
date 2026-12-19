@@ -1,10 +1,10 @@
-import subprocess
+import os
+import shutil
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from shadow_stack.extensions import proof_packs as tools
 from shadow_stack.packs import dafny
 
 
@@ -19,9 +19,12 @@ def test_solver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str):
     )
     calls: list[list[str]] = []
 
-    def fake(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def fake(root: Path, c: dict[str, Any], cmd: list[str]) -> tuple[str, str]:
         calls.append(cmd)
         text = (Path(__file__).parent / "fixtures/dafny_pack/output.txt").read_text()
+        if "verify" in cmd:
+            log = Path(cmd[-2].split("=", 1)[1])
+            log.write_text((Path(__file__).parent / "fixtures/dafny_pack/results.csv").read_text())
         if "audit" in cmd:
             text = (
                 "warning: assumption"
@@ -29,14 +32,14 @@ def test_solver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str):
                 else "Dafny auditor completed with 0 findings"
             )
         elif case == "timeout":
-            raise subprocess.TimeoutExpired(cmd, 1)
+            return "timeout", ""
         elif case == "count":
             text = text.replace("1 verified", "0 verified")
         elif case in ("unknown", "garbage") or (case == "drift" and "/randomSeed:2" in cmd):
             text = case
-        return subprocess.CompletedProcess(cmd, 0, text, "")
+        return "", text.strip()
 
-    monkeypatch.setattr(tools.subprocess, "run", fake)
+    monkeypatch.setattr(dafny, "run", fake)
     c = dafny.defaults()
     c.update(run_static_precheck=False, stability_reruns=2)
     r = dafny.check(tmp_path, c)
@@ -58,3 +61,57 @@ def test_solver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str):
 def test_config(tmp_path: Path, bad: dict[str, Any]):
     with pytest.raises(ValueError):
         dafny.parse(bad, tmp_path)
+
+
+LIVE = bool(os.getenv("LIVE_PROOFS") and shutil.which("dafny"))
+
+
+@pytest.mark.parametrize("case", ["include", "absolute", "cycle", "pure", "witness", "skipped"])
+@pytest.mark.parametrize(
+    "live", [False, pytest.param(True, marks=pytest.mark.skipif(not LIVE, reason="LIVE_PROOFS"))]
+)
+def test_evidence(tmp_path: Path, case: str, live: bool, monkeypatch: pytest.MonkeyPatch):
+    specs = tmp_path / "specs"
+    specs.mkdir()
+    source = "lemma L(x:int) ensures x + 1 > x {}"
+    if case in {"include", "absolute", "cycle"}:
+        cheat = specs / "cheat.dfy"
+        cheat.write_text("lemma {:axiom} Cheat() ensures false")
+        target = str(cheat) if case == "absolute" else "cheat.dfy"
+        if case == "cycle":
+            cheat.write_text('include "a.dfy"')
+        source = f'include "{target}"\nlemma L() ensures false {{ Cheat(); }}'
+    if case == "pure":
+        source = "function F(): int { 1 } predicate P() { true }"
+    if case in {"witness", "skipped"}:
+        source = "type Pos = x:int | x > 0 witness 1\n" + source
+    if case == "skipped":
+        source = source.replace("lemma L", "lemma {:verify false} L")
+    (specs / "a.dfy").write_text(source)
+    if not live:
+
+        def fake(root: Path, c: dict[str, Any], cmd: list[str]) -> tuple[str, str]:
+            if "audit" in cmd:
+                return "", "Dafny auditor completed with 0 findings"
+            rows = (
+                (Path(__file__).parent / "fixtures/dafny_pack/witness.csv").read_text().splitlines()
+            )
+            if case == "pure":
+                rows = rows[:1]
+            if case == "skipped":
+                rows.pop(1)
+            Path(cmd[-2].split("=", 1)[1]).write_text("\n".join(rows))
+            return "", f"Dafny program verifier finished with {len(rows) - 1} verified, 0 errors"
+
+        monkeypatch.setattr(dafny, "run", fake)
+    r = dafny.check(tmp_path, dafny.defaults())
+    assert bool(r["findings"]) == (case not in {"pure", "witness"}), r
+
+
+def test_unmatched(tmp_path: Path):
+    (tmp_path / "specs").mkdir()
+    (tmp_path / "specs/a.dfy").write_text(
+        'include "../bad.dfy"\nlemma L() ensures false { Cheat(); }'
+    )
+    (tmp_path / "bad.dfy").write_text("lemma {:axiom} Cheat() ensures false")
+    assert "unmatched include" in str(dafny.check(tmp_path, dafny.defaults()))

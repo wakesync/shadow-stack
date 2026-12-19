@@ -1,15 +1,19 @@
 # Proof packs
 
-Run `shadow-stack lean-pack check --json` from a trusted Lake project. Commit
-`lean-toolchain` (e.g. `leanprover/lean4:v4.20.0`) and `lake-manifest.json`.
-Set `[lean] targets = ["Proofs"]` using root modules. The default full mode
-cleans Lake outputs, builds targets and replays reachable modules if
-`lean4checker` is on PATH. Set `require_kernel_replay = true` to require it.
-`--mode fast` builds module facets incrementally. Resource limits are per
-process (POSIX virtual memory, default 4096 MiB); raise the ceiling for large
-mapped libraries if necessary. Timeouts apply per command.
+Use trusted, pinned projects in an isolated checkout. These commands execute build
+and solver tools, not a sandbox. Save `--json` receipts with the revision.
 
-Add one entry per claim to `verify/lean_claims.toml`:
+## Lean
+
+Run `shadow-stack lean-pack check --json`. **Check `kernel_replay` separately**:
+`passed` means the external checker ran on every reachable module. Full mode
+cleans and builds, but can succeed with `unavailable` unless `[lean]`
+`require_kernel_replay = true`. Fast mode is incremental (`skipped-fast` unless
+required). Without lean4checker, only static restrictions defend against
+kernel-check skips. Axiom collection is not independent kernel replay.
+
+Commit `lean-toolchain` (tested `leanprover/lean4:v4.30.0-rc2`),
+`lake-manifest.json`, `lakefile.toml` and nonempty `verify/lean_claims.toml`:
 
 ```toml
 [[claims]]
@@ -17,18 +21,37 @@ name = "Example.identity"
 module = "Proofs.Identity"
 ```
 
-Alternatively specify `file = "Proofs/Identity.lean"`. Review excluded files,
-the two SHA-256 digests and the exact axiom list. Without a claims file only
-static and build checks apply. The default allowed list is `propext`,
-`Classical.choice`, `Quot.sound`. Use simple dotted module names and explicit
-imports; generated roots and arbitrary Lake DSL evaluation are not supported.
+Alternatively use `file = "Proofs/Identity.lean"`. Set `[lean] targets = ["Proofs"]`
+to explicit root modules. Use a single package `srcDir`, ordinary namespace and
+section syntax and explicit imports. Library-specific source directories, generated
+roots and inference from `lean_lib` roots/globs are unsupported. Review excluded
+files and both pin hashes. Symlinks fail the project walk; `.lake`, `.git` and
+`.venv` contents are excluded. Do not put sources in excluded directories.
+
+Executable `lakefile.lean` is rejected. Lean options are limited to `maxHeartbeats`,
+`maxRecDepth`, `autoImplicit` and `warningAsError`. Leave at least one package
+`weakLeanArgs` or `moreLeanArgs` unset: a temporary sibling Lake config injects
+`-j2 -M4096` (defaults `max_jobs`, `max_memory_mb`) into project compilation.
+The audit uses the same flags. These are Lean worker settings, not a hard OS
+address-space cap or aggregate build budget. Timeouts apply per command.
+
+The project may not declare axioms or use unsafe escape hatches. `allowed_axioms`
+only controls compiled dependencies (defaults `propext`, `Classical.choice`,
+`Quot.sound`). A Lean-only driver checks the theorem's defining module and
+queries `Lean.collectAxioms` without parsing commands under project syntax.
+
+## Dafny
 
 Run `shadow-stack dafny-pack check --json` for `specs/**/*.dfy`, or repeat
-`--spec specs/Example.dfy` to override. Set `[dafny] stability_reruns = 3`
-for a baseline plus seeds 1 through 3 at the same resource limit (2000000).
-Review the independent static scan, zero-finding audit and every run. Only
-`Dafny program verifier finished with N verified, 0 errors` is accepted.
-The conservative policy expects one result per declared lemma, method,
-function, predicate or constructor. Split or trivial obligations can violate
-this policy; inspect differences rather than weakening contracts. Treat
-unknown, timeout, inconclusive or stability drift as failures.
+`--spec specs/Example.dfy`. Every transitive include must be a matched file
+under the root. Use simple relative quoted paths without escapes or cycles.
+Every file is scanned, audited and verified independently by default.
+`[dafny] stability_reruns = 3` adds seeds 1 through 3 at the same resource limit.
+
+Dafny 4.11 CSV results must be Passed and agree with the zero-error summary.
+The pack checks correctness results by callable name and multiplicity, plus
+well-formedness for functions/predicates with postconditions, explicit decreases
+or direct recursion. Pure declarations may generate no rows; witness obligations
+may add rows. This is conservative lexical accounting, not a Dafny resolver:
+use distinct callable names within a file and give lemmas and methods real
+obligations. Empty methods, unusual names or split batches may fail closed.

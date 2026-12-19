@@ -11,3 +11,22 @@ revision. Require a zero exit and `ok: true`. Compare pin digests, scope,
 replay status, theorem dependencies, audit status, declaration counts and
 seed outcomes. The receipts are observations, not signed attestations.
 See [the operator guide](../../playbooks/PROOF-PACKS.md) for limits.
+
+## Round 1 integration
+
+The drop-in loader requires callable registration hooks on both pack modules;
+the extension remains the only owner of command and section registration.
+The existing branch `sol/ss-v2-w3-b-proof-packs` is intentional. Run
+`LIVE_PROOFS=1 uv run --locked pytest -p no:cacheprovider -q tests/test_pack_{lean,dafny}.py`
+with Lake, Lean 4.30.0-rc2 and Dafny 4.11 on PATH. The public Lean API is
+`Lean.collectAxioms` in `CoreM`. The driver imports compiled data without
+initializing project extensions. Missing optional replay is `unavailable`, not
+proof of kernel checking. Lean workers use native memory and thread flags;
+subprocess timeouts kill the POSIX process group.
+
+**W3-Z handoff:** in shared registry/CLI planning, declare `lake` and `lean` for
+lean-pack, `lean4checker` when required, and `dafny` for dafny-pack. Map missing
+required tools and command timeouts (`missing-tool`, `missing-lean4checker`,
+`timeout`) to the shared `INFRA_FAIL` exit while preserving JSON findings.
+These pack handlers currently return 1 for any failure. Keep solver rejection
+and bad evidence distinct from infrastructure errors.

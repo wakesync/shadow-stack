@@ -1,9 +1,11 @@
 """Shared proof pack boundaries and sole registry owner."""
 
 import argparse
+import contextlib
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -17,13 +19,18 @@ type Table = dict[str, Any]
 
 def local(root: Path, name: str) -> Path:
     p = root / name
+    try:
+        inside = p.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError) as exc:
+        raise ConfigError(f"unsafe path: {name}") from exc
     if (
         not name.strip()
         or name.startswith("-")
         or any(x in name for x in ("\\", "\x00", ":"))
         or Path(name).is_absolute()
         or ".." in Path(name).parts
-        or not p.resolve().is_relative_to(root.resolve())
+        or p.is_symlink()
+        or not inside
     ):
         raise ConfigError(f"unsafe path: {name}")
     return p
@@ -54,27 +61,29 @@ def run(root: Path, c: Table, cmd: list[str], source: str = "") -> tuple[str, st
     if "max_jobs" in c:
         env["ELAN_TOOLCHAIN"] = c["pin"]
         env["LEAN_NUM_THREADS"] = str(c["max_jobs"])
-        cmd = [
-            "sh",
-            "-ec",
-            'ulimit -c 0; ulimit -v "$1"; shift; exec "$@"',
-            "proof",
-            str(c["max_memory_mb"] * 1024),
-            *cmd,
-        ]
     try:
-        r = subprocess.run(
+        with subprocess.Popen(
             cmd,
             cwd=root,
-            input=source,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             env=env,
-            timeout=c["timeout_seconds"],
-        )
+            start_new_session=True,
+        ) as r:
+            try:
+                out, err = r.communicate(source, timeout=c["timeout_seconds"])
+            except (subprocess.TimeoutExpired, OverflowError):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(r.pid, signal.SIGKILL)
+                r.wait()
+                return "timeout", ""
+    except FileNotFoundError:
+        return "missing-tool", ""
     except (OSError, subprocess.SubprocessError, UnicodeError, OverflowError) as exc:
         return type(exc).__name__, ""
-    return (f"exit:{r.returncode}" if r.returncode else ""), (r.stdout + "\n" + r.stderr).strip()
+    return (f"exit:{r.returncode}" if r.returncode else ""), (out + "\n" + err).strip()
 
 
 def lean_parser(sub: Any) -> None:
