@@ -85,7 +85,8 @@ def compatible(sql: str, *, nested: int = 0) -> bool:
                     i += 1
             else:
                 return False
-            if in_do and quote == "'":
+            language_name = len(token) == 1 and tokens and tokens[-1].lower() == "language"
+            if in_do and quote == "'" and not language_name:
                 if do_seen_body or len(token) == 2 or tokens[-1:] == ["&"]:
                     unsafe_body = True
                 else:
@@ -113,7 +114,7 @@ def compatible(sql: str, *, nested: int = 0) -> bool:
             tokens.append(token)
     statements = " ".join(tokens).split(";")
     for index, statement in enumerate(statements):
-        if re.match(r"\s*drop (?:trigger|policy|rule)\b", statement, re.I):
+        if re.search(r"\bdrop (?:trigger|policy|rule)\b", statement, re.I):
             continue
         if ref := re.search(r"\breferences\b", statement, re.I):
             # Replace every action after REFERENCES, including paired DELETE/UPDATE.

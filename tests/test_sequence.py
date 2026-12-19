@@ -143,6 +143,21 @@ def test_stacked_and_deleted(tmp_path: Path) -> None:
         "drop domain x",
         "drop owned by x",
         "DROP TRIGGER trg ON update CASCADE;",
+        "\\set v references\nDROP POLICY p ON delete CASCADE;",
+        "SELECT 1 \\g\nDROP TRIGGER references ON update CASCADE;",
+        "CREATE TABLE x (a INT REFERENCES y(id)) \\g\nDROP TRIGGER trg ON update CASCADE;",
+        "DO $$ BEGIN DROP TRIGGER references ON update CASCADE; END $$;",
+        "DO 'BEGIN DROP TRIGGER references ON update CASCADE; END';",
+        "DO $$ BEGIN DROP POLICY references ON update CASCADE; END $$;",
+        "DO $$ BEGIN DROP RULE references ON delete CASCADE; END $$;",
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM references) THEN DROP TRIGGER trg ON update CASCADE; END IF; END $$;",
+        "DO LANGUAGE 'plpgsql' $$ BEGIN DROP TABLE t; END $$;",
+        "DO LANGUAGE 'plpgsql' 'BEGIN DROP TABLE t; END';",
+        "DO $$ BEGIN DROP TABLE t; END $$ LANGUAGE 'plpgsql';",
+        "DO LANGUAGE 'plpgsql' 'SELECT 1' 'DROP TABLE t';",
+        "DO 'SELECT 1' LANGUAGE 'plpgsql' 'DROP TABLE t';",
+        "DO LANGUAGE E'plpgsql' $$ SELECT 1; $$;",
+        "DO LANGUAGE U&'plpgsql' $$ SELECT 1; $$;",
         "DROP TRIGGER references ON update CASCADE;",
         "DROP POLICY p ON update CASCADE;",
         "DROP RULE r ON delete CASCADE;",
@@ -267,6 +282,9 @@ def test_orphan(tmp_path: Path) -> None:
         "ALTER TABLE t ALTER COLUMN x DROP DEFAULT, ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES other(id) ON DELETE CASCADE ON UPDATE CASCADE;",
         "ALTER TABLE t DROP CONSTRAINT old_fk, ADD CONSTRAINT new_fk FOREIGN KEY (a) REFERENCES other(id) ON DELETE CASCADE;",
         "DO $$ SELECT 1; $$; SELECT 'ok';",
+        "DO LANGUAGE 'plpgsql' $$ SELECT 1; $$;",
+        "DO $$ SELECT 1; $$ LANGUAGE 'plpgsql';",
+        "DO LANGUAGE 'plpgsql' 'SELECT 1;';",
         "DO $$ BEGIN INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET x = $x$please execute later$x$; END $$;",
         "DO 'BEGIN NULL; END'; SELECT 'ok';",
     ],
@@ -283,12 +301,13 @@ def test_safe_literals_and_actions(sql: str) -> None:
         "\ufeffDO $$ BEGIN DROP TABLE users; END $$;",
         "\ufeffDO 'BEGIN DROP TABLE users; END';",
         "\\echo migrating\nDO $$BEGIN DROP TABLE t; END$$;",
+        "\\echo references\nDROP TRIGGER trg ON update CASCADE;",
         "\\set ON_ERROR_STOP on\nDO $$BEGIN DROP TABLE t; END$$;",
         "\\if :x\nDO $$BEGIN DELETE FROM t; END$$;\n\\endif",
         "SELECT 1 \\g\nDO $$BEGIN DROP TABLE t; END$$;",
     ],
 )
-def test_prefixed_do(tmp_path: Path, sql: str) -> None:
+def test_prefixed_destructive_sql(tmp_path: Path, sql: str) -> None:
     from shadow_stack.sequence import compatible
 
     assert not compatible(sql)
@@ -296,7 +315,12 @@ def test_prefixed_do(tmp_path: Path, sql: str) -> None:
     git(tmp_path, "checkout", "-b", "feat")
     commit(tmp_path, "1_new.sql", sql)
     with pytest.raises(ValueError, match="destructive"):
-        scan(tmp_path, "main", {"pattern": r"(\d+)_.*", "glob": "*.sql"}, compat=True)
+        scan(
+            tmp_path,
+            "main",
+            {"pattern": r"(\d+)_.*", "glob": "*.sql", "scope": "branches"},
+            compat=True,
+        )
 
 
 def deleted_branch(root: Path) -> None:
