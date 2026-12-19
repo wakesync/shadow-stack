@@ -121,6 +121,13 @@ def test_sealed_consistency(tmp_path: Path):
     data["subject"].update(head_sha="a" * 40, tree_sha="b" * 64, dirty=False)
     write_receipt(tmp_path / "sealed.json", data)
     assert verify_pass(data)[0]
+    for hit in (True, False):
+        cached = json.loads(json.dumps(data))
+        cached["gates"][0].update(status="CACHED", cache_hit=hit)
+        del cached["receipt_digest"]
+        cached["receipt_digest"] = digest(cached)
+        assert verify_integrity(cached)[0] is hit
+        assert verify_pass(cached)[0] is hit
     for case in ("gate", "ok", "error", "sha"):
         bad = json.loads(json.dumps(data))
         if case == "gate":

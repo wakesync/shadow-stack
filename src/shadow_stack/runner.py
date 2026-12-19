@@ -202,6 +202,8 @@ def _safe_path(root: Path, target: Path) -> Path:
 
 
 def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
+    _safe_path(cfg.root, cfg.root / cfg.receipts_dir)
+    _safe_path(cfg.root, cfg.root / ".build" / "locks")
     db = _safe_path(cfg.root, cfg.root / cfg.cache_dir / "step-cache.sqlite")
     cache = StepCache(db, readonly=True) if db.is_file() else None
     outputs: dict[str, str] = {}
@@ -221,6 +223,8 @@ def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
                 check = lookup(cfg, spec, cache, deps, policy, planning=True)
                 if not item["cache_eligible"]:
                     reasons = ["cache_disabled"]
+                elif not check.components:
+                    reasons = ["preflight_failed"]
                 elif not check.read.declared:
                     reasons = ["undeclared"]
                 elif check.hit:
@@ -231,6 +235,8 @@ def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
             reasons = ["cache_corrupt"]
         except FileNotFoundError:
             reasons = ["tool_missing"]
+        except ConfigError:
+            raise
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             reasons = [
                 "tool_version_mismatch" if "wrong version" in str(exc) else "preflight_failed"

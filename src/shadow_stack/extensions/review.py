@@ -97,7 +97,8 @@ def _validate_gate(raw: Any) -> None:
     )
     counts = _closed(gate["executed_counts"], "discovered executed skipped")
     if (
-        gate["status"] != "PASSED"
+        gate["status"] not in ("PASSED", "CACHED")
+        or (gate["status"] == "CACHED" and gate.get("cache_hit") is not True)
         or type(gate["exit"]) is not int
         or gate["exit"] != 0
         or type(gate["cache_hit"]) is not bool

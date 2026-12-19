@@ -147,6 +147,7 @@ def passing_gate(gate: Record) -> bool:
         and gate.get("ok") is True
         and gate.get("tree_clean") is True
         and gate.get("status") in ("PASSED", "CACHED")
+        and (gate["status"] != "CACHED" or gate.get("cache_hit") is True)
         and type(gate.get("exit")) is int
         and gate["exit"] == 0
         and gate.get("waivers", []) == []

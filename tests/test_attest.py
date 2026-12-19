@@ -422,3 +422,17 @@ def test_builder_retry(tmp_path: Path) -> None:
     record = [*args, "record", "--id", "x", "--receipt", "r.json", "--builder", "--brief"]
     assert main([*record, "first"]) == 3
     assert main([*record, "changed"]) == 0
+
+
+@pytest.mark.parametrize("hit", [True, False])
+def test_cached_gate_contract(hit: bool) -> None:
+    head = "d" * 40
+    data = _make_gate_receipt_v2(head)
+    data["gates"][0].update(status="CACHED", cache_hit=hit)
+    del data["receipt_digest"]
+    data["receipt_digest"] = receipt_digest(data)
+    if hit:
+        verify_gate_receipt(data, head)
+    else:
+        with pytest.raises(ValueError):
+            verify_gate_receipt(data, head)

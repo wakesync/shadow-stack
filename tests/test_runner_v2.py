@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from shadow_stack.cache import expand_input_globs
+from shadow_stack.cache import UnsafeInput, expand_input_globs
 from shadow_stack.cli import main
 from shadow_stack.config import load_config
 from shadow_stack.runner import run_gates, verify_receipt
@@ -235,7 +235,7 @@ def test_cache_damage(tmp_path: Path):
     assert run.verdict == "INFRA_FAIL" and "database" in run.gates[0]["error"]
 
 
-@pytest.mark.parametrize("name", [".runs", ".flows", ".build/locks"])
+@pytest.mark.parametrize("name", [".runs", ".flows", ".build", ".build/locks"])
 def test_unsafe_directories(tmp_path: Path, name: str):
     from shadow_stack.config import ConfigError
 
@@ -247,6 +247,8 @@ def test_unsafe_directories(tmp_path: Path, name: str):
     link = root / name
     link.parent.mkdir(exist_ok=True)
     link.symlink_to(outside)
+    with pytest.raises(ConfigError):
+        _reasons(root)
     with pytest.raises(ConfigError):
         run_gates(cfg)
     assert not list(outside.iterdir())
@@ -270,3 +272,75 @@ def test_link_inputs(tmp_path: Path, name: str, external: bool):
     assert gate["ok"] and not gate["cache_hit"]
     if name == "input":
         assert gate["commands"][0]["stdout"].strip() == "two"
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_recursive_link_never_cached(tmp_path: Path, external: bool):
+    root = tmp_path / "repo"
+    (root / "pkg").mkdir(parents=True)
+    real = (tmp_path if external else root) / "real"
+    real.mkdir()
+    (root / "pkg/ext").symlink_to(real if external else "../real")
+    (root / "shadow-stack.toml").write_text(f'''[gates.x]
+inputs=["pkg/**/*.py"]
+commands=[["{sys.executable}","-c","print(open('pkg/ext/a.py').read())"]]
+''')
+    cfg = load_config(root)
+    with pytest.raises(UnsafeInput):
+        expand_input_globs(root, ("pkg/**/*.py",), strict=True)
+    assert _reasons(root) == ["preflight_failed"]
+    for text in ("one", "two"):
+        (real / "a.py").write_text(text)
+        gate = run_gates(cfg).gates[0]
+        assert not gate["cache_hit"] and gate["commands"][0]["stdout"].strip() == text
+
+
+@pytest.mark.parametrize(
+    "pattern,link,target",
+    [
+        ("pkg/**/*.py", "pkg/sub/ext", "outside"),
+        ("pkg/**/*.py", "pkg/ext", "repo/pkg"),
+        ("pkg/*.py", "pkg", "outside"),
+        ("pkg/**/*.py", "pkg", "outside"),
+        ("pkg/*/*.py", "pkg/ext", "outside"),
+        ("pkg/**/*.py", "pkg/broken", "missing"),
+        ("a.txt", "a.txt", "missing"),
+        ("*", "a.txt", "repo/a.txt"),
+    ],
+)
+def test_filtered_links(tmp_path: Path, pattern: str, link: str, target: str):
+    root = tmp_path / "repo"
+    (tmp_path / "outside").mkdir()
+    (root / link).parent.mkdir(parents=True)
+    (root / link).symlink_to(tmp_path / target)
+    with pytest.raises(UnsafeInput):
+        expand_input_globs(root, (pattern,), strict=True)
+
+
+def test_linked_root(tmp_path: Path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(root)
+    cfg = _project(alias)
+    assert expand_input_globs(alias, ("**/input",), strict=True) == ("input",)
+    assert run_gates(cfg).ok and run_gates(cfg).gates[0]["cache_hit"]
+
+
+@pytest.mark.parametrize("pattern", ["a.txt", "*", "uv.lock"])
+def test_file_link_retarget(tmp_path: Path, pattern: str):
+    _project(tmp_path)
+    config = tmp_path / "shadow-stack.toml"
+    config.write_text(config.read_text().replace('["input"]', json.dumps([pattern])))
+    cfg = load_config(tmp_path)
+    link = tmp_path / ("uv.lock" if pattern == "uv.lock" else "a.txt")
+    for name in ("first", "second"):
+        target = tmp_path / name
+        target.write_text("same")
+    for name in ("first", "second"):
+        link.unlink(missing_ok=True)
+        link.symlink_to(name)
+        assert not run_gates(cfg).gates[0]["cache_hit"]
+        assert run_gates(cfg).gates[0]["cache_hit"]
+    link.write_text("edited")
+    assert not run_gates(cfg).gates[0]["cache_hit"]

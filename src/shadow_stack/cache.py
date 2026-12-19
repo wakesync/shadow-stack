@@ -55,6 +55,39 @@ def _file_digest(full: Path) -> str:
     return digest([os.readlink(full), h]) if full.is_symlink() else h
 
 
+def _check_glob_dirs(root: Path, pattern: str, skip_dirs: frozenset[str]) -> None:
+    """Check directories that pathlib may omit when the final filter has no matches."""
+    parts = Path(pattern).parts
+    prefix = root
+    error = f"Unsafe symlinked directory in input glob: {pattern}"
+    for index, part in enumerate(parts):
+        if any(c in part for c in "*?["):
+            break
+        if part in skip_dirs:
+            return
+        prefix /= part
+        if index < len(parts) - 1 and prefix.is_symlink():
+            raise UnsafeInput(error)
+    else:
+        return
+
+    if "**" in parts:
+        for base, dirs, files in os.walk(prefix, topdown=True, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            directory = Path(base)
+            if any((directory / d).is_symlink() for d in dirs):
+                raise UnsafeInput(error)
+            for name in files:
+                path = directory / name
+                if name not in skip_dirs and path.is_symlink() and not path.exists():
+                    raise UnsafeInput(f"Unsafe dangling symlink in input glob: {pattern}")
+    else:
+        for k in range(index + 1, len(parts)):
+            for match in root.glob("/".join(parts[:k])):
+                if skip_dirs.isdisjoint(match.relative_to(root).parts) and match.is_symlink():
+                    raise UnsafeInput(error)
+
+
 def expand_input_globs(
     root: Path,
     patterns: tuple[str, ...],
@@ -67,14 +100,24 @@ def expand_input_globs(
     for pattern in patterns:
         if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
             raise ValueError(f"Unsafe input glob: {pattern}")
+        if strict:
+            _check_glob_dirs(root, pattern, skip_dirs)
         candidates = root.glob(pattern) if any(c in pattern for c in "*?[") else (root / pattern,)
         for candidate in candidates:
             rel = candidate.relative_to(root)
             if any(part in skip_dirs for part in rel.parts):
                 continue
             try:
-                safe = candidate.resolve().is_relative_to(root.resolve()) and (
-                    not candidate.is_symlink() or candidate.is_file()
+                safe = (
+                    not (
+                        strict
+                        and any(
+                            root.joinpath(*rel.parts[:k]).is_symlink()
+                            for k in range(1, len(rel.parts))
+                        )
+                    )
+                    and candidate.resolve().is_relative_to(root.resolve())
+                    and (not candidate.is_symlink() or candidate.is_file())
                 )
             except (OSError, RuntimeError):
                 safe = False
