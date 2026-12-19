@@ -21,7 +21,9 @@ class SectionSpec:
 
 @dataclass(frozen=True)
 class CommandSpec:
-    """Register a named subparser. Without a handler, set func(args) on the parser."""
+    """Register a named subparser. Even with nested subcommands, supply a
+    top-level handler or call set_defaults(func=...) on the parent parser.
+    """
 
     name: str
     register: Callable[[Any], None]
@@ -62,24 +64,43 @@ def discover_extensions() -> None:
     global _DISCOVERED, _DISCOVERING
     if _DISCOVERED or _DISCOVERING:
         return
+    sections, commands, packs = SECTIONS.copy(), COMMANDS.copy(), PROPERTY_PACKS.copy()
     _DISCOVERING = True  # pyright: ignore[reportConstantRedefinition]
+    name = "shadow_stack.extensions"
     try:
         for package in ("shadow_stack.extensions", "shadow_stack.packs"):
+            name = package
             parent = importlib.import_module(package)
             for info in sorted(
                 pkgutil.iter_modules(parent.__path__, package + "."), key=lambda item: item.name
             ):
-                module = importlib.import_module(info.name)
+                name = info.name
+                module = importlib.import_module(name)
                 register = getattr(module, "register", None)
-                if callable(register):
-                    register()
+                if not callable(register):
+                    raise TypeError("drop-in must define callable register()")
+                register()
+        name = "shadow_stack.extensions"
         plugins = importlib.metadata.entry_points(group="shadow_stack.extensions")
         for ep in sorted(plugins, key=lambda ep: (ep.name, ep.value)):
+            name = ep.name
             plugin = ep.load()
             register = plugin if callable(plugin) else getattr(plugin, "register", None)
             if callable(register):
                 register()
         _DISCOVERED = True  # pyright: ignore[reportConstantRedefinition]
+    except BaseException as exc:
+        SECTIONS.clear()
+        SECTIONS.update(sections)
+        COMMANDS.clear()
+        COMMANDS.update(commands)
+        PROPERTY_PACKS.clear()
+        PROPERTY_PACKS.update(packs)
+        if isinstance(exc, Exception):
+            from shadow_stack.config import ConfigError
+
+            raise ConfigError(f"extension {name} failed to load: {exc}") from exc
+        raise
     finally:
         _DISCOVERING = False  # pyright: ignore[reportConstantRedefinition]
 
@@ -132,6 +153,8 @@ def get_property_packs() -> Mapping[str, PropertyPackSpec]:
 def isolated_registry(clear: bool = True) -> Generator[None, None, None]:
     """Restore process-wide registrations after a test, even on failure."""
     global _DISCOVERED, _DISCOVERING
+    if not clear:
+        discover_extensions()
     flags = _DISCOVERED, _DISCOVERING
     sections, commands, packs = SECTIONS.copy(), COMMANDS.copy(), PROPERTY_PACKS.copy()
     try:

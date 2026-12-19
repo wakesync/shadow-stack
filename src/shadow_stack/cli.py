@@ -100,6 +100,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "ok": report.ok,
+                    "warnings": list(report.warnings),
                     "config_ok": report.config_ok,
                     "config_message": report.config_message,
                     "tree_clean": report.tree_clean,
@@ -419,8 +420,10 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         if is_dataclass(value) and not isinstance(value, type):
             return {f.name: getattr(value, f.name) for f in fields(value)}
         if isinstance(value, Path):
+            if not value.is_absolute():
+                return value.as_posix()
             try:
-                return value.resolve().relative_to(cfg.root.resolve()).as_posix()
+                return value.relative_to(cfg.root.resolve()).as_posix()
             except ValueError:
                 return value.as_posix()
         if isinstance(value, Mapping):
@@ -580,14 +583,17 @@ def build_parser() -> argparse.ArgumentParser:
     for name, spec in sorted(registry.get_commands().items()):
         if name in sub.choices:
             raise ValueError(f"Duplicate command: {name}")
-        before_ids = {k: id(v) for k, v in sub.choices.items()}
+        before = dict(sub.choices)
+        handlers = {k: v.get_default("func") for k, v in before.items()}
         spec.register(sub)
-        if not all(
-            sub.choices.get(k) is not None and id(sub.choices[k]) == vid
-            for k, vid in before_ids.items()
+        if any(
+            sub.choices.get(k) is not v or v.get_default("func") is not handlers[k]
+            for k, v in before.items()
         ):
-            raise ValueError(f"Command {name} replaced an existing parser")
-        added = set(sub.choices) - set(before_ids)
+            raise ValueError(f"Command {name} replaced an existing parser or handler")
+        added = set(sub.choices) - set(before)
+        if any(sub.choices[k] is old for k in added for old in before.values()):
+            raise ValueError(f"Command {name} aliased an existing parser")
         if name not in added or any(sub.choices[k] is not sub.choices[name] for k in added):
             raise ValueError(f"Expected only command {name} and its aliases")
         if spec.handler is not None:
@@ -598,9 +604,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
     try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
         if getattr(args, "pass_root", False):
             return int(args.func(args, Path(args.root).resolve()))
         return int(args.func(args))
