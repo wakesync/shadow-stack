@@ -1,27 +1,28 @@
 id: typescript-constant-expect
 language: TypeScript
 severity: error
-message: Constant expect detected
+message: constant expect detected
 note: Exercise the subject and assert an observable result.
-rule: {"pattern": "expect(true).toBe(true)"}
+rule: {"any": [{"pattern": "expect(true).toBeTruthy()"}, {"pattern": "expect($A).toBe($A)", "regex": "^expect\\(\\s*(true|false|null|\\d+|\"[^\"\\n]*\"|'[^'\\n]*')\\s*\\)"}, {"pattern": "expect($A).toEqual($A)", "regex": "^expect\\(\\s*(true|false|null|\\d+|\"[^\"\\n]*\"|'[^'\\n]*')\\s*\\)"}]}
 ---
 id: typescript-unticketed-skip
 language: TypeScript
 severity: error
-message: Unticketed skip detected
+message: unticketed skip detected
 note: Restore the test or include a tracking ticket such as QA-123 in the reason.
-rule: {"kind": "call_expression", "regex": "^(xit|\\w+\\.skip)\\s*\\(", "not": {"regex": "[A-Z]+-[0-9]+"}}
+rule: {"kind": "call_expression", "regex": "^(xit|xdescribe|\\w+\\.skip|(?:test|it|describe)\\.(only|todo|skipIf|skip\\.each))\\s*\\(", "not": {"has": {"kind": "arguments", "has": {"kind": "string", "nthChild": 1, "regex": "\\b[A-Z]{2,}-[0-9]+\\b", "not": {"regex": "\\b(?:UTF|SHA|ISO|RFC)-[0-9]+\\b"}}}}, "has": {"field": "function", "not": {"kind": "call_expression"}}}
 ---
 id: typescript-empty-test
 language: TypeScript
 severity: error
-message: Empty test detected
+message: empty test detected
 note: Exercise the subject and assert an observable result.
-rule: {"kind": "call_expression", "regex": "^(it|test)\\s*\\([^,]+,\\s*(async\\s*)?(function\\s*\\(\\)|\\(\\)\\s*=>)\\s*\\{\\s*\\}\\s*\\)$"}
+rule: {"kind": "call_expression", "regex": "^(it|test)\\s*\\(", "has": {"kind": "arguments", "has": {"any": [{"kind": "arrow_function"}, {"kind": "function_expression"}], "has": {"kind": "statement_block", "regex": "^\\{(\\s|//[^\\n]*\\n|/\\*([^*]|\\*[^/])*\\*/)*\\}$"}}}}
 ---
 id: typescript-suppression
 language: TypeScript
 severity: info
-message: Suppression detected
+message: suppression detected
 note: Remove the suppression after fixing the underlying diagnostic.
-rule: {"kind": "comment", "regex": "@ts-ignore"}
+metadata: {"auditDirectives": true}
+rule: {"kind": "comment", "regex": "ast-grep-ignore|nosemgrep|@ts-(expect-error|ignore)|eslint-disable"}

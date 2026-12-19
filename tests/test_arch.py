@@ -33,6 +33,7 @@ MATRIX: dict[str, list[str]] = {
         "config",
         "contract_lock",
         "lanes",
+        "properties",
         "receipts",
         "registry",
         "review_fsm",
@@ -47,6 +48,7 @@ MATRIX: dict[str, list[str]] = {
     "lanes": ["wave"],
     "packs": [],
     "patch_guard": ["config"],
+    "properties": ["config", "replay"],
     "receipts": ["cache", "config"],
     "registry": ["config"],
     "replay": ["cache", "config"],
@@ -91,4 +93,19 @@ def test_two_sides(tmp_path: Path) -> None:
     layers.update(extra=[], sub=["runner"])
     assert arch.check(tmp_path, config) == [
         "src/shadow_stack/sub/module.py:3: forbidden sub -> extra"
+    ]
+
+
+def test_unknown_stub_layers(tmp_path: Path) -> None:
+    base = tmp_path / "src/shadow_stack"
+    for name in [".hidden", "Bad-Name", "__pycache__"]:
+        (base / name).mkdir(parents=True)
+        (base / name / "a.pyi").touch()
+    (base / "a.pyi").write_text("import shadow_stack.b")
+    (base / "b.py").touch()
+    assert arch.check(tmp_path, {"layers": {"a": [], "b": [], "ghost": []}}) == [
+        "missing layer ghost",
+        "src/shadow_stack/a.pyi:1: forbidden a -> b",
+        "unknown module .hidden",
+        "unknown module Bad-Name",
     ]

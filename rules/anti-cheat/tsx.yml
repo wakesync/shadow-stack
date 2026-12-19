@@ -1,0 +1,28 @@
+id: tsx-constant-expect
+language: Tsx
+severity: error
+message: constant expect detected
+note: Exercise the subject and assert an observable result.
+rule: {"any": [{"pattern": "expect(true).toBeTruthy()"}, {"pattern": "expect($A).toBe($A)", "regex": "^expect\\(\\s*(true|false|null|\\d+|\"[^\"\\n]*\"|'[^'\\n]*')\\s*\\)"}, {"pattern": "expect($A).toEqual($A)", "regex": "^expect\\(\\s*(true|false|null|\\d+|\"[^\"\\n]*\"|'[^'\\n]*')\\s*\\)"}]}
+---
+id: tsx-unticketed-skip
+language: Tsx
+severity: error
+message: unticketed skip detected
+note: Restore the test or include a tracking ticket such as QA-123 in the reason.
+rule: {"kind": "call_expression", "regex": "^(xit|xdescribe|\\w+\\.skip|(?:test|it|describe)\\.(only|todo|skipIf|skip\\.each))\\s*\\(", "not": {"has": {"kind": "arguments", "has": {"kind": "string", "nthChild": 1, "regex": "\\b[A-Z]{2,}-[0-9]+\\b", "not": {"regex": "\\b(?:UTF|SHA|ISO|RFC)-[0-9]+\\b"}}}}, "has": {"field": "function", "not": {"kind": "call_expression"}}}
+---
+id: tsx-empty-test
+language: Tsx
+severity: error
+message: empty test detected
+note: Exercise the subject and assert an observable result.
+rule: {"kind": "call_expression", "regex": "^(it|test)\\s*\\(", "has": {"kind": "arguments", "has": {"any": [{"kind": "arrow_function"}, {"kind": "function_expression"}], "has": {"kind": "statement_block", "regex": "^\\{(\\s|//[^\\n]*\\n|/\\*([^*]|\\*[^/])*\\*/)*\\}$"}}}}
+---
+id: tsx-suppression
+language: Tsx
+severity: info
+message: suppression detected
+note: Remove the suppression after fixing the underlying diagnostic.
+metadata: {"auditDirectives": true}
+rule: {"kind": "comment", "regex": "ast-grep-ignore|nosemgrep|@ts-(expect-error|ignore)|eslint-disable"}

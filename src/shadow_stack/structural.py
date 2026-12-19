@@ -6,12 +6,12 @@ import math
 import re
 import subprocess
 import tempfile
-import tomllib
+import unicodedata
 from pathlib import Path
 from textwrap import dedent
 from typing import Any, cast
 
-from shadow_stack.arch import Table, local
+from shadow_stack.arch import Table, local, resolved
 from shadow_stack.config import ConfigError
 from shadow_stack.patch_guard import path_matches_any
 
@@ -27,7 +27,9 @@ def text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def validate(data: Table, root: Path, frozen: tuple[str, ...]) -> Table:
+def validate(
+    data: Table, root: Path, frozen: tuple[str, ...] | None = None, allowed: tuple[str, ...] = ()
+) -> Table:
     gate = DEFAULTS | data
     timeout = gate["timeout_seconds"]
     if (
@@ -45,21 +47,28 @@ def validate(data: Table, root: Path, frozen: tuple[str, ...]) -> Table:
         raise ConfigError("invalid structural gate")
     for p in cast(list[str], gate["paths"]):
         local(root, p)
-    folder = local(root, gate["rules"]).relative_to(root.resolve()).as_posix()
-    if not path_matches_any(folder, frozen) and not path_matches_any(folder + "/.coverage", frozen):
+    folder = local(root, gate["rules"]).relative_to(resolved(root)).as_posix()
+    # Reject globs whose literal prefix could reach the rules subtree.
+    directory = unicodedata.normalize("NFC", folder).casefold() + "/"
+    for pattern in allowed:
+        glob = unicodedata.normalize("NFC", pattern.strip().replace("\\", "/")).casefold()
+        while glob.startswith("./"):
+            glob = glob[2:]
+        prefix = re.split(r"[?*]", glob.lstrip("/"), maxsplit=1)[0]
+        if directory.startswith(prefix) or prefix.startswith(directory) or folder == ".":
+            raise ConfigError("allow_frozen overlaps structural rules")
+    if (
+        frozen is not None
+        and not path_matches_any(folder, frozen)
+        and not path_matches_any(folder + "/.coverage", frozen)
+    ):
         raise ConfigError("structural rules must be in patch_guard.frozen_paths")
     return gate
 
 
 def settings(raw: list[Table], root: Path) -> list[Table]:
-    # Section callbacks only receive their own table. Recheck the effective guard at execution.
-    config = root / "shadow-stack.toml"
-    frozen = (
-        tuple(tomllib.loads(config.read_text()).get("patch_guard", {}).get("frozen_paths", []))
-        if config.exists()
-        else ()
-    )
-    gates = [validate(g, root, frozen) for g in raw]
+    # Only the execution handler has the active config's patch guard.
+    gates = [validate(g, root) for g in raw]
     if not gates or len({g["name"] for g in gates}) != len(gates):
         raise ConfigError("expected unique structural names")
     return gates
@@ -116,12 +125,16 @@ def document(source: str) -> Table:
 
 
 def guard(source: str, trusted: bool) -> None:
-    if not trusted and re.search(r"customLanguages|libraryPath|\.(so|dll|dylib)\b", source, re.I):
+    if not trusted and re.search(
+        r"""(?:^|[,{])\s*["']?(?:(?:customLanguages|libraryPath)["']?\s*:|(?:grammar|parser|library|path)["']?\s*:[^,\n]*\.(?:so|dll|dylib)\b)""",
+        source,
+        re.I | re.M,
+    ):
         raise ConfigError("native grammar requires trusted_grammars")
 
 
 def ruleset(root: Path, gate: Table, frozen: tuple[str, ...]) -> tuple[str, dict[str, Table]]:
-    root = root.resolve()
+    root = resolved(root)
     folder = local(root, gate["rules"])
     if not folder.is_dir():
         raise ConfigError("missing rules directory")
@@ -142,7 +155,6 @@ def ruleset(root: Path, gate: Table, frozen: tuple[str, ...]) -> tuple[str, dict
         body = file.read_bytes()
         for part in (file.relative_to(folder).as_posix().encode(), body):
             digest.update(len(part).to_bytes(8, "big") + part)
-        guard(file.name, trusted)
         if file.suffix not in (".yaml", ".yml"):
             continue
         source = body.decode()
@@ -164,16 +176,33 @@ def ruleset(root: Path, gate: Table, frozen: tuple[str, ...]) -> tuple[str, dict
                     or entry["id"] in rules
                 ):
                     raise ConfigError("rules require unique id, message and note")
+                if str(entry.get("severity")).lower() in ("off", "hint"):
+                    raise ConfigError("inactive severity")
                 rules[entry["id"]] = entry
     if not rules:
         raise ConfigError("no rules")
     return digest.hexdigest(), rules
 
 
+NO_IGNORE = [
+    arg
+    for kind in ("hidden", "dot", "vcs", "parent", "exclude", "global")
+    for arg in ("--no-ignore", kind)
+]
+
+
 def command(gate: Table, config: Path, paths: list[str]) -> list[str]:
     if gate["engine"] == "ast-grep":
-        return ["ast-grep", "scan", "--json=stream", "--rule", str(config), *paths]
-    return ["opengrep", "--json", "--no-rewrite-rule-ids", "--config", str(config), *paths]
+        return ["ast-grep", "scan", *NO_IGNORE, "--json=stream", "--rule", str(config), *paths]
+    return [
+        "opengrep",
+        "--disable-nosem",
+        "--json",
+        "--no-rewrite-rule-ids",
+        "--config",
+        str(config),
+        *paths,
+    ]
 
 
 def parse(engine: str, output: str) -> list[Table]:
@@ -191,6 +220,38 @@ def parse(engine: str, output: str) -> list[Table]:
     return cast(list[Table], rows)
 
 
+def audit_directives(
+    cwd: str, paths: list[str], timeout: float, rules: dict[str, Table], rows: list[Table]
+) -> None:
+    # scan suppresses even the rule on an inline ignore comment. run -k
+    # queries the comment AST directly, without applying scan directives.
+    def location(row: Table) -> tuple[str, str, int]:
+        return row["ruleId"], row["file"], row["range"]["byteOffset"]["start"]
+
+    for key, rule in rules.items():
+        if not rule.get("metadata", {}).get("auditDirectives"):
+            continue
+        seen = {location(row) for row in rows if row.get("ruleId") == key}
+        language = rule["language"]
+        kind = "line_comment, block_comment" if language == "Rust" else "comment"
+        result = subprocess.run(
+            ["ast-grep", "run", "-l", language, "-k", kind, "--json=stream", *NO_IGNORE, *paths],
+            cwd=cwd,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        if result.returncode and not (
+            result.returncode == 1 and not result.stdout and not result.stderr
+        ):
+            raise ConfigError(f"comment audit failed: {result.stderr.strip()}")
+        for hit in parse("ast-grep", result.stdout):
+            hit["ruleId"] = key
+            if re.search("ast-grep-ignore|nosemgrep", hit["text"]) and location(hit) not in seen:
+                rows.append(hit)
+
+
 def execute(root: Path, gate: Table, rules: dict[str, Table]) -> list[Table]:
     paths = [str(local(root, p)) for p in gate["paths"]]
     if not all(Path(p).exists() for p in paths):
@@ -198,6 +259,7 @@ def execute(root: Path, gate: Table, rules: dict[str, Table]) -> list[Table]:
     with tempfile.TemporaryDirectory() as cwd:
         config = Path(cwd) / "rules.yml"
         if gate["engine"] == "ast-grep":
+            (Path(cwd) / "sgconfig.yml").write_text("ruleDirs: []\n")
             source = "\n---\n".join(map(json.dumps, rules.values()))
         else:
             entries: list[Table] = []
@@ -215,18 +277,27 @@ def execute(root: Path, gate: Table, rules: dict[str, Table]) -> list[Table]:
             timeout=gate["timeout_seconds"],
             check=False,
         )
-        rows = parse(gate["engine"], proc.stdout)
+        if proc.returncode not in (0, 1) or (proc.returncode and not proc.stdout.strip()):
+            raise ConfigError(f"{gate['engine']} failed: {proc.stderr.strip()}")
+        try:
+            rows = parse(gate["engine"], proc.stdout)
+        except json.JSONDecodeError as exc:
+            if proc.returncode:
+                raise ConfigError(f"{gate['engine']} failed: {proc.stderr.strip()}") from exc
+            raise
+        if proc.returncode and not rows:
+            raise ConfigError(f"{gate['engine']} failed: {proc.stderr.strip()}")
+        if gate["engine"] == "ast-grep":
+            audit_directives(cwd, paths, gate["timeout_seconds"], rules, rows)
         for row in rows:
             for field in ("file", "path"):
                 if field in row and Path(row[field]).is_absolute():
-                    row[field] = Path(row[field]).relative_to(root.resolve()).as_posix()
-        if proc.returncode != 0 and not (proc.returncode == 1 and rows):
-            raise ConfigError(f"{gate['engine']} failed: {proc.stderr.strip()}")
+                    row[field] = Path(row[field]).relative_to(resolved(root)).as_posix()
         return rows
 
 
-def check(root: Path, data: Table, frozen: tuple[str, ...]) -> Table:
-    gate = validate(data, root, frozen)
+def check(root: Path, data: Table, frozen: tuple[str, ...], allowed: tuple[str, ...] = ()) -> Table:
+    gate = validate(data, root, frozen, allowed)
     digest, rules = ruleset(root, gate, frozen)
     counts = dict.fromkeys(rules, 0)
     violations: list[Table] = []

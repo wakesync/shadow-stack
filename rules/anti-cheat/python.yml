@@ -1,34 +1,35 @@
 id: python-constant-assertion
 language: Python
 severity: error
-message: Constant assertion detected
+message: constant assertion detected
 note: Exercise the subject and assert an observable result.
-rule: {"pattern": "assert True"}
+rule: {"any": [{"kind": "assert_statement", "regex": "^assert\\s+(True|1)\\s*(,|$)"}, {"pattern": "assert $A == $A", "has": {"kind": "comparison_operator", "has": {"regex": "^(\\d+|True|False|None|\"[^\"\\n]*\"|'[^'\\n]*')$"}}}]}
 ---
 id: python-unticketed-skip
 language: Python
 severity: error
-message: Unticketed skip detected
+message: unticketed skip detected
 note: Restore the test or include a tracking ticket such as QA-123 in the reason.
-rule: {"kind": "decorator", "regex": "^@pytest\\.mark\\.skip\\b", "not": {"regex": "[A-Z]+-[0-9]+"}}
+rule: {"any": [{"kind": "decorator", "regex": "^@((pytest\\.)?mark\\.(skip|skipif|xfail)|unittest\\.skip(If|Unless)?)\\s*$"}, {"kind": "call", "regex": "^((pytest\\.)?mark\\.(skip|skipif|xfail)|pytest\\.(skip|xfail)|unittest\\.skip(If|Unless)?)\\s*\\(", "not": {"has": {"kind": "argument_list", "has": {"any": [{"kind": "keyword_argument", "regex": "^reason\\s*=", "has": {"kind": "string", "regex": "\\b[A-Z]{2,}-[0-9]+\\b", "not": {"regex": "\\b(?:UTF|SHA|ISO|RFC)-[0-9]+\\b"}, "all": [{"regex": "^[\"']"}]}}, {"kind": "string", "regex": "\\b[A-Z]{2,}-[0-9]+\\b", "not": {"regex": "\\b(?:UTF|SHA|ISO|RFC)-[0-9]+\\b"}, "all": [{"regex": "^[\"']"}], "nthChild": 1}]}}}}]}
 ---
 id: python-empty-test
 language: Python
 severity: error
-message: Empty test detected
+message: empty test detected
 note: Exercise the subject and assert an observable result.
-rule: {"kind": "function_definition", "regex": "^(async\\s+)?def test\\w*\\([^)]*\\)[^:]*:\\s*(pass|\\.\\.\\.)\\s*$"}
+rule: {"kind": "function_definition", "regex": "(?s)^(async\\s+)?def test\\w*\\([^)]*\\)[^:]*:\\s*((\"\"\".*?\"\"\"|\\x27\\x27\\x27.*?\\x27\\x27\\x27|\"[^\"\\n]*\"|'[^'\\n]*')\\s*;?\\s*)?(pass|\\.\\.\\.)\\s*$"}
 ---
 id: python-mock-echo
 language: Python
 severity: error
-message: Mock echo detected
-note: Assert the consumer behavior instead of calling the configured mock.
+message: mock echo detected
+note: Exercise the subject and assert an observable result.
 rule: {"pattern": "assert $M($$$ARGS) == $V", "follows": {"has": {"pattern": "$M.return_value = $V"}}}
 ---
 id: python-suppression
 language: Python
 severity: info
-message: Suppression detected
+message: suppression detected
 note: Remove the suppression after fixing the underlying diagnostic.
-rule: {"kind": "comment", "regex": "#\\s*type:\\s*ignore\\b"}
+metadata: {"auditDirectives": true}
+rule: {"kind": "comment", "regex": "ast-grep-ignore|nosemgrep|(?i:#\\s*(noqa|(?:pyright|type):\\s*ignore)\\b)"}

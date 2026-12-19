@@ -10,6 +10,13 @@ from shadow_stack.config import ConfigError
 type Table = dict[str, Any]
 
 
+def resolved(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (RuntimeError, OSError) as exc:
+        raise ConfigError(f"cannot resolve {path}") from exc
+
+
 def local(root: Path, name: Any) -> Path:
     if (
         not isinstance(name, str)
@@ -20,8 +27,8 @@ def local(root: Path, name: Any) -> Path:
         or "\0" in name
     ):
         raise ConfigError("expected relative path without traversal")
-    path = root.resolve() / name
-    if path.resolve() != path:
+    path = resolved(root) / name
+    if resolved(path) != path:
         raise ConfigError("symlink not allowed")
     return path
 
@@ -78,24 +85,33 @@ def imports(file: Path, base: Path, known: set[str]) -> list[tuple[int, str]]:
 
 
 def check(root: Path, raw: Table) -> list[str]:
-    root = root.resolve()
+    root = resolved(root)
     data = settings(raw, root)
     base = local(root, str(Path(data["src_root"]) / data["package"]))
     layers: dict[str, list[str]] = data["layers"]
     if not base.is_dir():
         raise ConfigError("missing arch package")
-    files = sorted(base.rglob("*.py"))
+    files = sorted(
+        p
+        for p in base.rglob("*")
+        if p.suffix in {".py", ".pyi"}
+        and p.is_file()
+        and "__pycache__" not in p.relative_to(base).parts
+    )
     if not files or any(p.is_symlink() for p in base.rglob("*")):
         raise ConfigError("empty or linked package")
-    known = {p.stem for p in base.glob("*.py")} | {
+    known = {p.stem for p in files if p.parent == base} | {
         p.name
         for p in base.iterdir()
-        if p.is_dir() and p.name != "__pycache__" and p.name.isidentifier()
+        if p.is_dir()
+        and p.name != "__pycache__"
+        and (p.name.isidentifier() or any(p in f.parents for f in files))
     }
     issues = [f"unknown module {m}" for m in known - layers.keys() if data["fail_on_unknown"]]
+    issues.extend(f"missing layer {m}" for m in layers.keys() - known)
     used: set[tuple[str, str]] = set()
     for file in files:
-        source = Path(file.relative_to(base).parts[0]).stem
+        source = file.stem if file.parent == base else file.relative_to(base).parts[0]
         for line, target in imports(file, base, known):
             if target == source or source not in layers:
                 continue

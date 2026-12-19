@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from shadow_stack import structural as s
-from shadow_stack.config import ConfigError, load_config
+from shadow_stack.config import ConfigError
 
 GATE: s.Table = {"name": "quality", "engine": "ast-grep", "rules": "rules"}
 FROZEN = ("rules/**",)
@@ -60,7 +60,7 @@ def test_freeze(tmp_path: Path) -> None:
         '[[structural]]\nname="q"\nengine="ast-grep"\nrules="rules"'
     )
     with pytest.raises(ConfigError, match="frozen_paths"):
-        load_config(tmp_path)
+        s.check(tmp_path, GATE, ())
 
 
 def test_native(tmp_path: Path) -> None:
@@ -83,30 +83,42 @@ PACK = GATE | {"rules": "rules/anti-cheat"}
 def test_digest() -> None:
     gate = s.validate(PACK, ROOT, FROZEN)
     digest, rules = s.ruleset(ROOT, gate, FROZEN)
-    assert len(rules) == 16 and len(digest) == 64 and digest == s.ruleset(ROOT, gate, FROZEN)[0]
+    assert len(rules) == 21 and len(digest) == 64 and digest == s.ruleset(ROOT, gate, FROZEN)[0]
 
 
 @pytest.mark.skipif(shutil.which("ast-grep") is None, reason="optional ast-grep executable")
-def test_live(tmp_path: Path) -> None:
-    shutil.copytree(ROOT / "rules/anti-cheat", tmp_path / "rules")
-    for ext in ["ts", "js"]:
-        (tmp_path / f"bad.{ext}").write_text("""// @ts-ignore
-expect(true).toBe(true);
-it.skip("broken", () => {});
-test("empty", () => {});""")
-    (tmp_path / "bad.py").write_text("""# type: ignore
-@pytest.mark.skip
-def test_empty(): pass
-assert True
-mock.return_value = 42
-assert mock() == 42""")
-    (tmp_path / "bad.rs").write_text("""#[allow(dead_code)]
-#[ignore]
-#[test]
-fn empty() {}""")
-    report = s.check(tmp_path, GATE, FROZEN)
-    assert report["unmatched"] == []
-    assert len(report["violations"]) == 12 and sum(report["suppressions"].values()) == 4
+def test_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    (tmp_path / "sgconfig.yml").write_text('ruleDirs: []\nlanguageGlobs: {rust: ["*.py"]}')
+    repo = tmp_path / "repo"
+    shutil.copytree(ROOT / "rules/anti-cheat", repo / "rules")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".ignore").write_text("bad.py\n")
+    (repo / ".gitignore").write_text("bad.rs\n")
+    hidden = repo / ".cheat"
+    hidden.mkdir()
+    fixtures = ROOT / "tests/fixtures/structural"
+    for ext in ["ts", "js", "tsx"]:
+        (hidden / f"bad.test.{ext}").write_text(
+            "\n".join(json.loads((fixtures / "web.json").read_text()))
+        )
+    for ext in ["py", "rs"]:
+        shutil.copyfile(fixtures / f"bad.{ext}.txt", repo / f"bad.{ext}")
+    report = s.check(repo, GATE, FROZEN)
+    assert not report["unmatched"]
+    assert len(report["violations"]) == 63
+    assert list(report["suppressions"].values()) == [6] * 5
+    for language in ["javascript", "typescript", "tsx"]:
+        assert report["matches"][language + "-unticketed-skip"] == 10
+        assert report["matches"][language + "-empty-test"] == 2
+        assert report["matches"][language + "-constant-expect"] == 3
+    assert report["matches"]["python-unticketed-skip"] == 6
+    assert report["matches"]["rust-unticketed-ignore"] == 2
+    assert not any(
+        "QA-123" in h["text"] and h["file"] in {"bad.py", "bad.rs"} for h in report["violations"]
+    )
 
 
 def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -150,3 +162,48 @@ def test_opengrep_block() -> None:
     assert s.document("rules:\n  - id: echo\n    note: fix\n    message: problem\n")["rules"] == [
         {"id": "echo", "note": "fix", "message": "problem"}
     ]
+
+
+def test_active_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shadow_stack.cli import main
+
+    write(tmp_path, RULE)
+    config = tmp_path / "active.toml"
+    args = ["--root", str(tmp_path), "--config", str(config), "structural", "check", "--json"]
+    body = '[patch_guard]\nfrozen_paths=["rules/**"]\n[[structural]]\nname="q"\nengine="ast-grep"\nrules="rules"\nallow_unmatched=true'
+    config.write_text(body)
+    with patch.object(s, "execute", return_value=[]):
+        assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+    config.write_text(body.replace("frozen_paths=", 'allow_frozen=["rules/*.yml"]\nfrozen_paths='))
+    assert main(args) == 1
+    assert "allow_frozen" in json.loads(capsys.readouterr().out)["error"]
+    config.write_text(body)
+    monkeypatch.setenv("PATH", "")
+    assert main(args) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert not report["ok"] and "ast-grep" in report["error"]
+    (tmp_path / "rules").rename(tmp_path / "old")
+    (tmp_path / "rules").symlink_to("rules")
+    assert main(args) == 1
+    assert not json.loads(capsys.readouterr().out)["ok"]
+
+
+@pytest.mark.parametrize("severity", ["off", "hint"])
+def test_dead_rule(tmp_path: Path, severity: str) -> None:
+    write(tmp_path, RULE | {"severity": severity, "message": "check lib.so"})
+    with pytest.raises(ConfigError, match="severity"):
+        s.check(tmp_path, GATE, FROZEN)
+
+
+def test_engine_crash(tmp_path: Path) -> None:
+    write(tmp_path, RULE | {"message": "check lib.so"})
+    with (
+        patch(
+            "subprocess.run", return_value=subprocess.CompletedProcess([], 2, "invalid", "crashed")
+        ),
+        pytest.raises(ConfigError, match="crashed"),
+    ):
+        s.check(tmp_path, GATE, FROZEN)

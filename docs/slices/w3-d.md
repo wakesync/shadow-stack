@@ -32,14 +32,17 @@ permits known layers; explicit edges must be used. `fail_on_unknown` and
 `fail_on_unused_edges` default to true.
 
 Run `shadow-stack structural check --name anti-cheat --json` with the named
-engine installed. Use the repository's `shadow-stack.toml` for freeze validation.
+engine installed. Execution checks the active config (including `--config`)
+for frozen coverage and rejects potentially overlapping `allow_frozen` globs.
 Rules use a dependency-free YAML subset: two-space block mappings, plain or
 quoted strings, JSON flow values, and `---` documents. For Opengrep use a
 `rules:` sequence with `- id: ...` entries or JSON-compatible YAML. Supply a
 unique id, message and top-level note per rule. The runner retains notes in
 reports and removes them before passing rules to Opengrep. Only normalized
 rules are staged in an isolated directory. Native grammar references require
-explicit `trusted_grammars = true`; project sgconfig is not auto-loaded.
+explicit `trusted_grammars = true`; a controlled `sgconfig.yml` in the temporary
+working directory prevents project and ancestor discovery. The ast-grep
+scan includes hidden and ignored files. Opengrep runs with `--disable-nosem`.
 The SHA-256 digest covers sorted relative filenames and bytes, each prefixed
 by its eight-byte big-endian length.
 
@@ -49,4 +52,19 @@ fails on any zero, so use known positive probes to test coverage and inspect
 for clean production targets as above. Info or ratchet findings only increment
 `suppressions`. The starter rules use AST shapes and local text, not data flow:
 for example the Python echo rule checks an adjacent return-value assignment,
-and skip reasons use tickets like `QA-123` on the matched node.
+and aliases such as `skip = pytest.mark.skip` are not resolved. Use a literal
+reason or test title with a ticket like `QA-123`; UTF, SHA, ISO and RFC numbers
+are not tickets. `ast-grep-ignore` can still suppress a blocking engine hit.
+The pack records the directive as info, using a separate AST comment query
+because inline ignores can suppress their own scan finding. These counts
+need a ratchet policy to prevent increases. The architecture check includes
+`.pyi` files and reports missing layers, including after a directory rename.
+
+## W3-Z integration handoff
+
+- Bind `rules_digest` to gate receipts and cache/replay validation.
+- Declare each configured engine (`ast-grep` or `opengrep`) in `required_tools`
+  and pin versions in `[toolchain]`.
+- Install `ast-grep-cli==0.51.4` in CI and require the live tests to run, not skip.
+- Review existing optional-tool skips for ticketed reasons before enabling the
+  blocking pack on the repository itself.

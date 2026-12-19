@@ -29,7 +29,9 @@ def handle(args: argparse.Namespace, root: Path) -> int:
             report = {"ok": not issues, "violations": issues}
         else:
             reports = [
-                structural.check(root, g, cfg.patch_guard.frozen_paths)
+                structural.check(
+                    root, g, cfg.patch_guard.frozen_paths, cfg.patch_guard.allow_frozen
+                )
                 for g in data
                 if args.name is None or args.name == g["name"]
             ]
@@ -37,6 +39,7 @@ def handle(args: argparse.Namespace, root: Path) -> int:
                 raise ConfigError("unknown structural gate")
             report = {"ok": all(r["ok"] for r in reports), "gates": reports}
     except (
+        RuntimeError,
         ValueError,
         OSError,
         ImportError,
