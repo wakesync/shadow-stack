@@ -1,5 +1,5 @@
 // covered_files: src/shadow_stack/doom_loop.py
-// last_checked_digest: d0bb3c21d511524ee4f0d32ff854d6dc3cdc36eb165dbaff73139db6e09a4b77
+// last_checked_digest: 3fb9bfb2440edeff5cf6eeb10143a455f07363dfc37771cf56328a73d13abff1
 //
 // Formal model of the anti-doom-loop circuit breakers in DoomLoopGuard.record_attempt
 // and of cross-family reviewer rotation in select_next_reviewer_family.
@@ -89,16 +89,15 @@ module doom_loop {
     h.indices().fold(-1, (acc, i) => if (h[i] == f and i > acc) i else acc)
 
   // Reviewer pool: every configured family except the author. When that leaves
-  // nothing (single-family setups) the full list is used as a fallback.
+  // nothing, no independent reviewer is available.
   pure def reviewerPool(fams: List[str], author: str): List[str] = {
-    val cands = fams.select(f => f != author)
-    if (cands.length() == 0) fams else cands
+    fams.select(f => f != author)
   }
 
   // Least recently used member of the pool; never-used members win in config order.
   pure def pickReviewer(fams: List[str], author: str, h: List[str]): str = {
     val pool = reviewerPool(fams, author)
-    pool.foldl(pool[0], (best, f) => if (lastIndexOf(h, f) < lastIndexOf(h, best)) f else best)
+    if (pool.length() == 0) NO_FAMILY else pool.foldl(pool[0], (best, f) => if (lastIndexOf(h, f) < lastIndexOf(h, best)) f else best)
   }
 
   pure def effectiveReviewer(h: List[str]): str =
@@ -322,7 +321,8 @@ module doom_loop {
     val poolSet = pool.indices().map(i => pool[i])
     val familySet = families.indices().map(i => families[i])
     and {
-      poolSet.contains(lastRecommended),
+      (familySet.exclude(Set(lastAuthor)).size() == 0) == (lastRecommended == NO_FAMILY),
+      poolSet.size() > 0 implies poolSet.contains(lastRecommended),
       familySet.exclude(Set(lastAuthor)).size() > 0 implies lastRecommended != lastAuthor,
       poolSet.exclude(Set(lastEffReviewer)).size() > 0 implies lastRecommended != lastEffReviewer,
     }
