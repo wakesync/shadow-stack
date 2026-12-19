@@ -42,7 +42,10 @@ reports and removes them before passing rules to Opengrep. Only normalized
 rules are staged in an isolated directory. Native grammar references require
 explicit `trusted_grammars = true`; a controlled `sgconfig.yml` in the temporary
 working directory prevents project and ancestor discovery. The ast-grep
-scan includes hidden and ignored files. Opengrep runs with `--disable-nosem`.
+scan includes hidden and ignored files except `.git` and `.venv`. Preflight
+rejects links (including directory links), and rejects binary, non-UTF-8 or
+larger-than-2-MiB sources for enabled starter languages. This conservative
+limit avoids silent engine omissions. Opengrep runs with `--disable-nosem`.
 The SHA-256 digest covers sorted relative filenames and bytes, each prefixed
 by its eight-byte big-endian length.
 
@@ -54,11 +57,13 @@ for clean production targets as above. Info or ratchet findings only increment
 for example the Python echo rule checks an adjacent return-value assignment,
 and aliases such as `skip = pytest.mark.skip` are not resolved. Use a literal
 reason or test title with a ticket like `QA-123`; UTF, SHA, ISO and RFC numbers
-are not tickets. `ast-grep-ignore` can still suppress a blocking engine hit.
-The pack records the directive as info, using a separate AST comment query
-because inline ignores can suppress their own scan finding. These counts
-need a ratchet policy to prevent increases. The architecture check includes
-`.pyi` files and reports missing layers, including after a directory rename.
+are not tickets. Conditions do not count and focused tests always fail.
+Each language has a blocking scanner-directive rule for `ast-grep-ignore`
+and `nosemgrep`. A separate comment AST query includes JS-family HTML
+comments and Rust doc comments, since directives can hide their own scan
+finding. Other lint and type suppressions, Rust allow/expect and unsafe
+remain informational. Architecture checks cover `.py` and `.pyi` only,
+not native `*.so` or `*.pyd` modules.
 
 ## W3-Z integration handoff
 

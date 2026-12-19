@@ -26,12 +26,19 @@ def write(root: Path, data: s.Table) -> None:
 
 @pytest.mark.parametrize("engine", ["ast-grep", "opengrep"])
 def test_recorded(tmp_path: Path, engine: str) -> None:
-    hit = {"ruleId": "echo", "text": "expect(true).toBe(true)"}
+    hit = {
+        "file": "x.js",
+        "range": {"byteOffset": {"start": 0}},
+        "ruleId": "echo",
+        "text": "expect(true).toBe(true)",
+    }
     output = json.dumps(hit)
     rule: s.Table = RULE.copy()
     if engine == "opengrep":
         rule = {"rules": [RULE]}
-        output = json.dumps({"results": [{"check_id": "echo", "extra": {"lines": hit["text"]}}]})
+        output = json.dumps(
+            {"results": [{"path": "x.js", "check_id": "echo", "extra": {"lines": hit["text"]}}]}
+        )
     write(tmp_path, rule)
     with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, output, "")):
         report = s.check(tmp_path, GATE | {"engine": engine}, FROZEN)
@@ -83,7 +90,7 @@ PACK = GATE | {"rules": "rules/anti-cheat"}
 def test_digest() -> None:
     gate = s.validate(PACK, ROOT, FROZEN)
     digest, rules = s.ruleset(ROOT, gate, FROZEN)
-    assert len(rules) == 21 and len(digest) == 64 and digest == s.ruleset(ROOT, gate, FROZEN)[0]
+    assert len(rules) == 26 and len(digest) == 64 and digest == s.ruleset(ROOT, gate, FROZEN)[0]
 
 
 @pytest.mark.skipif(shutil.which("ast-grep") is None, reason="optional ast-grep executable")
@@ -108,8 +115,9 @@ def test_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         shutil.copyfile(fixtures / f"bad.{ext}.txt", repo / f"bad.{ext}")
     report = s.check(repo, GATE, FROZEN)
     assert not report["unmatched"]
-    assert len(report["violations"]) == 63
-    assert list(report["suppressions"].values()) == [6] * 5
+    check_rule_matrix(tmp_path / "matrix")
+    assert len(report["violations"]) == 78
+    assert list(report["suppressions"].values()) == [3] * 5
     for language in ["javascript", "typescript", "tsx"]:
         assert report["matches"][language + "-unticketed-skip"] == 10
         assert report["matches"][language + "-empty-test"] == 2
@@ -181,6 +189,15 @@ def test_active_config(
     assert main(args) == 1
     assert "allow_frozen" in json.loads(capsys.readouterr().out)["error"]
     config.write_text(body)
+    for row in [
+        {"ruleId": "echo", "file": "x.py"},
+        {"ruleId": "echo", "range": {"byteOffset": {"start": 0}}},
+    ]:
+        with patch(
+            "subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps(row), "")
+        ):
+            assert main(args) == 1
+        assert "invalid engine" in json.loads(capsys.readouterr().out)["error"]
     monkeypatch.setenv("PATH", "")
     assert main(args) == 1
     report = json.loads(capsys.readouterr().out)
@@ -207,3 +224,54 @@ def test_engine_crash(tmp_path: Path) -> None:
         pytest.raises(ConfigError, match="crashed"),
     ):
         s.check(tmp_path, GATE, FROZEN)
+
+
+@pytest.mark.parametrize("case", ["cookie", "byte", "utf16", "size", "file", "directory", "loop"])
+def test_preflight(tmp_path: Path, case: str) -> None:
+    write(tmp_path, RULE | {"language": "Python"})
+    folder = tmp_path / "t"
+    folder.mkdir()
+    path = folder / "test_link.py"
+    if case in ("file", "directory", "loop"):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "cheat.py").write_text("assert True")
+        if case == "file":
+            path.symlink_to(outside / "cheat.py")
+        else:
+            (folder / "sub").symlink_to(outside if case == "directory" else "sub")
+    else:
+        path.write_bytes(
+            {
+                "cookie": b"# coding: latin-1\n# \xe9",
+                "byte": b"\xe9",
+                "utf16": "assert True".encode("utf-16"),
+                "size": b" " * (2**21 + 1),
+            }[case]
+        )
+    with pytest.raises(ConfigError, match=r"symlink|UTF-8|MiB"):
+        s.check(tmp_path, GATE | {"paths": ["t"]}, FROZEN)
+
+
+def check_rule_matrix(tmp_path: Path) -> None:
+    shutil.copytree(ROOT / "rules/anti-cheat", tmp_path / "rules")
+    cases = json.loads((ROOT / "tests/fixtures/structural/matrix.json").read_text())
+    expected: set[str] = set()
+    for ext in ("py", "js", "ts", "tsx", "rs"):
+        for outcome, examples in cases.get(ext, cases["web"]).items():
+            for i, example in enumerate(examples):
+                name = f"{outcome}{i}.{ext}"
+                if example.startswith("@"):
+                    example += "\ndef test_example(): assert result"
+                (tmp_path / name).write_text(example + "\n")
+                if outcome == "block":
+                    expected.add(name)
+    for excluded in (".git", ".venv"):
+        folder = tmp_path / excluded
+        folder.mkdir()
+        (folder / "ignored.py").write_text("assert True")
+        (folder / "binary.py").write_bytes(bytes([255]))
+    (tmp_path / "text.tsx").write_text("const view = <p>ast-grep-ignore nosemgrep</p>")
+    result = s.check(tmp_path, GATE | {"allow_unmatched": True}, FROZEN)
+    actual = {hit["file"] for hit in result["violations"]}
+    assert not {name: (tmp_path / name).read_text() for name in actual ^ expected}

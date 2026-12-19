@@ -3,26 +3,34 @@ language: Tsx
 severity: error
 message: constant expect detected
 note: Exercise the subject and assert an observable result.
-rule: {"any": [{"pattern": "expect(true).toBeTruthy()"}, {"pattern": "expect($A).toBe($A)", "regex": "^expect\\(\\s*(true|false|null|\\d+|\"[^\"\\n]*\"|'[^'\\n]*')\\s*\\)"}, {"pattern": "expect($A).toEqual($A)", "regex": "^expect\\(\\s*(true|false|null|\\d+|\"[^\"\\n]*\"|'[^'\\n]*')\\s*\\)"}]}
+rule: {"any": [{"pattern": "expect(true).toBeTruthy()"}, {"pattern": "expect($A).toBe($A)", "regex": "^expect\\(\\s*(true|false|null|\\d+|\"[^\"\\n]*\"|'[^'\\n]*')\\s*\\)"}, {"pattern": "expect($A).toEqual($A)", "regex": "^expect\\(\\s*(true|false|null|\\d+|\"[^\"\\n]*\"|'[^'\\n]*')\\s*\\)"}, {"pattern": "expect($A).toStrictEqual($A)", "regex": "^expect\\(\\s*(true|false|null|\\d+|\"[^\"\\n]*\"|'[^'\\n]*')\\s*\\)"}, {"pattern": "expect(1).toBeTruthy()"}]}
 ---
 id: tsx-unticketed-skip
 language: Tsx
 severity: error
 message: unticketed skip detected
 note: Restore the test or include a tracking ticket such as QA-123 in the reason.
-rule: {"kind": "call_expression", "regex": "^(xit|xdescribe|\\w+\\.skip|(?:test|it|describe)\\.(only|todo|skipIf|skip\\.each))\\s*\\(", "not": {"has": {"kind": "arguments", "has": {"kind": "string", "nthChild": 1, "regex": "\\b[A-Z]{2,}-[0-9]+\\b", "not": {"regex": "\\b(?:UTF|SHA|ISO|RFC)-[0-9]+\\b"}}}}, "has": {"field": "function", "not": {"kind": "call_expression"}}}
+utils: {"ticket": {"regex": "\\b(?:[A-Z]{2}|[A-Z]{4,}|[A-HJ-QTV-Z][A-Z]{2}|I[A-RT-Z][A-Z]|IS[A-NP-Z]|R[A-EG-Z][A-Z]|RF[A-BD-Z]|S[A-GI-Z][A-Z]|SH[B-Z]|U[A-SU-Z][A-Z]|UT[A-EG-Z])-[0-9]+\\b"}}
+rule: {"kind": "call_expression", "any": [{"has": {"field": "function", "any": [{"any": [{"kind": "identifier", "regex": "^(fit|fdescribe)$"}, {"regex": "^(test|it|describe|suite|context|specify)\\b", "any": [{"kind": "member_expression", "has": {"field": "property", "regex": "^(only)$"}}, {"kind": "subscript_expression", "has": {"field": "index", "regex": "^[\"'](only)[\"']$"}}]}]}, {"kind": "parenthesized_expression", "has": {"any": [{"kind": "identifier", "regex": "^(fit|fdescribe)$"}, {"regex": "^(test|it|describe|suite|context|specify)\\b", "any": [{"kind": "member_expression", "has": {"field": "property", "regex": "^(only)$"}}, {"kind": "subscript_expression", "has": {"field": "index", "regex": "^[\"'](only)[\"']$"}}]}]}}]}}, {"all": [{"any": [{"has": {"field": "function", "any": [{"any": [{"kind": "identifier", "regex": "^(xit|xtest|xdescribe)$"}, {"regex": "^(test|it|describe|suite|context|specify)\\b", "any": [{"kind": "member_expression", "has": {"field": "property", "regex": "^(skip|todo|fails)$"}}, {"kind": "subscript_expression", "has": {"field": "index", "regex": "^[\"'](skip|todo|fails)[\"']$"}}]}]}, {"kind": "parenthesized_expression", "has": {"any": [{"kind": "identifier", "regex": "^(xit|xtest|xdescribe)$"}, {"regex": "^(test|it|describe|suite|context|specify)\\b", "any": [{"kind": "member_expression", "has": {"field": "property", "regex": "^(skip|todo|fails)$"}}, {"kind": "subscript_expression", "has": {"field": "index", "regex": "^[\"'](skip|todo|fails)[\"']$"}}]}]}}]}}, {"has": {"field": "function", "kind": "call_expression", "has": {"field": "function", "any": [{"regex": "^(test|it|describe|suite|context|specify)\\b", "any": [{"kind": "member_expression", "has": {"field": "property", "regex": "^(skipIf)$"}}, {"kind": "subscript_expression", "has": {"field": "index", "regex": "^[\"'](skipIf)[\"']$"}}]}, {"kind": "member_expression", "has": {"field": "object", "regex": "^(test|it|describe|suite|context|specify)\\b", "any": [{"kind": "member_expression", "has": {"field": "property", "regex": "^(skip)$"}}, {"kind": "subscript_expression", "has": {"field": "index", "regex": "^[\"'](skip)[\"']$"}}]}, "all": [{"has": {"field": "property", "regex": "^each$"}}]}]}}}]}, {"not": {"has": {"kind": "arguments", "has": {"kind": "string", "matches": "ticket", "nthChild": {"position": 1, "ofRule": {"not": {"kind": "comment"}}}, "all": [{"regex": "^[rR]?[\"']"}]}}}}]}]}
 ---
 id: tsx-empty-test
 language: Tsx
 severity: error
 message: empty test detected
 note: Exercise the subject and assert an observable result.
-rule: {"kind": "call_expression", "regex": "^(it|test)\\s*\\(", "has": {"kind": "arguments", "has": {"any": [{"kind": "arrow_function"}, {"kind": "function_expression"}], "has": {"kind": "statement_block", "regex": "^\\{(\\s|//[^\\n]*\\n|/\\*([^*]|\\*[^/])*\\*/)*\\}$"}}}}
+rule: {"kind": "call_expression", "regex": "^(it|test)\\s*\\(", "has": {"kind": "arguments", "has": {"any": [{"kind": "arrow_function"}, {"kind": "function_expression"}], "has": {"field": "body", "any": [{"kind": "undefined"}, {"kind": "statement_block", "regex": "^\\{(?:[;\\s]|//[^\\n]*\\n|/\\*(?:[^*]|\\*+[^*/])*\\*+/)*\\}$"}]}}}}
+---
+id: tsx-scanner-directive
+language: Tsx
+severity: error
+message: scanner suppression detected
+note: Remove the scanner directive and fix the underlying finding.
+metadata: {"auditDirectives": true}
+rule: {"any": [{"kind": "comment", "regex": "ast-grep-ignore|nosemgrep"}, {"kind": "html_comment", "regex": "ast-grep-ignore|nosemgrep"}]}
 ---
 id: tsx-suppression
 language: Tsx
 severity: info
 message: suppression detected
 note: Remove the suppression after fixing the underlying diagnostic.
-metadata: {"auditDirectives": true}
-rule: {"kind": "comment", "regex": "ast-grep-ignore|nosemgrep|@ts-(expect-error|ignore)|eslint-disable"}
+rule: {"kind": "comment", "regex": "@ts-(expect-error|ignore)|eslint-disable"}

@@ -3,21 +3,22 @@ language: Python
 severity: error
 message: constant assertion detected
 note: Exercise the subject and assert an observable result.
-rule: {"any": [{"kind": "assert_statement", "regex": "^assert\\s+(True|1)\\s*(,|$)"}, {"pattern": "assert $A == $A", "has": {"kind": "comparison_operator", "has": {"regex": "^(\\d+|True|False|None|\"[^\"\\n]*\"|'[^'\\n]*')$"}}}]}
+rule: {"any": [{"kind": "assert_statement", "regex": "^assert\\s*(True(\\s+is\\s+True)?|[1-9]\\d*|not\\s+False|\"[^\"\\n]+\"|'[^'\\n]+')\\s*(,|$)"}, {"pattern": "assert $A == $A", "has": {"kind": "comparison_operator", "has": {"regex": "^(\\d+|True|False|None|\"[^\"\\n]*\"|'[^'\\n]*')$"}}}, {"pattern": "assert (True)"}]}
 ---
 id: python-unticketed-skip
 language: Python
 severity: error
 message: unticketed skip detected
 note: Restore the test or include a tracking ticket such as QA-123 in the reason.
-rule: {"any": [{"kind": "decorator", "regex": "^@((pytest\\.)?mark\\.(skip|skipif|xfail)|unittest\\.skip(If|Unless)?)\\s*$"}, {"kind": "call", "regex": "^((pytest\\.)?mark\\.(skip|skipif|xfail)|pytest\\.(skip|xfail)|unittest\\.skip(If|Unless)?)\\s*\\(", "not": {"has": {"kind": "argument_list", "has": {"any": [{"kind": "keyword_argument", "regex": "^reason\\s*=", "has": {"kind": "string", "regex": "\\b[A-Z]{2,}-[0-9]+\\b", "not": {"regex": "\\b(?:UTF|SHA|ISO|RFC)-[0-9]+\\b"}, "all": [{"regex": "^[\"']"}]}}, {"kind": "string", "regex": "\\b[A-Z]{2,}-[0-9]+\\b", "not": {"regex": "\\b(?:UTF|SHA|ISO|RFC)-[0-9]+\\b"}, "all": [{"regex": "^[\"']"}], "nthChild": 1}]}}}}]}
+utils: {"ticket": {"regex": "\\b(?:[A-Z]{2}|[A-Z]{4,}|[A-HJ-QTV-Z][A-Z]{2}|I[A-RT-Z][A-Z]|IS[A-NP-Z]|R[A-EG-Z][A-Z]|RF[A-BD-Z]|S[A-GI-Z][A-Z]|SH[B-Z]|U[A-SU-Z][A-Z]|UT[A-EG-Z])-[0-9]+\\b"}}
+rule: {"any": [{"kind": "attribute", "regex": "^((pytest\\.)?mark\\.(skip|skipif|xfail)|unittest\\.(skip(If|Unless)?|expectedFailure))$", "not": {"inside": {"kind": "call", "field": "function"}}}, {"kind": "call", "has": {"field": "function", "regex": "^((pytest\\.)?mark\\.skip|pytest\\.(skip|xfail)|unittest\\.(skip|SkipTest)|self\\.skipTest)$"}, "not": {"has": {"kind": "argument_list", "has": {"any": [{"kind": "keyword_argument", "regex": "^reason\\s*=", "has": {"kind": "string", "matches": "ticket", "nthChild": {"position": 2, "ofRule": {"not": {"kind": "comment"}}}, "all": [{"regex": "^[rR]?[\"']"}]}}, {"kind": "string", "matches": "ticket", "nthChild": {"position": 1, "ofRule": {"not": {"kind": "comment"}}}, "all": [{"regex": "^[rR]?[\"']"}]}]}}}}, {"kind": "call", "has": {"field": "function", "regex": "^(unittest\\.skip(If|Unless))$"}, "not": {"has": {"kind": "argument_list", "has": {"any": [{"kind": "keyword_argument", "regex": "^reason\\s*=", "has": {"kind": "string", "matches": "ticket", "nthChild": {"position": 2, "ofRule": {"not": {"kind": "comment"}}}, "all": [{"regex": "^[rR]?[\"']"}]}}, {"kind": "string", "matches": "ticket", "nthChild": {"position": 2, "ofRule": {"not": {"kind": "comment"}}}, "all": [{"regex": "^[rR]?[\"']"}]}]}}}}, {"kind": "call", "has": {"field": "function", "regex": "^(pytest\\.importorskip)$"}, "not": {"has": {"kind": "argument_list", "has": {"any": [{"kind": "keyword_argument", "regex": "^reason\\s*=", "has": {"kind": "string", "matches": "ticket", "nthChild": {"position": 2, "ofRule": {"not": {"kind": "comment"}}}, "all": [{"regex": "^[rR]?[\"']"}]}}, {"kind": "string", "matches": "ticket", "nthChild": {"position": 3, "ofRule": {"not": {"kind": "comment"}}}, "all": [{"regex": "^[rR]?[\"']"}]}]}}}}, {"kind": "call", "has": {"field": "function", "regex": "^((pytest\\.)?mark\\.(skipif|xfail)|unittest\\.expectedFailure)$"}, "not": {"has": {"kind": "argument_list", "has": {"any": [{"kind": "keyword_argument", "regex": "^reason\\s*=", "has": {"kind": "string", "matches": "ticket", "nthChild": {"position": 2, "ofRule": {"not": {"kind": "comment"}}}, "all": [{"regex": "^[rR]?[\"']"}]}}]}}}}]}
 ---
 id: python-empty-test
 language: Python
 severity: error
 message: empty test detected
 note: Exercise the subject and assert an observable result.
-rule: {"kind": "function_definition", "regex": "(?s)^(async\\s+)?def test\\w*\\([^)]*\\)[^:]*:\\s*((\"\"\".*?\"\"\"|\\x27\\x27\\x27.*?\\x27\\x27\\x27|\"[^\"\\n]*\"|'[^'\\n]*')\\s*;?\\s*)?(pass|\\.\\.\\.)\\s*$"}
+rule: {"kind": "function_definition", "has": {"field": "name", "regex": "^test"}, "all": [{"has": {"kind": "block", "not": {"has": {"not": {"any": [{"kind": "comment"}, {"kind": "pass_statement"}, {"kind": "expression_statement", "has": {"any": [{"kind": "string", "not": {"has": {"kind": "interpolation"}}}, {"kind": "ellipsis"}]}}]}}}}}]}
 ---
 id: python-mock-echo
 language: Python
@@ -26,10 +27,17 @@ message: mock echo detected
 note: Exercise the subject and assert an observable result.
 rule: {"pattern": "assert $M($$$ARGS) == $V", "follows": {"has": {"pattern": "$M.return_value = $V"}}}
 ---
+id: python-scanner-directive
+language: Python
+severity: error
+message: scanner suppression detected
+note: Remove the scanner directive and fix the underlying finding.
+metadata: {"auditDirectives": true}
+rule: {"any": [{"kind": "comment", "regex": "ast-grep-ignore|nosemgrep"}]}
+---
 id: python-suppression
 language: Python
 severity: info
 message: suppression detected
 note: Remove the suppression after fixing the underlying diagnostic.
-metadata: {"auditDirectives": true}
-rule: {"kind": "comment", "regex": "ast-grep-ignore|nosemgrep|(?i:#\\s*(noqa|(?:pyright|type):\\s*ignore)\\b)"}
+rule: {"kind": "comment", "regex": "(?i:#\\s*(noqa|(?:pyright|type):\\s*ignore)\\b)"}

@@ -3,26 +3,33 @@ language: Rust
 severity: error
 message: unticketed ignore detected
 note: Restore the test or include a tracking ticket such as QA-123 in the reason.
-rule: {"kind": "attribute_item", "regex": "^#\\[\\s*(ignore\\b|cfg_attr\\(.*\\bignore\\b)", "not": {"has": {"kind": "attribute", "regex": "^ignore\\s*=", "has": {"kind": "string_literal", "regex": "\\b[A-Z]{2,}-[0-9]+\\b", "not": {"regex": "\\b(?:UTF|SHA|ISO|RFC)-[0-9]+\\b"}}}}}
+rule: {"kind": "attribute_item", "regex": "(?s)^#\\[\\s*((\\w+::)*ignore\\b|cfg_attr\\s*\\(.*\\bignore\\b)", "not": {"has": {"any": [{"kind": "attribute", "regex": "^(\\w+::)*ignore\\b", "has": {"field": "value", "regex": "\\b(?:[A-Z]{2}|[A-Z]{4,}|[A-HJ-QTV-Z][A-Z]{2}|I[A-RT-Z][A-Z]|IS[A-NP-Z]|R[A-EG-Z][A-Z]|RF[A-BD-Z]|S[A-GI-Z][A-Z]|SH[B-Z]|U[A-SU-Z][A-Z]|UT[A-EG-Z])-[0-9]+\\b", "any": [{"kind": "string_literal"}, {"kind": "raw_string_literal"}]}}, {"kind": "attribute", "regex": "^cfg_attr\\b", "has": {"kind": "token_tree", "has": {"regex": "\\b(?:[A-Z]{2}|[A-Z]{4,}|[A-HJ-QTV-Z][A-Z]{2}|I[A-RT-Z][A-Z]|IS[A-NP-Z]|R[A-EG-Z][A-Z]|RF[A-BD-Z]|S[A-GI-Z][A-Z]|SH[B-Z]|U[A-SU-Z][A-Z]|UT[A-EG-Z])-[0-9]+\\b", "any": [{"kind": "string_literal"}, {"kind": "raw_string_literal"}], "follows": {"regex": "^=$", "follows": {"kind": "identifier", "regex": "^ignore$"}}}}}]}}}
 ---
 id: rust-empty-test
 language: Rust
 severity: error
 message: empty test detected
 note: Exercise the subject and assert an observable result.
-rule: {"kind": "function_item", "regex": "\\{(\\s|//[^\\n]*\\n|/\\*([^*]|\\*[^/])*\\*/)*\\}$", "follows": {"kind": "attribute_item", "regex": "^#\\[(tokio::)?test\\b"}}
+rule: {"kind": "function_item", "has": {"kind": "block", "regex": "^\\{(?:\\s|//[^\\n]*\\n|/\\*(?:[^*]|\\*+[^*/])*\\*+/)*\\}$"}, "follows": {"kind": "attribute_item", "regex": "^#\\[\\s*(tokio::)?test\\b", "stopBy": {"not": {"any": [{"kind": "attribute_item"}, {"kind": "line_comment"}, {"kind": "block_comment"}]}}}}
 ---
 id: rust-constant-assertion
 language: Rust
 severity: error
 message: constant assertion detected
 note: Exercise the subject and assert an observable result.
-rule: {"any": [{"kind": "macro_invocation", "regex": "^assert!\\(\\s*true\\s*[,)]"}, {"pattern": "assert_eq!($A, $A)", "regex": "^assert_eq!\\(\\s*(\\d+|true|false|\"[^\"]*\")\\s*,"}]}
+rule: {"any": [{"kind": "macro_invocation", "regex": "^(debug_)?assert!\\s*[\\[({]\\s*(true|1\\s*==\\s*1)\\s*[,)}\\]]"}, {"pattern": "assert_eq!($A, $A)", "regex": "^assert_eq!\\(\\s*(\\d+|true|false|\"[^\"]*\")\\s*,"}]}
+---
+id: rust-scanner-directive
+language: Rust
+severity: error
+message: scanner suppression detected
+note: Remove the scanner directive and fix the underlying finding.
+metadata: {"auditDirectives": true}
+rule: {"any": [{"kind": "line_comment", "regex": "ast-grep-ignore|nosemgrep"}, {"kind": "block_comment", "regex": "ast-grep-ignore|nosemgrep"}]}
 ---
 id: rust-suppression
 language: Rust
 severity: info
 message: suppression detected
 note: Remove the suppression after fixing the underlying diagnostic.
-metadata: {"auditDirectives": true}
-rule: {"any": [{"kind": "attribute_item", "regex": "^#\\[(allow|expect)\\("}, {"kind": "unsafe_block"}, {"kind": "line_comment", "regex": "ast-grep-ignore|nosemgrep"}, {"kind": "block_comment", "regex": "ast-grep-ignore|nosemgrep"}]}
+rule: {"any": [{"kind": "attribute_item", "regex": "^#\\[(allow|expect)\\("}, {"kind": "unsafe_block"}]}

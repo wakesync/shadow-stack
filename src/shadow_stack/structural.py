@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import tempfile
@@ -188,7 +189,62 @@ NO_IGNORE = [
     arg
     for kind in ("hidden", "dot", "vcs", "parent", "exclude", "global")
     for arg in ("--no-ignore", kind)
+] + [
+    "--globs",
+    "!.git/**",
+    "--globs",
+    "!.venv/**",
+    "--globs",
+    "!**/.git/**",
+    "--globs",
+    "!**/.venv/**",
 ]
+
+EXTENSIONS = {
+    "python": "py pyi pyw",
+    "javascript": "js jsx mjs cjs",
+    "typescript": "ts mts cts",
+    "tsx": "tsx",
+    "rust": "rs",
+}
+
+
+def preflight(paths: list[str], rules: dict[str, Table]) -> None:
+    languages = {
+        str(lang).lower()
+        for rule in rules.values()
+        for lang in rule.get("languages", [rule.get("language")])
+    }
+    extensions = {"." + ext for lang in languages for ext in EXTENSIONS.get(lang, "").split()}
+
+    def inspect(path: Path) -> None:
+        if path.is_symlink():
+            raise ConfigError(f"symlink in scan: {path}")
+        if path.suffix.lower() not in extensions:
+            return
+        if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+            raise ConfigError(f"expected regular source at most 2 MiB: {path}")
+        try:
+            if "\0" in path.read_bytes().decode("utf-8"):
+                raise ConfigError(f"binary source: {path}")
+        except UnicodeDecodeError as exc:
+            raise ConfigError(f"expected UTF-8: {path}") from exc
+
+    def failed(error: OSError) -> None:
+        raise error
+
+    for name in paths:
+        base = Path(name)
+        if not base.is_dir():
+            inspect(base)
+            continue
+        for folder, dirs, files in os.walk(base, onerror=failed, followlinks=False):
+            for child in dirs:
+                if (Path(folder) / child).is_symlink():
+                    raise ConfigError(f"symlink in scan: {folder}/{child}")
+            dirs[:] = [d for d in dirs if d not in {".git", ".venv"}]
+            for child in files:
+                inspect(Path(folder) / child)
 
 
 def command(gate: Table, config: Path, paths: list[str]) -> list[str]:
@@ -217,7 +273,24 @@ def parse(engine: str, output: str) -> list[Table]:
         rows = [json.loads(line) for line in output.splitlines() if line.strip()]
     if not isinstance(rows, list):
         raise ConfigError("invalid scan results")
-    return cast(list[Table], rows)
+    hits = cast(list[Table], rows)
+    for hit in hits:
+        if type(hit) is not dict:
+            raise ConfigError("invalid engine row")
+        if engine == "ast-grep":
+            try:
+                offset = hit["range"]["byteOffset"]["start"]
+            except (KeyError, TypeError) as exc:
+                raise ConfigError("invalid engine range") from exc
+            if (
+                not text(hit.get("file"))
+                or type(offset) is not int
+                or not isinstance(hit.get("text"), str)
+            ):
+                raise ConfigError("invalid engine location or text")
+        elif not text(hit.get("path")):
+            raise ConfigError("invalid engine path")
+    return hits
 
 
 def audit_directives(
@@ -234,6 +307,8 @@ def audit_directives(
         seen = {location(row) for row in rows if row.get("ruleId") == key}
         language = rule["language"]
         kind = "line_comment, block_comment" if language == "Rust" else "comment"
+        if language.lower() in ("javascript", "typescript", "tsx"):
+            kind = "comment, html_comment"
         result = subprocess.run(
             ["ast-grep", "run", "-l", language, "-k", kind, "--json=stream", *NO_IGNORE, *paths],
             cwd=cwd,
@@ -256,6 +331,7 @@ def execute(root: Path, gate: Table, rules: dict[str, Table]) -> list[Table]:
     paths = [str(local(root, p)) for p in gate["paths"]]
     if not all(Path(p).exists() for p in paths):
         raise ConfigError("missing scan path")
+    preflight(paths, rules)
     with tempfile.TemporaryDirectory() as cwd:
         config = Path(cwd) / "rules.yml"
         if gate["engine"] == "ast-grep":
