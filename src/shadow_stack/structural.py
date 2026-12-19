@@ -1,0 +1,258 @@
+"""Frozen structural rules and engine-independent hit accounting."""
+
+import hashlib
+import json
+import math
+import re
+import subprocess
+import tempfile
+import tomllib
+from pathlib import Path
+from textwrap import dedent
+from typing import Any, cast
+
+from shadow_stack.arch import Table, local
+from shadow_stack.config import ConfigError
+from shadow_stack.patch_guard import path_matches_any
+
+DEFAULTS: Table = {
+    "paths": ["."],
+    "allow_unmatched": False,
+    "trusted_grammars": False,
+    "timeout_seconds": 120.0,
+}
+
+
+def text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate(data: Table, root: Path, frozen: tuple[str, ...]) -> Table:
+    gate = DEFAULTS | data
+    timeout = gate["timeout_seconds"]
+    if (
+        data.keys() - DEFAULTS.keys() - {"name", "engine", "rules"}
+        or not text(data.get("name"))
+        or gate.get("engine") not in ("ast-grep", "opengrep")
+        or not text(data.get("rules"))
+        or not isinstance(gate["paths"], list)
+        or not gate["paths"]
+        or any(type(gate[k]) is not bool for k in ("trusted_grammars", "allow_unmatched"))
+        or type(timeout) not in (float, int)
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ConfigError("invalid structural gate")
+    for p in cast(list[str], gate["paths"]):
+        local(root, p)
+    folder = local(root, gate["rules"]).relative_to(root.resolve()).as_posix()
+    if not path_matches_any(folder, frozen) and not path_matches_any(folder + "/.coverage", frozen):
+        raise ConfigError("structural rules must be in patch_guard.frozen_paths")
+    return gate
+
+
+def settings(raw: list[Table], root: Path) -> list[Table]:
+    # Section callbacks only receive their own table. Recheck the effective guard at execution.
+    config = root / "shadow-stack.toml"
+    frozen = (
+        tuple(tomllib.loads(config.read_text()).get("patch_guard", {}).get("frozen_paths", []))
+        if config.exists()
+        else ()
+    )
+    gates = [validate(g, root, frozen) for g in raw]
+    if not gates or len({g["name"] for g in gates}) != len(gates):
+        raise ConfigError("expected unique structural names")
+    return gates
+
+
+def unique(pairs: list[tuple[str, Any]]) -> Table:
+    if len(dict(pairs)) != len(pairs):
+        raise ConfigError("duplicate rule key")
+    return dict(pairs)
+
+
+def document(source: str) -> Table:
+    # YAML 1.2 JSON profile plus simple indented mappings. Only re-serialized
+    # values go to engines: unsupported forms cannot hide extra directives.
+    if source.lstrip().startswith("{"):
+        return json.loads(source, object_pairs_hook=unique)
+    if source.strip().startswith("rules:\n"):
+        items = dedent(source.strip().split("\n", 1)[1])
+        if not items.startswith("- "):
+            raise ConfigError("expected rule list")
+        return {
+            "rules": [
+                document(dedent("  " + item)) for item in re.split(r"^- ", items, flags=re.M)[1:]
+            ]
+        }
+    result: Table = {}
+    stack: list[tuple[int, Table]] = [(0, result)]
+    for line in source.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = re.fullmatch(r"( *)([\w-]+):(?: +(.*))?", line.rstrip())
+        if not m:
+            raise ConfigError("unsupported YAML; use JSON-compatible YAML")
+        indent, key, value = m.groups()
+        while len(indent) < stack[-1][0]:
+            stack.pop()
+        depth, parent = stack[-1]
+        if depth != len(indent) or key in parent:
+            raise ConfigError("invalid YAML mapping")
+        if not value:
+            parent[key] = {}
+            stack.append((depth + 2, parent[key]))
+        elif value[0] in '[{"':
+            parent[key] = json.loads(value, object_pairs_hook=unique)
+        elif value.startswith("'") and value.endswith("'"):
+            parent[key] = value[1:-1].replace("''", "'")
+        elif (
+            value[0] in "'!&*|>" or value in ("null", "~", "true", "false") or value.startswith("#")
+        ):
+            raise ConfigError("unsupported YAML scalar")
+        else:
+            parent[key] = value
+    return result
+
+
+def guard(source: str, trusted: bool) -> None:
+    if not trusted and re.search(r"customLanguages|libraryPath|\.(so|dll|dylib)\b", source, re.I):
+        raise ConfigError("native grammar requires trusted_grammars")
+
+
+def ruleset(root: Path, gate: Table, frozen: tuple[str, ...]) -> tuple[str, dict[str, Table]]:
+    root = root.resolve()
+    folder = local(root, gate["rules"])
+    if not folder.is_dir():
+        raise ConfigError("missing rules directory")
+    digest = hashlib.sha256()
+    rules: dict[str, Table] = {}
+    trusted = gate["trusted_grammars"]
+    for ext in ("yaml", "yml"):
+        config = root / f"sgconfig.{ext}"
+        if config.exists():
+            guard(config.read_text(), trusted)
+    for file in sorted(folder.rglob("*")):
+        if file.is_symlink():
+            raise ConfigError("linked rule")
+        if file.is_dir():
+            continue
+        if not path_matches_any(file.relative_to(root).as_posix(), frozen):
+            raise ConfigError("unfrozen rule file")
+        body = file.read_bytes()
+        for part in (file.relative_to(folder).as_posix().encode(), body):
+            digest.update(len(part).to_bytes(8, "big") + part)
+        guard(file.name, trusted)
+        if file.suffix not in (".yaml", ".yml"):
+            continue
+        source = body.decode()
+        guard(source, trusted)
+        if file.stem == "sgconfig":
+            continue
+        for chunk in re.split(r"^---[ \t]*$", source, flags=re.M):
+            if not chunk.strip():
+                continue
+            doc = document(chunk)
+            guard(json.dumps(doc), trusted)
+            entries: list[Table] = doc.get("rules", []) if gate["engine"] == "opengrep" else [doc]
+            if type(entries) is not list or not entries:
+                raise ConfigError("empty rules")
+            for entry in entries:
+                if (
+                    type(entry) is not dict
+                    or not all(text(entry.get(k)) for k in ("id", "message", "note"))
+                    or entry["id"] in rules
+                ):
+                    raise ConfigError("rules require unique id, message and note")
+                rules[entry["id"]] = entry
+    if not rules:
+        raise ConfigError("no rules")
+    return digest.hexdigest(), rules
+
+
+def command(gate: Table, config: Path, paths: list[str]) -> list[str]:
+    if gate["engine"] == "ast-grep":
+        return ["ast-grep", "scan", "--json=stream", "--rule", str(config), *paths]
+    return ["opengrep", "--json", "--no-rewrite-rule-ids", "--config", str(config), *paths]
+
+
+def parse(engine: str, output: str) -> list[Table]:
+    if engine == "opengrep":
+        payload: Table = json.loads(output)
+        if payload.get("errors"):
+            raise ConfigError("opengrep scan errors")
+        rows = payload.get("results")
+    elif output.lstrip().startswith("["):
+        rows = json.loads(output)
+    else:
+        rows = [json.loads(line) for line in output.splitlines() if line.strip()]
+    if not isinstance(rows, list):
+        raise ConfigError("invalid scan results")
+    return cast(list[Table], rows)
+
+
+def execute(root: Path, gate: Table, rules: dict[str, Table]) -> list[Table]:
+    paths = [str(local(root, p)) for p in gate["paths"]]
+    if not all(Path(p).exists() for p in paths):
+        raise ConfigError("missing scan path")
+    with tempfile.TemporaryDirectory() as cwd:
+        config = Path(cwd) / "rules.yml"
+        if gate["engine"] == "ast-grep":
+            source = "\n---\n".join(map(json.dumps, rules.values()))
+        else:
+            entries: list[Table] = []
+            for rule in rules.values():
+                item = rule.copy()
+                item.pop("note")
+                entries.append(item)
+            source = json.dumps({"rules": entries})
+        config.write_text(source)
+        proc = subprocess.run(
+            command(gate, config, paths),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=gate["timeout_seconds"],
+            check=False,
+        )
+        rows = parse(gate["engine"], proc.stdout)
+        for row in rows:
+            for field in ("file", "path"):
+                if field in row and Path(row[field]).is_absolute():
+                    row[field] = Path(row[field]).relative_to(root.resolve()).as_posix()
+        if proc.returncode != 0 and not (proc.returncode == 1 and rows):
+            raise ConfigError(f"{gate['engine']} failed: {proc.stderr.strip()}")
+        return rows
+
+
+def check(root: Path, data: Table, frozen: tuple[str, ...]) -> Table:
+    gate = validate(data, root, frozen)
+    digest, rules = ruleset(root, gate, frozen)
+    counts = dict.fromkeys(rules, 0)
+    violations: list[Table] = []
+    suppressions: dict[str, int] = {}
+    for hit in execute(root, gate, rules):
+        if type(hit) is not dict:
+            raise ConfigError("invalid hit")
+        key = hit.get("ruleId" if gate["engine"] == "ast-grep" else "check_id")
+        if not isinstance(key, str) or key not in rules:
+            raise ConfigError("unknown rule hit")
+        rule = rules[key]
+        counts[key] += 1
+        if (
+            str(rule.get("severity")).lower() == "info"
+            or rule.get("metadata", {}).get("kind") == "ratchet"
+        ):
+            suppressions[key] = counts[key]
+        else:
+            violations.append(hit | {"message": rule["message"], "note": rule["note"]})
+    unmatched = sorted(k for k, v in counts.items() if not v)
+    return {
+        "name": gate["name"],
+        "rules_digest": digest,
+        "matches": counts,
+        "unmatched": unmatched,
+        "violations": violations,
+        "suppressions": suppressions,
+        "ok": not violations and (not unmatched or gate["allow_unmatched"]),
+    }

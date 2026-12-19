@@ -1,0 +1,27 @@
+id: javascript-constant-expect
+language: JavaScript
+severity: error
+message: Constant expect detected
+note: Exercise the subject and assert an observable result.
+rule: {"pattern": "expect(true).toBe(true)"}
+---
+id: javascript-unticketed-skip
+language: JavaScript
+severity: error
+message: Unticketed skip detected
+note: Restore the test or include a tracking ticket such as QA-123 in the reason.
+rule: {"kind": "call_expression", "regex": "^(xit|\\w+\\.skip)\\s*\\(", "not": {"regex": "[A-Z]+-[0-9]+"}}
+---
+id: javascript-empty-test
+language: JavaScript
+severity: error
+message: Empty test detected
+note: Exercise the subject and assert an observable result.
+rule: {"kind": "call_expression", "regex": "^(it|test)\\s*\\([^,]+,\\s*(async\\s*)?(function\\s*\\(\\)|\\(\\)\\s*=>)\\s*\\{\\s*\\}\\s*\\)$"}
+---
+id: javascript-suppression
+language: JavaScript
+severity: info
+message: Suppression detected
+note: Remove the suppression after fixing the underlying diagnostic.
+rule: {"kind": "comment", "regex": "@ts-ignore"}

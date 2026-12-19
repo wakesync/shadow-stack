@@ -1,0 +1,34 @@
+id: python-constant-assertion
+language: Python
+severity: error
+message: Constant assertion detected
+note: Exercise the subject and assert an observable result.
+rule: {"pattern": "assert True"}
+---
+id: python-unticketed-skip
+language: Python
+severity: error
+message: Unticketed skip detected
+note: Restore the test or include a tracking ticket such as QA-123 in the reason.
+rule: {"kind": "decorator", "regex": "^@pytest\\.mark\\.skip\\b", "not": {"regex": "[A-Z]+-[0-9]+"}}
+---
+id: python-empty-test
+language: Python
+severity: error
+message: Empty test detected
+note: Exercise the subject and assert an observable result.
+rule: {"kind": "function_definition", "regex": "^(async\\s+)?def test\\w*\\([^)]*\\)[^:]*:\\s*(pass|\\.\\.\\.)\\s*$"}
+---
+id: python-mock-echo
+language: Python
+severity: error
+message: Mock echo detected
+note: Assert the consumer behavior instead of calling the configured mock.
+rule: {"pattern": "assert $M($$$ARGS) == $V", "follows": {"has": {"pattern": "$M.return_value = $V"}}}
+---
+id: python-suppression
+language: Python
+severity: info
+message: Suppression detected
+note: Remove the suppression after fixing the underlying diagnostic.
+rule: {"kind": "comment", "regex": "#\\s*type:\\s*ignore\\b"}

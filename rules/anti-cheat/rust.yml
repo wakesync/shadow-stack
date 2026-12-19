@@ -1,0 +1,20 @@
+id: rust-unticketed-ignore
+language: Rust
+severity: error
+message: Unticketed ignore detected
+note: Restore the test or include a tracking ticket such as QA-123 in the reason.
+rule: {"kind": "attribute_item", "regex": "^#\\[ignore\\b", "not": {"regex": "[A-Z]+-[0-9]+"}}
+---
+id: rust-empty-test
+language: Rust
+severity: error
+message: Empty test detected
+note: Exercise the subject and assert an observable result.
+rule: {"kind": "function_item", "regex": "\\{\\s*\\}$", "follows": {"kind": "attribute_item", "regex": "^#\\[test\\]"}}
+---
+id: rust-suppression
+language: Rust
+severity: info
+message: Suppression detected
+note: Remove the suppression after fixing the underlying diagnostic.
+rule: {"kind": "attribute_item", "regex": "^#\\[allow\\("}
