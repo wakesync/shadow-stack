@@ -1,5 +1,5 @@
 // covered_files: src/shadow_stack/cache.py
-// last_checked_digest: 7d6116863393a0825271c3d4013b8a28ef34477dc1ddbfd1ec0ef5f87b675d0f
+// last_checked_digest: 2240a582ffd2d3e51a517b8002b3cbe515fd12daf5729515f4cf8a7b39dd4d35
 //
 // Formal model of the content-addressed step cache: StepCache.put / StepCache.get
 // (head table plus append-only ledger) keyed by fingerprint over a
