@@ -347,38 +347,38 @@ def test_review_cli_pinning_gate_receipt_replay_and_head_check(
     assert main([*args, "verify", "slice", "--head", head]) == 0
 
 
-def test_review_cli_v1_gate_receipt_accepted(tmp_path: Path) -> None:
-    base, head = _init_repo(tmp_path)
+def test_review_cli_v1_rejected_and_runner_v2_accepted(tmp_path: Path) -> None:
+    _, base = _init_repo(tmp_path)
     (tmp_path / "shadow-stack.toml").write_text(
         '[gates.test]\ncommands=[["true"]]\n', encoding="utf-8"
     )
+    (tmp_path / ".gitignore").write_text(".runs/\n.flows/\n", encoding="utf-8")
+    git(tmp_path, "add", "shadow-stack.toml", ".gitignore")
+    git(tmp_path, "commit", "-qm", "configure gates")
+    head = git(tmp_path, "rev-parse", "HEAD")
+    assert main(["--root", str(tmp_path), "gate", "all"]) == 0
     args = ["--root", str(tmp_path), "review"]
     assert main([*args, "init", "slice-v1", "--kind", "tooling_or_test", "--head", head]) == 0
-    rpath = tmp_path / "r.json"
+    rpath = tmp_path / ".runs" / "r.json"
     for is_builder, provider in ((True, "google"), (False, "claude"), (False, "codex")):
-        rec = _make_receipt(head, base, provider=provider, model="m1")
+        rec = _make_receipt(
+            head,
+            base,
+            provider=provider,
+            model="m1",
+            files_reviewed=[".gitignore", "shadow-stack.toml"],
+        )
         rec["id"] = provider
         rpath.write_text(json.dumps(rec), encoding="utf-8")
         cmd = [*args, "record", "--id", "slice-v1", "--receipt", str(rpath)]
         if is_builder:
             cmd.insert(cmd.index("--receipt"), "--builder")
         assert main(cmd) == 0
-    gate_path = tmp_path / "gate-v1.json"
+    gate_path = tmp_path / ".runs" / "gate-v1.json"
     gate_path.write_text(json.dumps(_make_gate_receipt_v1(head, passed=True)), encoding="utf-8")
-    assert (
-        main(
-            [
-                *args,
-                "check-spawn",
-                "slice-v1",
-                "CI_GREEN",
-                "--apply",
-                "--gate-receipt",
-                str(gate_path),
-            ]
-        )
-        == 0
-    )
+    check = [*args, "check-spawn", "slice-v1", "CI_GREEN", "--apply", "--gate-receipt"]
+    assert main([*check, str(gate_path)]) == 1
+    assert main([*check, str(tmp_path / ".runs/gates/latest.json")]) == 0
     assert main([*args, "verify", "slice-v1"]) == 0
 
 

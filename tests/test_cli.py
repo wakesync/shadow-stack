@@ -263,6 +263,20 @@ def test_verify_receipt_command_paths(tmp_path: Path, capsys: Capture) -> None:
     capsys.readouterr()
     latest = root / ".runs" / "gates" / "latest.json"
 
+    assert _run(root, "gate", "--verify-receipt", str(latest)) == 1
+    capsys.readouterr()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+    (root / ".gitignore").write_text(".runs/\n.flows/\n", encoding="utf-8")
+    git("init")
+    git("config", "user.name", "test")
+    git("config", "user.email", "test@example.com")
+    git("add", "-A")
+    git("commit", "-m", "init")
+    assert _run(root, "gate", "all") == 0
+    capsys.readouterr()
     assert _run(root, "gate", "--verify-receipt", str(latest)) == 0
     assert "receipt verification PASSED" in capsys.readouterr().out
     assert _run(root, "gate", "good", "--verify-receipt", str(latest)) == 0
@@ -299,8 +313,8 @@ def test_verify_receipt_command_paths(tmp_path: Path, capsys: Capture) -> None:
     tampered.write_text(json.dumps(forged), encoding="utf-8")
     assert _run(root, "gate", "--verify-receipt", str(tampered)) == 1
     forged_out = capsys.readouterr().out
-    assert "  - Mismatched verdict/ok fields for 'good'" in forged_out
-    assert "  - Receipt claims PASSED despite failing/missing gates" in forged_out
+    assert "  - receipt digest mismatch" in forged_out
+    assert "  - nonpassing gate: good" in forged_out
 
 
 def test_hygiene_and_vacuity_commands(tmp_path: Path, capsys: Capture) -> None:

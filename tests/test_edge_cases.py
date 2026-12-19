@@ -619,8 +619,13 @@ allow_cache = false
 """,
     )
     (tmp_path / "src" / "a.txt").write_text("1", encoding="utf-8")
+    _git_repo(tmp_path)
+    (tmp_path / ".gitignore").write_text(".runs/\n.flows/\n", encoding="utf-8")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
     first = run_gates(cfg, None, use_cache=True)
     assert first.verdict == "PASSED"
+    assert verify_receipt(json.loads(first.receipt_path.read_text(encoding="utf-8"))) == (True, [])
     assert first.expected_targets == ("declared", "uncached", "undeclared")
     by_name = {g["gate"]: g for g in first.gates}
     assert by_name["declared"]["commands"][0]["stdout"].split() == ["from-gate-env", "1"]
@@ -634,6 +639,7 @@ allow_cache = false
     assert hits == {"declared": True, "undeclared": False, "uncached": False}
 
     (tmp_path / "src" / "a.txt").write_text("2", encoding="utf-8")
+    _git(tmp_path, "commit", "-m", "update input", "src/a.txt")
     third = run_gates(cfg, ["declared"], use_cache=True)
     assert third.gates[0]["cache_hit"] is False
 
@@ -644,7 +650,8 @@ allow_cache = false
     on_disk: Any = json.loads(third.receipt_path.read_text(encoding="utf-8"))
     assert latest == on_disk
     assert latest["run_id"] == third.run_id and latest["project"] == "edge"
-    assert verify_receipt(latest) == (True, [])
+    assert verify_receipt(latest) == (False, ["targeted run"])
+    assert verify_receipt(latest, required_targets=["declared"]) == (True, [])
     assert not list(receipts_dir.glob("*.tmp"))
 
 

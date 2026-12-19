@@ -118,6 +118,10 @@ depends_on = ["step_a"]
 """,
     )
     cfg = load_config(tmp_path)
+    _git(tmp_path, "init", "-q")
+    (tmp_path / ".gitignore").write_text(".runs/\n.flows/\n", encoding="utf-8")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
     first = run_gates(cfg, ["all"], use_cache=True)
     assert first.ok is True
     assert first.verdict == "PASSED"
@@ -130,6 +134,7 @@ depends_on = ["step_a"]
 
     # Mutating an input invalidates cache digest.
     (tmp_path / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-m", "update input", "src/app.py")
     third = run_gates(cfg, ["all"], use_cache=True)
     assert third.ok is True
     assert all(not g["cache_hit"] for g in third.gates)
