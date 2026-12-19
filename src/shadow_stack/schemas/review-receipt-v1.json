@@ -1,6 +1,16 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
+  "additionalProperties": false,
   "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "receipt_id": {
+      "type": "string",
+      "minLength": 1
+    },
     "head_sha": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
@@ -16,6 +26,21 @@
         "FINAL_MERGE_GATE"
       ]
     },
+    "scope": {
+      "type": "string",
+      "minLength": 1
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1
+    },
+    "fallback": {
+      "type": "boolean"
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "minLength": 1
+    },
     "files_reviewed": {
       "type": "array",
       "items": {
@@ -25,8 +50,10 @@
     },
     "turns": {
       "type": "array",
+      "minItems": 1,
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "model": {
             "type": "string",
@@ -35,14 +62,16 @@
           "provider": {
             "type": "string",
             "minLength": 1
+          },
+          "fallback": {
+            "type": "boolean"
           }
         },
         "required": [
           "model",
           "provider"
         ]
-      },
-      "minItems": 1
+      }
     },
     "requested_model": {
       "type": "string",
@@ -56,6 +85,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "file": {
             "type": "string",
@@ -71,6 +101,13 @@
           },
           "repro": {
             "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1
           }
         },
         "required": [
@@ -89,6 +126,5 @@
     "requested_model",
     "verdict",
     "findings"
-  ],
-  "$schema": "https://json-schema.org/draft/2020-12/schema"
+  ]
 }

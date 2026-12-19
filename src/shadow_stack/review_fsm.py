@@ -37,10 +37,13 @@ class State:
     module: str = ""
     streak: int = 0
     ci: bool = False
+    ci_receipt_digest: str = ""
     followup: str = ""
     reason: str = ""
     parked_at: float = 0
     signal: str = ""
+    alert: bool = False
+    sla_expired: bool = False
 
     def safe(self) -> bool:
         return bool(
@@ -48,8 +51,10 @@ class State:
             and self.author
             and self.author not in self.families
             and len(set(self.families)) >= 2
-            and not (self.p0 or self.p1)
-            and (not self.p2 or self.followup.strip())
+            and self.p0 == 0
+            and self.p1 == 0
+            and (self.p2 == 0 or bool(self.followup.strip()))
+            and self.phase in ("AWAITING_REVIEW", "READY_TO_MERGE")
         )
 
 
@@ -72,54 +77,106 @@ def advance(
     brief: str = "",
     reason: str = "",
     now: float = 0,
+    receipt_digest: str = "",
 ) -> State:
-    if s.budget <= 0 or s.phase in ("MERGED", "ESCALATED", "PARKED_ON_HUMAN"):
+    if s.budget <= 0:
+        raise CircuitOpen(s.phase)
+    if action == "SLA_EXPIRE":
+        if (
+            s.phase == "PARKED_ON_HUMAN"
+            and not s.sla_expired
+            and (now <= 0 or now - s.parked_at >= limits.parked_sla_hours * 3600)
+        ):
+            return replace(
+                s,
+                budget=s.budget - 1,
+                phase="ESCALATED",
+                sla_expired=True,
+                alert=True,
+                signal="ESCALATE_MODEL_TIER",
+            )
+        raise CircuitOpen(action)
+    if s.phase in ("MERGED", "ESCALATED", "PARKED_ON_HUMAN"):
         raise CircuitOpen(s.phase)
     n = replace(s, budget=s.budget - 1, signal="")
     if action == "PARK" and reason.strip():
-        return replace(n, phase="PARKED_ON_HUMAN", reason=reason, parked_at=now)
+        return replace(
+            n,
+            phase="PARKED_ON_HUMAN",
+            reason=reason.strip(),
+            parked_at=now,
+            alert=False,
+            sla_expired=False,
+        )
     if action == "MERGE" and s.safe() and s.phase == "READY_TO_MERGE":
-        return replace(n, phase="MERGED")
+        return replace(n, phase="MERGED", alert=False)
     if action == "BUILDER" and not s.author and family and s.phase == "AWAITING_REVIEW":
-        n = replace(n, author=family)
+        if s.failed_brief and (not brief or brief == s.failed_brief):
+            raise CircuitOpen("change brief")
+        n = replace(n, author=family, failed_brief="")
     elif (
         action == "REVIEW"
         and s.phase == "AWAITING_REVIEW"
-        and s.rounds < limits.max_rounds
+        and bool(s.author)
+        and (s.rounds < limits.max_rounds or bool(s.families))
         and family
         and family != s.author
         and family not in s.families
         and findings is not None
     ):
-        sev = [f["severity"] for f in findings]
-        module = next((str(f["file"]) for f in findings if f["severity"] != "P3"), "")
+        sev = [str(f["severity"]) for f in findings]
+        p0_new = sev.count("P0")
+        p1_new = sev.count("P1")
+        p2_new = sev.count("P2")
+        module = next(
+            (str(f["file"]) for f in findings if f["severity"] in ("P0", "P1", "P2")),
+            "",
+        )
+        if module:
+            new_module = module
+            new_streak = s.streak + 1 if module == s.module else 1
+        else:
+            new_module = s.module
+            new_streak = s.streak
+        new_rounds = s.rounds + (0 if s.families else 1)
+        new_followup = "" if p2_new > 0 else s.followup
         n = replace(
             n,
             families=[*s.families, family],
-            p0=s.p0 + sev.count("P0"),
-            p1=s.p1 + sev.count("P1"),
-            p2=s.p2 + sev.count("P2"),
-            rounds=s.rounds + 1,
-            module=module or s.module,
-            streak=s.streak + 1 if module == s.module else 1 if module else s.streak,
+            p0=s.p0 + p0_new,
+            p1=s.p1 + p1_new,
+            p2=s.p2 + p2_new,
+            rounds=new_rounds,
+            module=new_module,
+            streak=new_streak,
+            followup=new_followup,
         )
-        if n.rounds == limits.escalate_after_round:
-            n = replace(n, signal="ESCALATE_MODEL_TIER")
-        if n.p0 + n.p1 + n.p2:
-            phase = (
-                "FIX_REQUIRED"
-                if can_fix(n, limits)
-                else "REWRITE_REQUIRED"
-                if n.rewrites < limits.max_rewrites
-                else "SPLIT_AND_SIGNOFF"
-            )
-            n = replace(n, phase=phase)
-        if n.rounds >= limits.max_rounds and not n.safe() and len(n.families) < 2:
-            n = replace(n, phase="ESCALATED")
-    elif action == "FOLLOWUP" and reason.strip() and s.p2 and not (s.p0 + s.p1):
-        n = replace(n, followup=reason, phase="AWAITING_REVIEW")
+        unresolved = n.p0 > 0 or n.p1 > 0 or (n.p2 > 0 and not n.followup.strip())
+        if unresolved:
+            if n.rounds >= limits.max_rounds:
+                n = replace(n, phase="ESCALATED", signal="ESCALATE_MODEL_TIER", alert=True)
+            else:
+                phase = (
+                    "FIX_REQUIRED"
+                    if can_fix(n, limits)
+                    else "REWRITE_REQUIRED"
+                    if n.rewrites < limits.max_rewrites
+                    else "SPLIT_AND_SIGNOFF"
+                )
+                sig = "ESCALATE_MODEL_TIER" if n.rounds >= limits.escalate_after_round else ""
+                n = replace(n, phase=phase, signal=sig)
+    elif (
+        action == "FOLLOWUP"
+        and s.phase == "FIX_REQUIRED"
+        and reason.strip()
+        and s.p2 > 0
+        and s.p0 == 0
+        and s.p1 == 0
+        and s.streak < 2
+    ):
+        n = replace(n, followup=reason.strip(), phase="AWAITING_REVIEW")
     elif action == "CI_GREEN":
-        n = replace(n, ci=True)
+        n = replace(n, ci=True, ci_receipt_digest=receipt_digest or s.ci_receipt_digest)
     elif action == "TIMEOUT" and brief and brief != s.failed_brief:
         n = replace(
             n,
@@ -133,18 +190,24 @@ def advance(
         if s.failed_brief and (not brief or brief == s.failed_brief):
             raise CircuitOpen("change brief")
         if action == "SPAWN_FIX" and s.phase == "FIX_REQUIRED" and can_fix(s, limits):
+            if s.rounds >= limits.max_rounds:
+                return replace(n, phase="ESCALATED", signal="ESCALATE_MODEL_TIER", alert=True)
             n = replace(n, fixes=s.fixes + int(not (s.p0 + s.p1)))
         elif (
             action == "REWRITE"
             and s.phase == "REWRITE_REQUIRED"
             and s.rewrites < limits.max_rewrites
         ):
-            n = replace(n, rewrites=s.rewrites + 1)
+            if s.rounds >= limits.max_rounds:
+                return replace(n, phase="ESCALATED", signal="ESCALATE_MODEL_TIER", alert=True)
+            n = replace(n, rewrites=s.rewrites + 1, streak=0, module="")
         elif (
             action == "CI_REBASE"
             and s.phase == "SPLIT_AND_SIGNOFF"
             and s.rebases < limits.max_ci_rebases
         ):
+            if s.rounds >= limits.max_rounds:
+                return replace(n, phase="ESCALATED", signal="ESCALATE_MODEL_TIER", alert=True)
             n = replace(n, rebases=s.rebases + 1)
         else:
             raise CircuitOpen(action)
@@ -154,7 +217,9 @@ def advance(
             author="",
             families=[],
             ci=False,
+            ci_receipt_digest="",
             followup="",
+            failed_brief="",
             p0=0,
             p1=0,
             p2=0,
@@ -162,6 +227,8 @@ def advance(
         )
     else:
         raise CircuitOpen(action)
-    if n.safe() and n.phase not in ("SPLIT_AND_SIGNOFF", "ESCALATED"):
+    if n.phase == "AWAITING_REVIEW" and n.safe():
         n = replace(n, phase="READY_TO_MERGE")
-    return replace(n, phase="ESCALATED") if not n.budget else n
+    if not n.budget and n.phase not in ("MERGED", "PARKED_ON_HUMAN"):
+        return replace(n, phase="ESCALATED", alert=True, signal="ESCALATE_MODEL_TIER")
+    return n
