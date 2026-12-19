@@ -374,3 +374,10 @@ def test_header_ignores_prefixed_keys() -> None:
     header = parse_spec_header(text, reject_duplicates=True)
     assert header and header.covered_patterns == ("a.py",)
     assert header.last_checked_sha is None and header.last_checked_digest is None
+
+
+def test_strict_header_rejects_two_keys_on_one_line() -> None:
+    with pytest.raises(ValueError, match="multiple drift header keys on one line"):
+        parse_spec_header(
+            "// covered_files: a.py last_checked_sha: abcdef1", reject_duplicates=True
+        )

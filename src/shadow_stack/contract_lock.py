@@ -812,7 +812,7 @@ def _extract_quint(source: str) -> Iterator[tuple[str, str, str]]:
 _LEAN_CHAR = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^'\\\n])'")
 _LEAN_STR = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
 _LEAN_FRENCH = re.compile(r"«[^»]*»")
-_LEAN_IDENT = re.compile(r"(?:[^\W\d]|_)[\w\u2080-\u209f\x27]*")
+_LEAN_IDENT = re.compile(r"(?!λ)[^\W\d](?:(?!λ)[\w\u2080-\u209f\x27])*")
 _LEAN_NUM = re.compile(r"[0-9][0-9A-Za-z_]*")
 _LEAN_OP = re.compile(r"\|\|\||<\|>|\|>\.|&&&|\|>|<\||\|\||&&|:=|=>|->|<-|<=|>=|!=|==|::")
 
@@ -954,11 +954,17 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
             j += 2
         return ".".join(parts), j
 
+    def is_field_access(idx: int) -> bool:
+        if idx <= 0:
+            return False
+        prev, cur = toks[idx - 1], toks[idx]
+        return prev.text == "|>." or (prev.text == "." and prev.offset + 1 == cur.offset)
+
     def walk_back_prefix(idx: int) -> int:
         r = idx
         while r > 0:
             prev = toks[r - 1]
-            if prev.text in _LEAN_MODS:
+            if prev.text in _LEAN_MODS and not is_field_access(r - 1):
                 r -= 1
                 continue
             if prev.text == "]" and (r - 1) in close_to_open:
@@ -971,12 +977,6 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
 
     def is_attr_start(idx: int) -> bool:
         return toks[idx].text == "@" and _at(toks, idx + 1) == "["
-
-    def is_field_access(idx: int) -> bool:
-        if idx <= 0:
-            return False
-        prev, cur = toks[idx - 1], toks[idx]
-        return prev.text in {".", "|>."} and prev.offset + len(prev.text) == cur.offset
 
     def declaration_stop(idx: int) -> bool:
         return (not is_field_access(idx) and toks[idx].text in _LEAN_STOPS) or is_attr_start(idx)
@@ -1000,6 +1000,8 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
                 "match",
                 "let",
                 "have",
+                "do",
+                "by",
             } or declaration_stop(k):
                 return False
             if tok.text == "=>":
@@ -1097,9 +1099,9 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
                         j += 1
                         continue
                     break
-                # Delimited expressions were skipped above. Only bare match/fun
+                # Delimited expressions were skipped above. Bare match/with/fun
                 # expressions own subsequent bars at statement depth.
-                if cw == "match" or (cw in {"fun", "λ"} and _at(toks, j + 1) == "|"):
+                if cw in {"match", "with"} or (cw in {"fun", "λ"} and _at(toks, j + 1) == "|"):
                     expression_arms = True
                 if (
                     cw == "where" or (cw == "|" and not expression_arms and equation_arm(j))

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import time
@@ -640,3 +641,56 @@ def test_lean_keyword_field(field: str) -> None:
 def test_lean_proof_field_preserves_scope(prop: str, body: str) -> None:
     src = f"namespace NS\ntheorem a : {prop} := by exact {body}\ntheorem b : True := by trivial\nend NS"
     assert [s[0] for s in contract_lock.extract_statements(src, "lean")] == ["NS.a", "NS.b"]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "before", "after"),
+    [
+        (
+            "theorem t (s : Finset Nat) (x : Int) : |x| = Finset.sum s λi =>",
+            "(i : Int)",
+            "(2 * i : Int)",
+        ),
+        ("theorem t (x : Int) : |x| ≥ 0 ∧ ∀ g : Nat → Nat, g = λn =>", "n", "n + 1"),
+        ("theorem t : |x| = g λ⟨a, b⟩ =>", "a", "b"),
+        ("theorem t : |x| = g λi =>", "f i", "h i"),
+        ("theorem t : |x| = g <| do try pure 1 catch _ =>", "pure 2", "pure 3"),
+        ("theorem t : |x| = g <| by conv =>", "simp", "simp_all"),
+        ("theorem t : |x| = g <| by case _ =>", "trivial", "exact h"),
+        ("theorem t : x = by cases b with | true => exact 1 | false =>", "exact 2", "exact 3"),
+        ("theorem t : x |>. end =", "1", "2"),
+    ],
+)
+def test_lean_type_tail_locked(prefix: str, before: str, after: str) -> None:
+    hashes: set[bytes] = set()
+    for tail in (before, after):
+        signature = f"{prefix} {tail}"
+        statement = contract_lock.extract_statements(signature + " := by sorry", "lean")[0][2]
+        assert statement.replace(" ", "") == signature.replace(" ", "")
+        hashes.add(hashlib.sha256(statement.encode()).digest())
+    assert len(hashes) == 2
+
+
+@pytest.mark.parametrize(
+    ("signature", "rhs"),
+    [
+        ("theorem t (x : Int) : |x| ≥ 0", "by simp"),
+        ("theorem t (x : Int) : |x| ≥ 0", "do pure 0"),
+        ("theorem t (x : Foo) : bar = { x with a := 1 }", "0"),
+    ],
+)
+def test_lean_real_equation_boundary(signature: str, rhs: str) -> None:
+    statement = contract_lock.extract_statements(f"{signature}\n| 0 => {rhs}", "lean")[0][2]
+    assert statement.replace(" ", "") == signature.replace(" ", "")
+
+
+@pytest.mark.parametrize(
+    ("projection", "modifier"), [("s.unsafe", "unsafe"), ("x |>.private", "private")]
+)
+def test_lean_projection_not_modifier(projection: str, modifier: str) -> None:
+    src = f"theorem a : True := by exact {projection}\ntheorem b : P := by exact h"
+    modified = (
+        f"theorem a : True := by exact trivial\n{modifier} theorem b : P := by exact unsafeCast h"
+    )
+    assert contract_lock.extract_statements(src, "lean")[1][2] == "theorem b : P"
+    assert contract_lock.extract_statements(modified, "lean")[1][2] == f"{modifier} theorem b : P"

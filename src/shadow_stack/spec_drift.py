@@ -72,7 +72,10 @@ def parse_spec_header(text: str, *, reject_duplicates: bool = False) -> SpecHead
         if block_end and block_end in line:
             line = line.rstrip().removesuffix(block_end)
             block_end = None
-        for key in re.findall(r"\b(covered_files|last_checked_sha|last_checked_digest)\s*:", line):
+        keys = re.findall(r"\b(covered_files|last_checked_sha|last_checked_digest)\s*:", line)
+        if reject_duplicates and len(keys) > 1:
+            raise ValueError("multiple drift header keys on one line")
+        for key in keys:
             if reject_duplicates and key in seen:
                 raise ValueError(f"duplicate drift header key: {key}")
             seen.add(key)
