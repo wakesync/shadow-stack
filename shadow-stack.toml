@@ -143,7 +143,7 @@ timeout_seconds = 120
 [gates.test]
 required_tools = ["pytest"]
 commands = [["uv", "run", "--locked", "pytest"]]
-inputs = ["src/**/*", "tests/**/*", "specs/**/*", "waves.toml", "verify/contracts.lock", "shadow-stack.toml", "pyproject.toml", "uv.lock", "examples/**/*", ".github/workflows/**", "uv.toml"]
+inputs = ["src/**/*", "tests/**/*", "specs/**/*", "waves.toml", "verify/contracts.lock", "shadow-stack.toml", "pyproject.toml", "uv.lock", "examples/**/*", ".github/workflows/**/*", "uv.toml"]
 depends_on = ["hygiene", "vacuity", "drift"]
 timeout_seconds = 300
 
