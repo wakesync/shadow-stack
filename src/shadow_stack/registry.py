@@ -15,8 +15,9 @@ from typing import Any
 @dataclass(frozen=True)
 class SectionSpec:
     name: str
-    parser: Callable[[dict[str, Any], Path], Any]
+    parser: Callable[[Any, Path], Any]
     default_factory: Callable[[], Any]
+    is_array: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,10 @@ CORE_COMMANDS: frozenset[str] = frozenset(
         "plan",
     )
 )
+ALLOWED_CORE_HOOKS: frozenset[str] = frozenset(
+    {"drift.pr_range", "drift.remap", "plan.explain_cache"}
+)
+CORE_HOOKS: dict[str, Callable[..., int]] = {}
 _DISCOVERED: bool = False
 _DISCOVERING: bool = False
 
@@ -64,6 +69,7 @@ def discover_extensions() -> None:
     global _DISCOVERED, _DISCOVERING
     if _DISCOVERED or _DISCOVERING:
         return
+    hooks = CORE_HOOKS.copy()
     sections, commands, packs = SECTIONS.copy(), COMMANDS.copy(), PROPERTY_PACKS.copy()
     _DISCOVERING = True  # pyright: ignore[reportConstantRedefinition]
     name = "shadow_stack.extensions"
@@ -86,8 +92,9 @@ def discover_extensions() -> None:
             name = ep.name
             plugin = ep.load()
             register = plugin if callable(plugin) else getattr(plugin, "register", None)
-            if callable(register):
-                register()
+            if not callable(register):
+                raise TypeError("entry point must be callable or define callable register()")
+            register()
         _DISCOVERED = True  # pyright: ignore[reportConstantRedefinition]
     except BaseException as exc:
         SECTIONS.clear()
@@ -96,9 +103,13 @@ def discover_extensions() -> None:
         COMMANDS.update(commands)
         PROPERTY_PACKS.clear()
         PROPERTY_PACKS.update(packs)
+        CORE_HOOKS.clear()
+        CORE_HOOKS.update(hooks)
         if isinstance(exc, Exception):
             from shadow_stack.config import ConfigError
 
+            if isinstance(exc, ConfigError):
+                raise
             raise ConfigError(f"extension {name} failed to load: {exc}") from exc
         raise
     finally:
@@ -114,6 +125,17 @@ def _register[T](entries: dict[str, T], name: str, spec: T) -> None:
     if not re.fullmatch(r"[a-z][a-z0-9_-]*", name) or name in entries:
         raise ValueError(f"Invalid or duplicate registration: {name!r}")
     entries[name] = spec
+
+
+def register_hook(name: str, fn: Callable[..., int]) -> None:
+    if name not in ALLOWED_CORE_HOOKS or not callable(fn) or name in CORE_HOOKS:
+        raise ValueError(f"Invalid or duplicate core hook: {name!r}")
+    CORE_HOOKS[name] = fn
+
+
+def get_hook(name: str) -> Callable[..., int] | None:
+    discover_extensions()
+    return CORE_HOOKS.get(name)
 
 
 def register_section(spec: SectionSpec) -> None:
@@ -156,12 +178,14 @@ def isolated_registry(clear: bool = True) -> Generator[None, None, None]:
     if not clear:
         discover_extensions()
     flags = _DISCOVERED, _DISCOVERING
+    hooks = CORE_HOOKS.copy()
     sections, commands, packs = SECTIONS.copy(), COMMANDS.copy(), PROPERTY_PACKS.copy()
     try:
         if clear:
             SECTIONS.clear()
             COMMANDS.clear()
             PROPERTY_PACKS.clear()
+            CORE_HOOKS.clear()
             _DISCOVERED = True  # pyright: ignore[reportConstantRedefinition]
         yield
     finally:
@@ -172,3 +196,5 @@ def isolated_registry(clear: bool = True) -> Generator[None, None, None]:
         COMMANDS.update(commands)
         PROPERTY_PACKS.clear()
         PROPERTY_PACKS.update(packs)
+        CORE_HOOKS.clear()
+        CORE_HOOKS.update(hooks)

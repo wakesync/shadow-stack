@@ -142,7 +142,7 @@ def test_dropins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         for package in (extensions, packs):
             folder = tmp_path / package.__name__
             folder.mkdir()
-            monkeypatch.setattr(package, "__path__", [str(folder)])
+            patch.setattr(package, "__path__", [str(folder)])
         for name in ("z_test", "a_test"):
             (
                 tmp_path / extensions.__name__ / f"{name}.py"
@@ -188,6 +188,7 @@ def test_retry_discovery(
 
     def plugin() -> None:
         nonlocal attempts
+        registry.register_hook("drift.remap", handle)
         registry.register_command(COMMAND)
         registry.register_section(SECTION)
         registry.register_property_pack(PACK)
@@ -207,6 +208,7 @@ def test_retry_discovery(
             capsys.readouterr().err == "config error: extension example failed to load: not ready\n"
         )
         assert not (registry.SECTIONS or registry.COMMANDS or registry.PROPERTY_PACKS)
+        assert not registry.CORE_HOOKS
         assert registry.get_commands()["dummy"] is COMMAND
         assert registry.get_sections()["dummy"] is SECTION
         assert registry.get_property_packs()["dummy"] is PACK
@@ -347,10 +349,13 @@ def test_canonical_plan(
     (tmp_path / "sub").mkdir()
     monkeypatch.chdir(tmp_path / "sub")
     outside = tmp_path.parent / "external"
+    (tmp_path / "alias").symlink_to(tmp_path / "sub")
     options = Options(
         MappingProxyType(
             {
                 "relative": Path("docs/file"),
+                "linked": tmp_path / "alias" / "file",
+                "parent": tmp_path / "sub/../file",
                 "file": outside,
                 "mode": Mode.FAST,
                 "flags": frozenset({"b", "a"}),
@@ -370,6 +375,8 @@ def test_canonical_plan(
         assert outputs[0] == outputs[1]
         assert json.loads(outputs[0])["sections"]["dummy"]["values"] == {
             "relative": "docs/file",
+            "linked": "sub/file",
+            "parent": "file",
             "file": outside.as_posix(),
             "mode": "fast",
             "flags": ["a", "b"],
@@ -378,3 +385,237 @@ def test_canonical_plan(
             path.write_text(text)
             assert cli.main(args) == 1
             assert "target" in capsys.readouterr().err
+
+
+def test_array_section(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "shadow-stack.toml"
+    path.touch()
+    with registry.isolated_registry():
+        registry.register_section(
+            registry.SectionSpec("sequence", lambda rows, root: rows, list, is_array=True)
+        )
+        assert load_config(tmp_path).sections["sequence"] == []
+        for bad in ("[sequence]", "sequence=[1]"):
+            path.write_text(bad)
+            with pytest.raises(ConfigError, match="array of tables"):
+                load_config(tmp_path)
+        path.write_text("[[sequence]]\nx=[1]\n[[sequence]]\nx=[2]")
+        import tomllib
+
+        raw = tomllib.loads(path.read_text())
+        monkeypatch.setattr(tomllib, "loads", Mock(return_value=raw))
+        rows = load_config(tmp_path).sections["sequence"]
+        assert rows == raw["sequence"]
+        rows[0]["x"].append(3)
+        assert raw["sequence"][0]["x"] == [1]
+
+
+def test_hooks() -> None:
+    with registry.isolated_registry():
+        with pytest.raises(ValueError):
+            registry.register_hook("drift", handle)
+        with pytest.raises(ValueError):
+            registry.register_hook("drift.remap", None)  # type: ignore[arg-type]
+        registry.register_hook("drift.remap", handle)
+        with pytest.raises(ValueError):
+            registry.register_hook("drift.remap", handle)
+        with registry.isolated_registry():
+            assert registry.get_hook("drift.remap") is None
+        assert registry.get_hook("drift.remap") is handle
+
+
+def test_plugin_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    with registry.isolated_registry(), monkeypatch.context() as patch:
+        patch.setattr(registry, "_DISCOVERED", False)
+        ep = Mock(value="mod:register")
+        ep.name = "mod"
+        ep.load.return_value = object()
+        patch.setattr(importlib.metadata, "entry_points", Mock(return_value=[ep]))
+        with pytest.raises(ConfigError, match="entry point must be callable") as error:
+            registry.get_hook("drift.remap")
+        assert isinstance(error.value.__cause__, TypeError)
+        ep.load.return_value = Mock(side_effect=ConfigError("original"))
+        with pytest.raises(ConfigError, match=r"^original$"):
+            registry.discover_extensions()
+
+
+ADAPTER = '\n[[replay.adapters]]\nname="a"\ntrace_glob="*"\ncommand=["run"]\n'
+
+
+def test_core_fields(tmp_path: Path) -> None:
+    path = tmp_path / "shadow-stack.toml"
+    path.write_text(GATE + ADAPTER)
+    cfg = load_config(tmp_path)
+    assert cfg.gates["a"].env_allow is None
+    assert cfg.spec_drift.base_ref == "origin/main" and not cfg.spec_drift.require_anchor_on_base
+    assert not cfg.replay.adapters[0].strict_kills
+    path.write_text(
+        GATE
+        + 'env_allow=[]\nexclusive_resources=["cpu"]'
+        + ADAPTER
+        + """
+strict_kills=true
+expected_kills={m="x",n=["x","y"]}
+declared_actions=["go"]
+[spec_drift]
+base_ref="dev"
+require_anchor_on_base=true"""
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.gates["a"].env_allow == () and cfg.gates["a"].exclusive_resources == ("cpu",)
+    assert cfg.spec_drift.base_ref == "dev" and cfg.spec_drift.require_anchor_on_base
+    adapter = cfg.replay.adapters[0]
+    assert adapter.strict_kills and adapter.declared_actions == ("go",)
+    assert adapter.expected_kills == {"m": ("x",), "n": ("x", "y")}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        GATE + "env_allow=[1]",
+        GATE + 'exclusive_resources=[""]',
+        'spec_drift.base_ref=" "',
+        "spec_drift.require_anchor_on_base=1",
+        ADAPTER + "strict_kills=1",
+        ADAPTER + 'declared_actions=[""]',
+        *[
+            ADAPTER + "expected_kills=" + v
+            for v in ("1", '{""="x"}', '{m=""}', "{m=[]}", '{m=[""]}', "{m=3}")
+        ],
+    ],
+)
+def test_bad_fields(tmp_path: Path, text: str) -> None:
+    (tmp_path / "shadow-stack.toml").write_text(text)
+    with pytest.raises(ConfigError):
+        load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("drift.remap", "drift remap a.qnt --base dev"),
+        ("drift.remap", "drift remap a.qnt"),
+        ("drift.pr_range", "drift --pr-range A..B"),
+        ("drift.pr_range", "drift --pr-range A...B"),
+        ("plan.explain_cache", "plan --explain-cache --json --target a"),
+    ],
+)
+def test_dispatch(tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, args: str) -> None:
+    (tmp_path / "shadow-stack.toml").write_text(GATE)
+    argv = ["--root", str(tmp_path), *args.split()]
+    with registry.isolated_registry():
+        assert cli.main(argv) == 1
+        assert "not available (extension not registered)" in capsys.readouterr().err
+        hook = Mock(return_value=7)
+        registry.register_hook(name, hook)
+        assert cli.main(argv) == 7
+        cfg, opts, *extra = hook.call_args.args
+        assert cfg.root == tmp_path
+        if name == "drift.remap":
+            assert opts.spec == "a.qnt" and opts.base == ("dev" if "--base" in args else None)
+        elif name == "drift.pr_range":
+            assert opts.pr_range == argv[-1]
+        else:
+            assert opts.json and extra[0]["execution_order"] == ["a"]
+
+        for result in (None, 0.5, True, False, "0"):
+            hook.return_value = result
+            assert cli.main(argv) == 1
+            assert capsys.readouterr().err.strip() == (
+                f"config error: hook {name} must return an int exit code, got {type(result).__name__}"
+            )
+        hook.side_effect = ConfigError("original")
+        assert cli.main(argv) == 1
+        assert capsys.readouterr().err.strip() == "config error: original"
+
+
+@pytest.mark.parametrize("ref", ["--output=/tmp/pwn", " dev ", "a b", "a\nb", "", "a\x7fb", 1])
+def test_bad_ref(tmp_path: Path, ref: object) -> None:
+    (tmp_path / "shadow-stack.toml").write_text(f"spec_drift.base_ref={json.dumps(ref)}" + GATE)
+    with pytest.raises(ConfigError, match=r"spec_drift\.base_ref"):
+        load_config(tmp_path)
+
+
+def test_normalization(tmp_path: Path) -> None:
+    path = tmp_path / "shadow-stack.toml"
+    values = '[" z", "a ", "z"]\n'
+    path.write_text(
+        GATE
+        + f"env_allow={values}exclusive_resources={values}"
+        + ADAPTER
+        + f"declared_actions={values}"
+        + 'expected_kills={" m "=[" x", "y ", "x"]}'
+    )
+    cfg = load_config(tmp_path)
+    gate = cfg.gates["a"]
+    adapter = cfg.replay.adapters[0]
+    assert gate.env_allow == gate.exclusive_resources == adapter.declared_actions == ("z", "a")
+    assert adapter.expected_kills == {"m": ("x", "y")}
+    path.write_text(GATE + ADAPTER + 'expected_kills={" m "="x",m="y"}')
+    with pytest.raises(ConfigError, match="duplicate mutant"):
+        load_config(tmp_path)
+
+
+def test_array_parser_error(tmp_path: Path) -> None:
+    (tmp_path / "shadow-stack.toml").write_text(GATE + "[[sequence]]")
+    with registry.isolated_registry():
+        parser = Mock(side_effect=ValueError("bad row"))
+        registry.register_section(registry.SectionSpec("sequence", parser, list, is_array=True))
+        with pytest.raises(ConfigError, match=r"\[\[sequence\]\] invalid configuration: bad row"):
+            load_config(tmp_path)
+
+
+def test_plan_loop(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    (tmp_path / "shadow-stack.toml").write_text(GATE)
+    with registry.isolated_registry():
+        registry.register_section(registry.SectionSpec("loop", Mock(), lambda: loop))
+        assert cli.main(["--root", str(tmp_path), "plan", "--target", "a", "--json"]) == 0
+        # Python 3.13+ can leave loops unresolved in non-strict mode.
+        assert json.loads(capsys.readouterr().out)["sections"]["loop"] in ("loop", loop.as_posix())
+        for error in (RuntimeError, OSError):
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "resolve", Mock(side_effect=error))
+                assert cli.encode_plan_value(loop, tmp_path) == loop.as_posix()
+
+
+def test_invalid_drift(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "shadow-stack.toml").write_text("[")
+    argv = ["--root", str(tmp_path), "drift"]
+    for bad in (
+        "",
+        " ",
+        "A",
+        "A..",
+        "..B",
+        "--upload-pack=x..B",
+        "A..--bad",
+        "A..B..C",
+        "A B..C",
+        "A....B",
+        "A..B\x01",
+    ):
+        assert cli.main([*argv, "--pr-range", bad]) == 1
+        assert "--pr-range" in capsys.readouterr().err
+    assert cli.main([*argv, "remap", "   "]) == 1
+    assert "spec must not be blank" in capsys.readouterr().err
+    for base in ("--bad", " ", "", "a b"):
+        assert cli.main([*argv, "remap", "a.qnt", "--base", base]) == 1
+        assert "--base" in capsys.readouterr().err
+
+
+def test_drift_modes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "shadow-stack.toml").write_text(GATE)
+    argv = ["--root", str(tmp_path), "drift"]
+    assert cli.main(argv) == cli.main([*argv, "--print-digests"]) == 0
+    (tmp_path / "shadow-stack.toml").write_text("[")
+    for flags in (
+        "--print-digests remap a",
+        "--pr-range A..B remap a",
+        "--print-digests --pr-range A..B",
+    ):
+        assert cli.main([*argv, *flags.split()]) == 1
+        assert "mutually exclusive" in capsys.readouterr().err
