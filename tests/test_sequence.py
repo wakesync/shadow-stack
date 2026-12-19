@@ -127,6 +127,15 @@ def test_stacked_and_deleted(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "sql",
     [
+        "DO 'BEGIN DROP TABLE users; END';",
+        "DO LANGUAGE plpgsql 'BEGIN DROP TABLE users; END';",
+        "DO E'BEGIN\nDROP TABLE users;\nEND';",
+        "DO U&'BEGIN DROP TABLE users; END';",
+        "DO 'BEGIN EXECUTE ''drop table t''; END';",
+        "DO 'BEGIN DO ''DROP TABLE t;''; END';",
+        "DO 'BEGIN DR'\n'OP TABLE t; END';",
+        "ALTER TABLE t DROP CONSTRAINT old_fk CASCADE;",
+        "DROP FUNCTION f(a, b) CASCADE;",
         "drop foreign table x",
         "drop extension x",
         "drop function f() cascade",
@@ -193,3 +202,60 @@ def test_do_limits() -> None:
     assert not compatible(sql)
     assert not compatible("do $$ -- shadow-stack: allow-destructive reviewed\n execute x; $$")
     assert compatible("do $$ begin null; end $$; select $$execute x$$")
+
+
+@pytest.mark.parametrize(
+    "suffix,glob,rename",
+    [
+        ("sql", "migrations/*.sql", True),
+        ("SQL", "migrations/*.sql", False),
+        ("sql", "/migrations/*.sql", False),
+    ],
+)
+def test_branch_deletion(tmp_path: Path, suffix: str, glob: str, rename: bool) -> None:
+    repo(tmp_path)
+    (tmp_path / "migrations").mkdir()
+    name = f"migrations/0001_init.{suffix}"
+    commit(tmp_path, name, "select 1")
+    git(tmp_path, "checkout", "-b", "change")
+    if rename:
+        git(tmp_path, "mv", name, "migrations/0002_init.sql")
+    else:
+        git(tmp_path, "rm", name)
+    git(tmp_path, "commit", "-m", "change")
+    with pytest.raises(ValueError, match="deleted migration"):
+        scan(
+            tmp_path,
+            "main",
+            {"pattern": r"(\d+)_.*", "glob": glob, "scope": "branches"},
+            compat=True,
+        )
+
+
+def test_orphan(tmp_path: Path) -> None:
+    repo(tmp_path)
+    commit(tmp_path, "1_init.sql", "select 1")
+    git(tmp_path, "checkout", "--orphan", "gh-pages")
+    git(tmp_path, "rm", "-f", "1_init.sql")
+    rule = {"pattern": r"(\d+)_.*", "glob": "*.sql"}
+    scan(tmp_path, "main", dict(rule, scope="all"), compat=True)
+    commit(tmp_path, "index.html", "pages")
+    scan(tmp_path, "main", dict(rule, scope="branches"), compat=True)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO messages (id, body) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET body = $$It's ready!$$;",
+        "INSERT INTO jobs (id, note) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET note = $$please execute later$$;",
+        "WITH x AS (INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING RETURNING id) SELECT $$It's done$$ FROM x;",
+        "CREATE RULE r AS ON INSERT TO t DO INSTEAD SELECT $x$EXECUTE$x$;",
+        "ALTER TABLE t ALTER COLUMN x DROP DEFAULT, ADD CONSTRAINT fk FOREIGN KEY (y) REFERENCES z(id) ON DELETE CASCADE;",
+        "ALTER TABLE t DROP CONSTRAINT old_fk, ADD CONSTRAINT new_fk FOREIGN KEY (y) REFERENCES z(id) ON UPDATE CASCADE;",
+        "DO 'BEGIN NULL; END'; SELECT 'ok';",
+    ],
+)
+def test_safe_literals_and_actions(sql: str) -> None:
+    from shadow_stack.sequence import compatible
+
+    assert compatible(sql)

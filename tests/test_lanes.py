@@ -76,6 +76,10 @@ def test_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.delenv("SHADOW_STACK_HOLDER_PID", raising=False)
     assert "--pid" in cli("acquire", "a", "--expected-head", "HEAD", fail=True)
+    monkeypatch.setenv("SHADOW_STACK_HOLDER_PID", "abc")
+    assert "SHADOW_STACK_HOLDER_PID must be a positive integer" in cli(
+        "acquire", "a", "--expected-head", "HEAD", fail=True
+    )
     owner = str(os.getpid())
     with subprocess.Popen(["sleep", "60"]) as child:
         pid = str(child.pid)

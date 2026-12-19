@@ -93,12 +93,15 @@ def handle(args: argparse.Namespace, root: Path) -> int:
     action = args.action
     try:
         if "lane_id" in a or action == "status":
-            if (
-                action != "status"
-                and a.get("pid") is None
-                and not os.getenv("SHADOW_STACK_HOLDER_PID")
-            ):
-                raise ValueError(f"lane {action} requires --pid or SHADOW_STACK_HOLDER_PID")
+            pid = a.get("pid")
+            if action != "status" and pid is None:
+                raw_pid = os.getenv("SHADOW_STACK_HOLDER_PID")
+                if not raw_pid:
+                    raise ValueError(f"lane {action} requires --pid or SHADOW_STACK_HOLDER_PID")
+                try:
+                    pid = int(raw_pid)
+                except ValueError as exc:
+                    raise ValueError("SHADOW_STACK_HOLDER_PID must be a positive integer") from exc
             result = lanes.lease(
                 root,
                 action,
@@ -106,9 +109,7 @@ def handle(args: argparse.Namespace, root: Path) -> int:
                 a.get("expected_head", ""),
                 a.get("steal", False),
                 a.get("state"),
-                pid=a.get("pid")
-                if a.get("pid") is not None or action == "status"
-                else int(os.environ["SHADOW_STACK_HOLDER_PID"]),
+                pid=pid,
                 accept_head=a.get("accept_head"),
                 generation=a.get("generation"),
             )

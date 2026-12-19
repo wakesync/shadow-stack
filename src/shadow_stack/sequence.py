@@ -2,6 +2,7 @@
 
 import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ ALTER = re.compile(
 )
 
 
+FK_ACTION = re.compile(r"\bon (?:delete|update) cascade\b", re.I)
 SAFE_DROP = re.compile(r"\balter (?:column )?[\w$]+ drop (?:not null|identity|expression)\b", re.I)
 
 
@@ -26,6 +28,7 @@ def compatible(sql: str, *, nested: int = 0) -> bool:
     if nested > 32:
         return False
     in_do = False
+    do_seen_body = False
     reviewed = False
     unsafe_body = False
     tokens: list[str] = []
@@ -56,6 +59,7 @@ def compatible(sql: str, *, nested: int = 0) -> bool:
                 return False
         elif token[-1] in ("'", '"'):
             quote = token[-1]
+            start = i
             while i < len(sql):
                 if (len(token) == 2 and sql[i] == "\\") or sql.startswith(quote * 2, i):
                     i += 2
@@ -66,24 +70,39 @@ def compatible(sql: str, *, nested: int = 0) -> bool:
                     i += 1
             else:
                 return False
+            if in_do and quote == "'":
+                if do_seen_body or len(token) == 2 or tokens[-1:] == ["&"]:
+                    unsafe_body = True
+                else:
+                    body = sql[start : i - 1].replace("''", "'")
+                    if not compatible(body, nested=nested + 1):
+                        unsafe_body = True
+                do_seen_body = True
             tokens.append("IDENT" if quote == '"' else "LITERAL")
         elif token.startswith("$") and len(token) > 1:
             end = sql.find(token, i)
             if end < 0:
                 return False
-            if in_do and not compatible(sql[i:end], nested=nested + 1):
-                unsafe_body = True
+            if in_do:
+                if do_seen_body or not compatible(sql[i:end], nested=nested + 1):
+                    unsafe_body = True
+                do_seen_body = True
             i = end + len(token)
             tokens.append("LITERAL")
         else:
             if token == ";":
                 in_do = False
-            elif token.lower() == "do":
+                do_seen_body = False
+            elif token.lower() == "do" and (
+                not tokens
+                or tokens[-1] == ";"
+                or (nested and tokens[-1].lower() in {"begin", "then", "else", "loop"})
+            ):
                 in_do = True
             elif nested and token.lower() == "execute":
                 unsafe_body = True
             tokens.append(token)
-    clean = SAFE_DROP.sub("SAFE", " ".join(tokens))
+    clean = SAFE_DROP.sub("SAFE", FK_ACTION.sub("FK", " ".join(tokens)))
     return (reviewed and not nested) or not (
         unsafe_body or DDL.search(clean) or ALTER.search(clean)
     )
@@ -125,33 +144,37 @@ def scan(
     seen: dict[int, str] = {}
     local: dict[str, re.Match[str]] = {}
 
-    def visit(label: str, entries: dict[str, re.Match[str]], directory: Path | None = None) -> None:
+    def visit(
+        label: str,
+        entries: dict[str, re.Match[str]],
+        directory: Path | None = None,
+        *,
+        unborn: bool = False,
+    ) -> None:
         nonlocal highest
         check_sql = not renumber and (compat or rule.get("check_expand_contract"))
         if check_sql:
-            if directory:
-                ancestor = git(directory, "merge-base", base, "HEAD").strip()
-                deleted = [
-                    name
-                    for name in tree(ancestor)
-                    if name not in entries or not (directory / name).exists()
-                ]
-            else:
-                deleted = list(
-                    files(
-                        git(
-                            root,
-                            "diff",
-                            "-z",
-                            "--name-only",
-                            "--diff-filter=D",
-                            "--end-of-options",
-                            f"{base}...{label}",
-                            "--",
-                            ":(glob)" + rule["glob"],
-                        )
-                    )
+            # The git wrapper loses exit status; only 1 means unrelated histories.
+            ancestor_entries = {}
+            if not unborn:
+                result = subprocess.run(
+                    ["git", "merge-base", base, "HEAD" if directory else label],
+                    cwd=directory or root,
+                    capture_output=True,
                 )
+                if result.returncode == 0:
+                    ancestor = result.stdout.decode().strip()
+                    ancestor_entries = original if ancestor == base else tree(ancestor)
+                elif result.returncode != 1:
+                    raise ValueError(
+                        result.stderr.decode(errors="replace") or "git merge-base failed"
+                    )
+            deleted = [
+                name
+                for name in ancestor_entries
+                if name not in entries
+                or (directory is not None and not (directory / name).exists())
+            ]
             if deleted:
                 raise ValueError(f"deleted migration: {label}:{deleted[0]}")
         for name, m in entries.items():
@@ -212,6 +235,7 @@ def scan(
                     git(directory, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
                 ),
                 directory,
+                unborn=any(re.fullmatch(r"HEAD 0+", field) for field in fields),
             )
     if scope != "worktrees" or renumber:
         for ref in git(root, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines():
