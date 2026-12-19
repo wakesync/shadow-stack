@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from shadow_stack.cache import StepCache, compute_gate_input_digest, expand_input_globs
+from shadow_stack.cache import StepCache, UnsafeInput, compute_gate_input_digest, expand_input_globs
 from shadow_stack.config import (
     ConfigError,
     DoomLoopConfig,
@@ -34,7 +34,12 @@ from shadow_stack.doom_loop import (
 )
 from shadow_stack.hygiene import run_hygiene_check
 from shadow_stack.replay import run_adapter, run_all_replays, run_log_checker, validate_itf_trace
-from shadow_stack.runner import compute_watched_tree_digest, run_gates, verify_receipt
+from shadow_stack.runner import (
+    compute_watched_tree_digest,
+    inspect_manifest,
+    run_gates,
+    verify_receipt,
+)
 from shadow_stack.scaffold import detect_language, init_repo, render_default_config, run_doctor
 from shadow_stack.spec_drift import (
     compute_covered_digest,
@@ -272,7 +277,7 @@ def test_spec_drift_sha_anchor_outside_git_fails_closed(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_expand_input_globs_skips_symlinks_dirs_and_skip_dirs(tmp_path: Path) -> None:
+def test_expand_input_globs_skips_links_and_excluded_dirs(tmp_path: Path) -> None:
     (tmp_path / "src" / "pkg").mkdir(parents=True)
     (tmp_path / "src" / "a.py").write_text("a", encoding="utf-8")
     (tmp_path / "src" / "pkg" / "b.py").write_text("b", encoding="utf-8")
@@ -282,7 +287,10 @@ def test_expand_input_globs_skips_symlinks_dirs_and_skip_dirs(tmp_path: Path) ->
     (tmp_path / ".venv" / "d.py").write_text("d", encoding="utf-8")
     (tmp_path / "src" / "link.py").symlink_to(tmp_path / "src" / "a.py")
 
-    assert expand_input_globs(tmp_path, ("src/**/*.py",)) == ("src/a.py", "src/pkg/b.py")
+    assert expand_input_globs(tmp_path, ("src/**/*.py",)) == (
+        "src/a.py",
+        "src/pkg/b.py",
+    )
     # Directories matched by a glob are not files; duplicates collapse; output is sorted.
     assert expand_input_globs(tmp_path, ("src/*", "src/pkg/b.py", "src/a.py")) == (
         "src/a.py",
@@ -290,8 +298,25 @@ def test_expand_input_globs_skips_symlinks_dirs_and_skip_dirs(tmp_path: Path) ->
     )
     # Direct paths obey the same skip rules as globbed ones.
     assert expand_input_globs(tmp_path, (".venv/d.py", "src/link.py", "missing.py")) == ()
+    (tmp_path / "alias").symlink_to(tmp_path / "src")
+    assert expand_input_globs(tmp_path, ("alias/*.py", "alias/pkg/b.py"), strict=False) == ()
+    assert expand_input_globs(tmp_path, ("src/*.py",), strict=True, include_symlinks=True) == (
+        "src/a.py",
+        "src/link.py",
+    )
     assert expand_input_globs(tmp_path, (".venv/d.py",), skip_dirs=frozenset()) == (".venv/d.py",)
     assert expand_input_globs(tmp_path, ()) == ()
+
+
+def test_input_links_must_resolve_inside_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (tmp_path / "outside").write_text("outside")
+    for name in ("outside", "dangling"):
+        (root / name).symlink_to(tmp_path / name)
+        assert expand_input_globs(root, (name,), include_symlinks=True) == ()
+        with pytest.raises(UnsafeInput):
+            expand_input_globs(root, (name,), strict=True, include_symlinks=True)
 
 
 def test_gate_input_digest_covers_commands_env_toolchain_and_undeclared(tmp_path: Path) -> None:
@@ -327,7 +352,17 @@ def test_step_cache_get_rejects_corrupt_or_non_passing_rows(tmp_path: Path) -> N
     assert cache.get("g", "d") is None
     assert cache.ledger_count() == 0
 
-    good = {"gate": "g", "verdict": "PASSED", "ok": True, "tree_clean": True}
+    good = {
+        "run_id": "r",
+        "outputs_digest": "a" * 64,
+        "exit": 0,
+        "status": "PASSED",
+        "commands": [dict(cmd=["true"], stdout="", stderr="", returncode=0, timed_out=False)],
+        "gate": "g",
+        "verdict": "PASSED",
+        "ok": True,
+        "tree_clean": True,
+    }
     cache.put(run_id="r1", gate_name="g", input_digest="d", receipt=good)
     cache.put(run_id="r2", gate_name="g", input_digest="d", receipt={**good, "n": 2})
     hit = cache.get("g", "d")
@@ -424,21 +459,21 @@ def _passing_receipt() -> dict[str, Any]:
 
 
 def test_verify_receipt_accepts_consistent_receipts() -> None:
-    assert verify_receipt(_passing_receipt()) == (True, [])
-    assert verify_receipt(_passing_receipt(), required_targets=["test"]) == (True, [])
+    assert inspect_manifest(_passing_receipt()) == (True, [])
+    assert inspect_manifest(_passing_receipt(), required_targets=["test"]) == (True, [])
 
     failing = _passing_receipt()
     failing["verdict"] = "FAILED"
     failing["ok"] = False
     failing["gates"][1] = {"gate": "test", "verdict": "FAILED", "ok": False, "tree_clean": True}
-    assert verify_receipt(failing) == (True, [])
+    assert inspect_manifest(failing) == (True, [])
 
 
 def test_verify_receipt_rejects_every_inconsistency() -> None:
     def errors_after(mutate: Mutator, **kwargs: Any) -> list[str]:
         receipt = _passing_receipt()
         mutate(receipt)
-        ok, errs = verify_receipt(receipt, **kwargs)
+        ok, errs = inspect_manifest(receipt, **kwargs)
         assert ok is False and errs
         return errs
 
@@ -619,8 +654,13 @@ allow_cache = false
 """,
     )
     (tmp_path / "src" / "a.txt").write_text("1", encoding="utf-8")
+    _git_repo(tmp_path)
+    (tmp_path / ".gitignore").write_text(".runs/\n.flows/\n", encoding="utf-8")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
     first = run_gates(cfg, None, use_cache=True)
     assert first.verdict == "PASSED"
+    assert verify_receipt(json.loads(first.receipt_path.read_text(encoding="utf-8"))) == (True, [])
     assert first.expected_targets == ("declared", "uncached", "undeclared")
     by_name = {g["gate"]: g for g in first.gates}
     assert by_name["declared"]["commands"][0]["stdout"].split() == ["from-gate-env", "1"]
@@ -634,6 +674,7 @@ allow_cache = false
     assert hits == {"declared": True, "undeclared": False, "uncached": False}
 
     (tmp_path / "src" / "a.txt").write_text("2", encoding="utf-8")
+    _git(tmp_path, "commit", "-m", "update input", "src/a.txt")
     third = run_gates(cfg, ["declared"], use_cache=True)
     assert third.gates[0]["cache_hit"] is False
 
@@ -644,7 +685,8 @@ allow_cache = false
     on_disk: Any = json.loads(third.receipt_path.read_text(encoding="utf-8"))
     assert latest == on_disk
     assert latest["run_id"] == third.run_id and latest["project"] == "edge"
-    assert verify_receipt(latest) == (True, [])
+    assert verify_receipt(latest) == (False, ["targeted run"])
+    assert verify_receipt(latest, required_targets=["declared"]) == (True, [])
     assert not list(receipts_dir.glob("*.tmp"))
 
 
@@ -1261,5 +1303,4 @@ def test_doom_loop_top_level_pass_claim_needs_passing_gates(tmp_path: Path) -> N
     done = guard.record_attempt(
         task_id="t", receipt_path=receipt, diff_text="", author_family="openai"
     )
-    assert done.decision == "COMPLETE" and done.should_escalate is False
-    assert done.attempt_number == 1 and done.recommended_reviewer_family == "anthropic"
+    assert done.decision == "ESCALATE_MISSING_RECEIPT" and "unbound" in done.reason

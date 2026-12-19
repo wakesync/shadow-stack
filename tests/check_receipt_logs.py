@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any, cast
 
-from shadow_stack.runner import verify_receipt
+from shadow_stack.receipts import verify_integrity
 
 
 def main(argv: list[str]) -> int:
@@ -29,7 +29,7 @@ def main(argv: list[str]) -> int:
         if not isinstance(data, dict):
             errors.append(f"{raw}: root is not a JSON object")
             continue
-        ok, errs = verify_receipt(cast(dict[str, Any], data))
+        ok, errs = verify_integrity(cast(dict[str, Any], data))
         if not ok:
             for err in errs:
                 errors.append(f"{raw}: {err}")

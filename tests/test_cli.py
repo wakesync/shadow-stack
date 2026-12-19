@@ -263,6 +263,20 @@ def test_verify_receipt_command_paths(tmp_path: Path, capsys: Capture) -> None:
     capsys.readouterr()
     latest = root / ".runs" / "gates" / "latest.json"
 
+    assert _run(root, "gate", "--verify-receipt", str(latest)) == 1
+    capsys.readouterr()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+    (root / ".gitignore").write_text(".runs/\n.flows/\n", encoding="utf-8")
+    git("init")
+    git("config", "user.name", "test")
+    git("config", "user.email", "test@example.com")
+    git("add", "-A")
+    git("commit", "-m", "init")
+    assert _run(root, "gate", "all") == 0
+    capsys.readouterr()
     assert _run(root, "gate", "--verify-receipt", str(latest)) == 0
     assert "receipt verification PASSED" in capsys.readouterr().out
     assert _run(root, "gate", "good", "--verify-receipt", str(latest)) == 0
@@ -299,8 +313,8 @@ def test_verify_receipt_command_paths(tmp_path: Path, capsys: Capture) -> None:
     tampered.write_text(json.dumps(forged), encoding="utf-8")
     assert _run(root, "gate", "--verify-receipt", str(tampered)) == 1
     forged_out = capsys.readouterr().out
-    assert "  - Mismatched verdict/ok fields for 'good'" in forged_out
-    assert "  - Receipt claims PASSED despite failing/missing gates" in forged_out
+    assert "  - receipt digest mismatch" in forged_out
+    assert "  - nonpassing gate: good" in forged_out
 
 
 def test_hygiene_and_vacuity_commands(tmp_path: Path, capsys: Capture) -> None:
@@ -481,7 +495,8 @@ def test_loop_record_status_reviewer_and_reset(tmp_path: Path, capsys: Capture) 
     assert capsys.readouterr().out.strip() == "anthropic"
 
     rc, done = record("--receipt", str(passing), "--diff-file", str(diff_b))
-    assert rc == 0 and done["decision"] == "COMPLETE"
+    assert rc == 2 and done["decision"] == "ESCALATE_MISSING_RECEIPT"
+    assert "unbound" in done["reason"]
 
     assert _run(root, "loop", "reset", "--task", "t") == 0
     assert "doom-loop state reset for task 't'" in capsys.readouterr().out
@@ -576,3 +591,13 @@ def test_module_entrypoint_runs_as_script(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0
     assert proc.stdout.strip() == f"shadow-stack {__version__}"
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_anonymous_gate(tmp_path: Path, capsys: Capture, passed: bool):
+    root = _repo(tmp_path)
+    path = _receipt(root / "anonymous.json", passed=passed)
+    path.write_text(path.read_text().replace('"test"', '"good"'))
+    assert _run(root, "gate", "good", "--verify-receipt", str(path)) == 1
+    captured = capsys.readouterr()
+    assert "unbound" in captured.out + captured.err

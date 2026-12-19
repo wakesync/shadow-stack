@@ -2,7 +2,7 @@
 """ITF trace replay adapter for specs/step_cache.qnt.
 
 Replays every trace step against the real StepCache and the real
-compute_gate_input_digest on a real temporary workspace:
+fingerprint on a real temporary workspace:
 
 - `write` creates, rewrites, or deletes a workspace file.
 - `put` offers a receipt with the recorded verdict / ok / tree_clean fields and
@@ -20,6 +20,9 @@ shadow_stack.cache in memory and the trace must expose each one.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -28,7 +31,14 @@ from pathlib import Path
 from typing import Any, cast
 
 import shadow_stack.cache as real_cache
-from replay_support import Mutant, check, load_states, run_adapter_main
+from replay_support import (
+    Mutant,
+    ReplayMismatch,
+    check,
+    load_mutant_module,
+    load_states,
+    run_adapter_main,
+)
 from shadow_stack.cache import ReadSetDigest, StepCache
 from shadow_stack.config import GateSpec
 
@@ -42,6 +52,9 @@ GATE_NAMES = ("lint", "test")
 TOOLCHAIN = "replay-toolchain-1"
 
 REQUIRED_VARS = (
+    "ctx",
+    "lastWaived",
+    "lastStatus",
     "files",
     "headRows",
     "ledger",
@@ -60,7 +73,8 @@ REQUIRED_VARS = (
 # Both gates declare the same commands and input globs, so only the gate name
 # separates their cache keys, exactly as in the model's (gate, a, b) key.
 GATES: dict[str, GateSpec] = {
-    name: GateSpec(name=name, commands=(("true",),), inputs=("src/**/*.py",)) for name in GATE_NAMES
+    name: GateSpec(name=name, commands=(("true",),), inputs=("src/**/*.py",), env_allow=("MODE",))
+    for name in GATE_NAMES
 }
 
 _MODULE = "shadow_stack.cache"
@@ -165,6 +179,37 @@ MUTANTS: tuple[Mutant, ...] = (
 )
 
 
+CONTEXT_MUTANTS = (
+    *tuple(
+        Mutant(
+            "drop-" + part,
+            "omit " + part,
+            _MODULE,
+            (
+                (
+                    "return replace(read, digest=digest(components))",
+                    f"components.pop({part!r})\n    return replace(read, digest=digest(components))",
+                    1,
+                ),
+            ),
+        )
+        for part in ("tool_version", "env", "lockfile")
+    ),
+    Mutant(
+        "cache-waived",
+        "accept waived receipt",
+        _MODULE,
+        (
+            (
+                'if receipt.get("waivers") or receipt.get("status", "PASSED") != "PASSED":',
+                "if False:",
+                1,
+            ),
+        ),
+    ),
+)
+
+
 def _write_file(root: Path, rel: str, content: str) -> None:
     check(rel in ALLOWED_PATHS, f"unexpected model path {rel!r}")
     target = root / rel
@@ -194,7 +239,7 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
     states = load_states(trace_path, REQUIRED_VARS)
     module = mutant_module if mutant_module is not None else real_cache
     cache_cls = cast(type[StepCache], module.StepCache)
-    compute_digest = module.compute_gate_input_digest
+    compute_digest = module.fingerprint
 
     first = states[0]
     check(first["lastOp"] == "init", "state 0 is not the initial state")
@@ -209,13 +254,24 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
 
         def digest_for(gate: str, files: dict[str, str], idx: int) -> str:
             """Real digest for `gate` now, checked to be a bijection of the model key."""
-            read_set = cast(ReadSetDigest, compute_digest(root, GATES[gate], TOOLCHAIN))
+            ctx = int(states[idx]["ctx"])
+            read_set = cast(
+                ReadSetDigest,
+                compute_digest(
+                    root,
+                    GATES[gate],
+                    {"MODE": str(ctx == 2)},
+                    {"true": str(ctx == 1)},
+                    {},
+                    "policy",
+                )[0],
+            )
             present = tuple(p for p in INPUT_PATHS if files[p] != ABSENT)
             check(
                 read_set.declared and read_set.files == present,
                 f"state {idx}: read-set {read_set.files} differs from model inputs {present}",
             )
-            key = (gate, *(files[p] for p in INPUT_PATHS))
+            key = (gate, *(files[p] for p in INPUT_PATHS), ctx)
             known = key_digests.get(key)
             check(
                 known is None or known == read_set.digest,
@@ -244,6 +300,7 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
             else:
                 check(not changed, f"state {idx}: unexpected workspace change during {op}")
             previous = files
+            (root / "uv.lock").write_text(str(state["ctx"] == 3))
             current = {gate: digest_for(gate, files, idx) for gate in GATE_NAMES}
 
             if op == "put":
@@ -255,6 +312,14 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                     "ok": bool(state["lastOk"]),
                     "tree_clean": bool(state["lastTreeClean"]),
                     "run": run,
+                    "run_id": _run_label(run),
+                    "outputs_digest": "a" * 64,
+                    "exit": 0,
+                    "commands": [
+                        dict(cmd=["true"], stdout="", stderr="", returncode=0, timed_out=False)
+                    ],
+                    "waivers": [gate] if state["lastWaived"] else [],
+                    "status": state["lastStatus"],
                 }
                 accepted = True
                 try:
@@ -296,7 +361,7 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                     misses += 1
                     check(state["lastHitRun"] == NO_RUN, f"state {idx}: model run on a miss")
             else:
-                check(op in ("init", "write"), f"state {idx}: unknown lastOp {op!r}")
+                check(op in ("init", "write", "context"), f"state {idx}: unknown lastOp {op!r}")
 
             # Full cache contents versus the model, read straight from SQLite.
             model_ledger = cast(list[dict[str, Any]], state["ledger"])
@@ -317,7 +382,7 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                 f"state {idx}: ledger_count {cache.ledger_count()}, model {len(model_ledger)}",
             )
 
-            model_head = cast(dict[tuple[str, str, str], int], state["headRows"])
+            model_head = cast(dict[tuple[str, str, str, int], int], state["headRows"])
             expected_head = sorted(
                 (key[0], key_digests[key], _run_label(int(run))) for key, run in model_head.items()
             )
@@ -333,6 +398,42 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
 
 
 def main(argv: list[str] | None = None) -> int:
+    args = sys.argv if argv is None else argv
+    mode = os.getenv("REPLAY_MUTANT", "")
+    if mode not in ("", "0", "1"):
+        record: dict[str, Any] = dict(
+            ss_verdict=1,
+            phase="setup",
+            mutant=mode,
+            trace=args[1],
+            step=0,
+            timed_out=False,
+            killed_by=None,
+        )
+        try:
+            replay_trace(Path(args[1]))
+            mutant = next(m for m in MUTANTS + CONTEXT_MUTANTS if m.name == mode)
+            module = load_mutant_module(mutant)
+            try:
+                replay_trace(Path(args[1]), module)
+            except ReplayMismatch as exc:
+                match = re.match(r"state (\d+): (.*)", str(exc))
+                if not match:
+                    raise
+                invariant = {
+                    "keys": "keyFaithfulInv",
+                    "put": "neverCachesBadInv",
+                    "get": "invalidationInv",
+                    "ledger": "appendOnlyInv",
+                    "head": "headMatchesLedgerInv",
+                }[re.split(r"[ (]", match[2])[0]]
+                record.update(step=int(match[1]), killed_by=invariant)
+            record.update(phase="verdict")
+        except Exception as exc:
+            print(exc, file=sys.stderr)
+        print(json.dumps(record))
+        return 2 if record["phase"] == "setup" else int(record["killed_by"] is not None)
+    # Preserve the v1 aggregate suite for callers using REPLAY_MUTANT=1.
     return run_adapter_main(
         sys.argv if argv is None else argv,
         script="replay_step_cache_adapter.py",

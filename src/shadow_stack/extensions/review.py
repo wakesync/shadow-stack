@@ -97,7 +97,8 @@ def _validate_gate(raw: Any) -> None:
     )
     counts = _closed(gate["executed_counts"], "discovered executed skipped")
     if (
-        gate["status"] != "PASSED"
+        gate["status"] not in ("PASSED", "CACHED")
+        or (gate["status"] == "CACHED" and gate.get("cache_hit") is not True)
         or type(gate["exit"]) is not int
         or gate["exit"] != 0
         or type(gate["cache_hit"]) is not bool
@@ -131,7 +132,7 @@ def _validate_gate(raw: Any) -> None:
 def verify_gate_receipt(
     data: Data, expected_head: str, *, required_targets: list[str] | None = None
 ) -> str:
-    """Validate a v1 head-bound or v2 gate receipt against expected_head and return its SHA-256."""
+    """Accept only a bound v2 gate receipt for expected_head and return its SHA-256."""
     schema_version = data.get("schema_version")
     if type(schema_version) is not int or data.get("waivers", []) != []:
         raise ValueError("invalid gate receipt version or waivers")
@@ -177,19 +178,6 @@ def verify_gate_receipt(
             raise ValueError("gate order mismatch")
         for gate in data["gates"]:
             _validate_gate(gate)
-    elif schema_version == 1:
-        subject = data.get("subject")
-        receipt_head = data.get("head_sha")
-        if receipt_head is None and isinstance(subject, dict):
-            receipt_head = cast(Data, subject).get("head_sha")
-        if not isinstance(receipt_head, str) or receipt_head != expected_head:
-            raise ValueError("gate receipt head_sha mismatch")
-        if isinstance(subject, dict):
-            subject_dict = cast(Data, subject)
-            if "dirty" in subject_dict and subject_dict.get("dirty") is not False:
-                raise ValueError("gate receipt subject must be clean")
-        if "targeted" in data and data.get("targeted") is not False:
-            raise ValueError("gate receipt must not be targeted")
     else:
         raise ValueError(f"unsupported gate receipt schema_version: {schema_version!r}")
 

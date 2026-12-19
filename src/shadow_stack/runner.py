@@ -11,31 +11,34 @@ Guarantees:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
-import json
 import os
-import platform
+import sqlite3
 import subprocess
+import sys
 import time
+import tomllib
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-from shadow_stack.cache import StepCache, compute_gate_input_digest
+from shadow_stack import receipts
+from shadow_stack.cache import ReadSetDigest, StepCache, digest, fingerprint
 from shadow_stack.config import (
     VALID_VERDICTS,
+    ConfigError,
     GateSpec,
     GateVerdict,
     ShadowStackConfig,
-    canonical_json,
     resolve_execution_order,
     select_gate_targets,
 )
+from shadow_stack.toolchain import capture, gate_env, preflight, redact
 from shadow_stack.vacuity import check_test_output_vacuity
-
-MAX_STREAM_CHARS = 65_536
 
 
 @dataclass(frozen=True)
@@ -48,12 +51,6 @@ class RunSummary:
     expected_targets: tuple[str, ...]
     gates: tuple[dict[str, Any], ...]
     receipt_path: Path
-
-
-def _truncate(text: str, limit: int = MAX_STREAM_CHARS) -> str:
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}\n...[truncated]"
 
 
 def is_bytecode_forbidden(forbidden_artifacts: tuple[str, ...]) -> bool:
@@ -157,20 +154,95 @@ def compute_watched_tree_digest(
     return hasher.hexdigest(), sorted(violations)
 
 
-def _toolchain_fingerprint() -> str:
-    return f"py:{platform.python_version()}|os:{platform.system()}"
+def policy_digest(cfg: ShadowStackConfig) -> str:
+    import json
+
+    raw = tomllib.loads(cfg.config_path.read_text()) if cfg.config_path.exists() else {}
+    return digest(json.dumps(raw, sort_keys=True, default=str, separators=(",", ":")))
 
 
-def _build_gate_env(cfg: ShadowStackConfig, spec: GateSpec) -> dict[str, str]:
-    """Build subprocess environment for a gate, enforcing bytecode suppression when configured."""
-    env = os.environ.copy()
-    env["RUFF_CACHE_DIR"] = str(cfg.root / ".build" / "ruff")
-    env["UV_CACHE_DIR"] = str(cfg.root / ".build" / "uv")
-    env.update(spec.env)
-    # Enforce bytecode suppression after spec.env so gate overrides cannot silently defeat it.
-    if is_bytecode_forbidden(cfg.forbidden_artifacts):
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-    return env
+@dataclass
+class Lookup:
+    env: dict[str, str]
+    versions: dict[str, str]
+    read: ReadSetDigest
+    components: dict[str, str]
+    hit: dict[str, Any] | None
+
+
+def lookup(
+    cfg: ShadowStackConfig,
+    spec: GateSpec,
+    cache: StepCache | None,
+    deps: dict[str, str],
+    policy: str,
+    *,
+    planning: bool = False,
+) -> Lookup:
+    env = gate_env(cfg, spec, create=not planning)
+    versions = preflight(cfg, spec, env)
+    read, parts = fingerprint(cfg.root, spec, env, versions, deps, policy)
+    hit = (
+        cache.get(spec.name, read.digest) if cache and spec.allow_cache and read.declared else None
+    )
+    return Lookup(env, versions, read, parts, hit)
+
+
+def _safe_path(root: Path, target: Path) -> Path:
+    current = root
+    if not target.is_relative_to(root) or ".." in target.parts:
+        raise ConfigError(f"unsafe path: {target}")
+    for part in target.relative_to(root).parts:
+        current /= part
+        if current.is_symlink():
+            raise ConfigError(f"unsafe symlink: {current}")
+    if not target.resolve().is_relative_to(root.resolve()):
+        raise ConfigError(f"unsafe path: {target}")
+    return target
+
+
+def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
+    _safe_path(cfg.root, cfg.root / cfg.receipts_dir)
+    _safe_path(cfg.root, cfg.root / ".runs" / "waivers")
+    _safe_path(cfg.root, cfg.root / ".build" / "locks")
+    db = _safe_path(cfg.root, cfg.root / cfg.cache_dir / "step-cache.sqlite")
+    cache = StepCache(db, readonly=True) if db.is_file() else None
+    outputs: dict[str, str] = {}
+    policy = policy_digest(cfg)
+    for item in plan["gates"]:
+        name = item["name"]
+        spec = cfg.gates[name]
+        deps = {n: v for n, v in outputs.items() if n in spec.depends_on}
+        reasons: list[str] = []
+        try:
+            waiver = receipts.read_waiver(cfg.root, name)
+            if waiver:
+                reasons = ["expired_waiver" if receipts.expired(waiver) else "waived"]
+            elif len(deps) != len(spec.depends_on):
+                reasons = ["dep_not_cached"]
+            else:
+                check = lookup(cfg, spec, cache, deps, policy, planning=True)
+                if not spec.allow_cache:
+                    reasons = ["cache_disabled"]
+                elif not check.components:
+                    reasons = ["preflight_failed"]
+                elif not check.read.declared:
+                    reasons = ["undeclared"]
+                elif check.hit:
+                    outputs[name] = check.hit["outputs_digest"]
+                else:
+                    reasons = cache.reasons(name, check.components) if cache else ["cache_missing"]
+        except sqlite3.Error:
+            reasons = ["cache_corrupt"]
+        except FileNotFoundError:
+            reasons = ["tool_missing"]
+        except ConfigError:
+            raise
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            reasons = [
+                "tool_version_mismatch" if "wrong version" in str(exc) else "preflight_failed"
+            ]
+        item.update(cache_status="MISS" if reasons else "HIT", cache_reasons=reasons)
 
 
 def _execute_single_gate(
@@ -179,7 +251,9 @@ def _execute_single_gate(
     *,
     run_id: str,
     cache: StepCache | None,
-    use_cache: bool,
+    deps: dict[str, str],
+    policy: str,
+    versions: dict[str, str],
 ) -> dict[str, Any]:
     now_iso = datetime.now(UTC).isoformat()
     before_sha, before_violations = compute_watched_tree_digest(
@@ -224,20 +298,40 @@ def _execute_single_gate(
             "timestamp_utc": now_iso,
         }
 
-    read_set = compute_gate_input_digest(cfg.root, spec, _toolchain_fingerprint())
-    can_cache = use_cache and spec.allow_cache and read_set.declared and cache is not None
+    try:
+        check = lookup(cfg, spec, cache, deps, policy)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return dict(
+            gate=spec.name,
+            verdict="INFRA_FAIL",
+            ok=False,
+            exit=124 if isinstance(exc, subprocess.TimeoutExpired) else 127,
+            cache_hit=False,
+            commands=[
+                dict(cmd=["preflight"], returncode=127, timed_out=False, stdout="", stderr=str(exc))
+            ]
+            if isinstance(exc, FileNotFoundError)
+            else [],
+            duration_seconds=0.0,
+            error=str(exc),
+            tree_clean=False,
+        )
+    versions.update(check.versions)
+    read_set = check.read
+    can_cache = spec.allow_cache and read_set.declared and cache is not None
     if can_cache and cache is not None:
-        cached = cache.get(spec.name, read_set.digest)
+        cached = check.hit
         if cached is not None:
             hit = dict(cached)
             hit["cache_hit"] = True
+            hit["cached_from_run"] = cached["run_id"]
             hit["duration_seconds"] = 0.0
             hit["before_sha256"] = before_sha
             hit["after_sha256"] = before_sha
             hit["timestamp_utc"] = now_iso
             return hit
 
-    env = _build_gate_env(cfg, spec)
+    env = check.env
 
     t0 = time.monotonic()
     deadline = t0 + spec.timeout_seconds
@@ -248,25 +342,17 @@ def _execute_single_gate(
     for cmd in spec.commands:
         remaining = max(0.05, deadline - time.monotonic())
         try:
-            proc = subprocess.run(
-                list(cmd),
-                cwd=cfg.root,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=remaining,
-                check=False,
-            )
+            proc = capture(cmd, cfg.root, env, remaining)
         except subprocess.TimeoutExpired as exc:
-            out_text = exc.stdout if isinstance(exc.stdout, str) else ""
-            err_text = exc.stderr if isinstance(exc.stderr, str) else ""
+            out_text = (exc.stdout or b"").decode()
+            err_text = (exc.stderr or b"").decode()
             cmd_results.append(
                 {
                     "cmd": list(cmd),
                     "returncode": 124,
                     "timed_out": True,
-                    "stdout": _truncate(out_text),
-                    "stderr": _truncate(err_text),
+                    "stdout": out_text,
+                    "stderr": err_text,
                 }
             )
             verdict = "INFRA_FAIL"
@@ -291,8 +377,8 @@ def _execute_single_gate(
                 "cmd": list(cmd),
                 "returncode": proc.returncode,
                 "timed_out": False,
-                "stdout": _truncate(proc.stdout),
-                "stderr": _truncate(proc.stderr),
+                "stdout": redact(proc.stdout, env),
+                "stderr": redact(proc.stderr, env),
             }
         )
         if proc.returncode != 0:
@@ -335,20 +421,40 @@ def _execute_single_gate(
         "commands": cmd_results,
         "timestamp_utc": datetime.now(UTC).isoformat(),
     }
+    for command in cmd_results:
+        command["cmd"] = [redact(arg, env) for arg in command["cmd"]]
+    result.update(fingerprint=check.components, run_id=run_id, outputs_digest=digest(cmd_results))
     if error_msg:
-        result["error"] = error_msg
+        result["error"] = redact(error_msg, env)
 
     if can_cache and cache is not None and verdict == "PASSED" and tree_clean:
         cache.put(
             run_id=run_id,
             gate_name=spec.name,
             input_digest=read_set.digest,
-            receipt=result,
+            receipt=dict(result, status="PASSED", exit=0),
         )
     return result
 
 
 def verify_receipt(
+    receipt_data: dict[str, Any] | Path | str,
+    *,
+    required_targets: list[str] | tuple[()] | None = (),
+    require_full: bool | None = None,
+    require_clean: bool | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify a full clean pass by default. Explicit targets permit targeted runs.
+
+    Anonymous legacy dicts support manifest inspection only, never bound run evidence.
+    The legacy require_clean flag no longer permits dirty passes.
+    """
+    selected = required_targets if isinstance(required_targets, list) else None
+    full = require_full if require_full is not None else not selected
+    return receipts.verify_receipt(receipt_data, full, required_targets=selected)
+
+
+def inspect_manifest(
     receipt_data: dict[str, Any],
     *,
     required_targets: list[str] | None = None,
@@ -428,35 +534,36 @@ def run_gates(
 ) -> RunSummary:
     """Execute requested gate targets in topological DAG order and write a receipt."""
     run_id = uuid.uuid4().hex[:12]
-    receipt_dir = cfg.root / cfg.receipts_dir
-    receipt_dir.mkdir(parents=True, exist_ok=True)
+    receipt_dir = _safe_path(cfg.root, cfg.root / cfg.receipts_dir)
+    _safe_path(cfg.root, cfg.root / ".runs" / "waivers")
+    db = _safe_path(cfg.root, cfg.root / cfg.cache_dir / "step-cache.sqlite")
+    lock_dir = _safe_path(cfg.root, cfg.root / ".build" / "locks")
 
     requested = select_gate_targets(cfg, targets)
-    if not requested:
-        ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        receipt_path = receipt_dir / f"receipt-{ts}-empty.json"
-        empty_payload: dict[str, Any] = {
-            "run_id": run_id,
-            "project": cfg.project_name,
-            "verdict": "INFRA_FAIL",
-            "ok": False,
-            "error": "No gate targets configured or requested (fail-closed)",
-            "expected_targets": [],
-            "gates": [],
-            "timestamp_utc": datetime.now(UTC).isoformat(),
-        }
-        receipt_path.write_text(json.dumps(empty_payload, indent=2) + "\n", encoding="utf-8")
-        return RunSummary(
-            run_id=run_id,
-            verdict="INFRA_FAIL",
-            ok=False,
-            expected_targets=(),
-            gates=(),
-            receipt_path=receipt_path,
-        )
+    subject = receipts.subject(cfg)
+    policy = policy_digest(cfg)
+    versions: dict[str, str] = {}
+    waivers: list[dict[str, Any]] = []
+    targeted = bool(targets and targets != ["all"])
 
-    ordered_names = resolve_execution_order(cfg.gates, requested)
-    cache = StepCache(cfg.root / cfg.cache_dir / "step-cache.sqlite") if use_cache else None
+    ordered_names = resolve_execution_order(cfg.gates, requested) if requested else []
+    for name in ordered_names:
+        receipts.waiver_path(cfg.root, name)
+    receipt_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    scope = (
+        "all"
+        if not targets or targets == ["all"]
+        else "-".join(receipts.safe_name(t) for t in targets[:3])
+    )
+    receipt_path = receipt_dir / (
+        f"receipt-{ts}-{scope}-{run_id}.json"
+        if ordered_names
+        else f"receipt-{ts}-{run_id}-empty.json"
+    )
+    if receipt_path.resolve() != receipt_path.absolute() or (receipt_dir / "latest.json").is_dir():
+        raise ConfigError("unsafe receipt path")
+    cache: StepCache | None = None
 
     results: list[dict[str, Any]] = []
     verdicts_by_name: dict[str, GateVerdict] = {}
@@ -464,6 +571,36 @@ def run_gates(
     for name in ordered_names:
         spec = cfg.gates[name]
         failed_deps = [dep for dep in spec.depends_on if verdicts_by_name.get(dep) != "PASSED"]
+        try:
+            waiver = receipts.read_waiver(cfg.root, name)
+        except (ValueError, OSError, RecursionError, OverflowError):
+            waiver = None
+            error = "invalid waiver"
+        else:
+            error = "expired waiver" if waiver and receipts.expired(waiver) else ""
+        if waiver or error:
+            if waiver:
+                waivers.append(waiver)
+                label = "EXPIRED" if error else "WAIVED"
+                sys.stdout.write(
+                    f"{label} {name}: {waiver['reason']} expires {waiver['expires']}\n"
+                )
+            results.append(
+                dict(
+                    gate=name,
+                    verdict="FAILED",
+                    status="FAILED" if error else "WAIVED",
+                    ok=False,
+                    error=error or "WAIVED",
+                    cache_hit=False,
+                    tree_clean=True,
+                    commands=[],
+                    duration_seconds=0.0,
+                    outputs_digest=digest(waiver),
+                )
+            )
+            verdicts_by_name[name] = "FAILED" if error else "PASSED"
+            continue
         if failed_deps:
             blocked_res: dict[str, Any] = {
                 "gate": name,
@@ -485,45 +622,93 @@ def run_gates(
             verdicts_by_name[name] = "INFRA_FAIL"
             continue
 
-        res = _execute_single_gate(cfg, spec, run_id=run_id, cache=cache, use_cache=use_cache)
+        deps = {r["gate"]: r["outputs_digest"] for r in results if r["gate"] in spec.depends_on}
+        with ExitStack() as stack:
+            for resource in sorted(set(spec.exclusive_resources)):
+                lock_path = _safe_path(cfg.root, lock_dir / digest(resource))
+                lock_dir.mkdir(parents=True, exist_ok=True)
+                lock = stack.enter_context(lock_path.open("a"))
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            res: dict[str, Any]
+            try:
+                if use_cache and cache is None:
+                    cache = StepCache(db)
+                res = _execute_single_gate(
+                    cfg,
+                    spec,
+                    run_id=run_id,
+                    cache=cache,
+                    deps=deps,
+                    policy=policy,
+                    versions=versions,
+                )
+            except sqlite3.Error as exc:
+                res = dict(
+                    gate=name,
+                    verdict="INFRA_FAIL",
+                    ok=False,
+                    cache_hit=False,
+                    commands=[],
+                    tree_clean=False,
+                    duration_seconds=0.0,
+                    error=f"step cache database error: {exc}",
+                )
         results.append(res)
         verdicts_by_name[name] = res["verdict"]
 
-    if any(r["verdict"] == "INFRA_FAIL" for r in results):
+    if not results or any(r["verdict"] == "INFRA_FAIL" for r in results):
         overall: GateVerdict = "INFRA_FAIL"
     elif any(r["verdict"] == "FAILED" for r in results):
         overall = "FAILED"
     else:
         overall = "PASSED"
 
+    gates: list[dict[str, Any]] = []
+    for result in results:
+        cmds = result["commands"]
+        total = len(cfg.gates[result["gate"]].commands)
+        executed = 0 if result["cache_hit"] or "exit" in result else len(cmds)
+        result.setdefault("exit", (cmds[-1]["returncode"] if cmds else 0) or int(not result["ok"]))
+        result.setdefault("status", result["verdict"])
+        result.setdefault("outputs_digest", digest(cmds))
+        result.update(
+            duration=result["duration_seconds"],
+            executed_counts=dict(discovered=total, executed=executed, skipped=total - executed),
+        )
+        gates.append(
+            {k: v for k, v in result.items() if k in receipts.SCHEMA["$defs"]["gate"]["properties"]}
+        )
+    if subject != receipts.subject(cfg):
+        subject["dirty"] = True
     receipt_payload: dict[str, Any] = {
+        "schema_version": 2,
+        "subject": subject,
+        "targeted": targeted,
+        "requested_targets": targets if targeted else [],
+        "policy_digest": policy,
+        "plan_digest": digest([policy, ordered_names]),
+        "toolchain": versions,
+        "waivers": waivers,
         "run_id": run_id,
         "project": cfg.project_name,
         "verdict": overall,
         "ok": overall == "PASSED",
         "expected_targets": ordered_names,
-        "gates": results,
+        "gates": gates,
         "timestamp_utc": datetime.now(UTC).isoformat(),
     }
 
     # Self-verify receipt integrity before returning.
-    valid, validation_errors = verify_receipt(receipt_payload, required_targets=ordered_names)
-    if not valid:
+    valid, validation_errors = inspect_manifest(receipt_payload, required_targets=ordered_names)
+    if not results:
+        receipt_payload["error"] = "No gate targets configured or requested (fail-closed)"
+    elif not valid:
         receipt_payload["verdict"] = "INFRA_FAIL"
         receipt_payload["ok"] = False
         receipt_payload["error"] = f"Receipt self-verification failed: {validation_errors}"
         overall = "INFRA_FAIL"
 
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    scope = "all" if not targets or targets == ["all"] else "-".join(targets[:3])
-    receipt_path = receipt_dir / f"receipt-{ts}-{scope}-{run_id[:6]}.json"
-    receipt_path.write_text(json.dumps(receipt_payload, indent=2) + "\n", encoding="utf-8")
-
-    # Also write a stable latest pointer atomically for downstream tooling.
-    latest_path = receipt_dir / "latest.json"
-    tmp_latest = receipt_dir / f"latest.{run_id}.tmp"
-    tmp_latest.write_text(canonical_json(receipt_payload) + "\n", encoding="utf-8")
-    tmp_latest.replace(latest_path)
+    receipts.write_receipt(receipt_path, receipt_payload)
 
     return RunSummary(
         run_id=run_id,

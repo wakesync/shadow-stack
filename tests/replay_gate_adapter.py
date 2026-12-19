@@ -15,31 +15,64 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from shadow_stack.cache import StepCache
+from shadow_stack.cache import StepCache, digest
 from shadow_stack.config import DoomLoopConfig
 from shadow_stack.doom_loop import DoomLoopGuard
+from shadow_stack.receipts import write_receipt
 
 
-def _write_receipt(path: Path, *, passed: bool, error: str = "") -> None:
+def _write_receipt(
+    path: Path, *, passed: bool, error: str = "", targets: tuple[str, ...] = ("test",)
+) -> None:
     verdict = "PASSED" if passed else "FAILED"
     payload: dict[str, Any] = {
-        "run_id": "replay",
+        "schema_version": 2,
+        "subject": dict(
+            repo="shadow-stack",
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            tree_sha="c" * 40,
+            dirty=False,
+        ),
+        "timestamp_utc": "2026-01-01T00:00:00Z",
+        "targeted": False,
+        "requested_targets": [],
+        "plan_digest": digest(["test"]),
+        "policy_digest": digest({}),
+        "toolchain": {},
+        "waivers": [],
+        "run_id": path.stem,
         "project": "shadow-stack",
         "verdict": verdict,
         "ok": passed,
-        "expected_targets": ["test"],
+        "expected_targets": list(targets),
         "gates": [
             {
-                "gate": "test",
+                "gate": target,
                 "verdict": verdict,
                 "ok": passed,
                 "tree_clean": True,
-                "error": error,
-                "commands": [],
+                **({"error": error} if not passed else {}),
+                "commands": [
+                    dict(
+                        cmd=["test"],
+                        stdout="",
+                        stderr=error,
+                        returncode=int(not passed),
+                        timed_out=False,
+                    )
+                ],
+                "cache_hit": False,
+                "status": verdict,
+                "exit": int(not passed),
+                "duration": 0,
+                "executed_counts": dict(discovered=1, executed=1, skipped=0),
+                "outputs_digest": digest(error),
             }
+            for target in targets
         ],
     }
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    write_receipt(path, payload)
 
 
 def replay_trace(trace_path: Path, *, mutant: bool) -> None:
@@ -79,7 +112,7 @@ def replay_trace(trace_path: Path, *, mutant: bool) -> None:
                     run_id=f"run-{idx}",
                     gate_name=key,
                     input_digest="digest-1",
-                    receipt=receipt_data["gates"][0],
+                    receipt=dict(receipt_data["gates"][0], gate=key, run_id=f"run-{idx}"),
                 )
                 decision = guard.record_attempt(
                     task_id="itf-task",
@@ -132,10 +165,33 @@ def replay_trace(trace_path: Path, *, mutant: bool) -> None:
                 assert cache.get(cached_key, "digest-1") is not None
 
 
+def replay_doom_loop() -> int:
+    """Supply bound pass fixtures to the legacy trace driver, including every mutant.
+
+    Keep its negative fixtures, guard implementation and model comparisons untouched.
+    """
+    from unittest.mock import patch
+
+    import replay_doom_loop_adapter as driver
+
+    legacy_writer = vars(driver)["_write_receipt"]
+
+    def write_state(path: Path, state: dict[str, Any], idx: int) -> Path | None:
+        if state["lastKind"] != "pass":
+            return legacy_writer(path, state, idx)
+        _write_receipt(path, passed=True, targets=driver.MODEL_GATES)
+        return path
+
+    with patch.object(driver, "_write_receipt", write_state):
+        return driver.main([sys.argv[0], *sys.argv[2:]])
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: replay_gate_adapter.py <trace.itf.json>", file=sys.stderr)
         return 2
+    if sys.argv[1] == "--doom-loop":
+        return replay_doom_loop()
     mutant = os.environ.get("REPLAY_MUTANT") == "1"
     replay_trace(Path(sys.argv[1]), mutant=mutant)
     return 0

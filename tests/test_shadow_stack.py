@@ -47,7 +47,7 @@ from shadow_stack.patch_guard import (
     run_patch_guard,
 )
 from shadow_stack.replay import run_all_replays
-from shadow_stack.runner import run_gates, verify_receipt
+from shadow_stack.runner import inspect_manifest, run_gates, verify_receipt
 from shadow_stack.scaffold import (
     ScaffoldError,
     detect_language,
@@ -91,7 +91,17 @@ def test_step_cache_refuses_failures_and_dirty_trees(tmp_path: Path) -> None:
         )
     assert cache.ledger_count() == 0
 
-    good = {"gate": "test", "verdict": "PASSED", "ok": True, "tree_clean": True}
+    good = {
+        "run_id": "r",
+        "outputs_digest": "a" * 64,
+        "exit": 0,
+        "status": "PASSED",
+        "commands": [dict(cmd=["true"], stdout="", stderr="", returncode=0, timed_out=False)],
+        "gate": "test",
+        "verdict": "PASSED",
+        "ok": True,
+        "tree_clean": True,
+    }
     cache.put(run_id="r4", gate_name="test", input_digest="abc", receipt=good)
     assert cache.get("test", "abc") == good
     assert cache.ledger_count() == 1
@@ -118,6 +128,10 @@ depends_on = ["step_a"]
 """,
     )
     cfg = load_config(tmp_path)
+    _git(tmp_path, "init", "-q")
+    (tmp_path / ".gitignore").write_text(".runs/\n.flows/\n", encoding="utf-8")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
     first = run_gates(cfg, ["all"], use_cache=True)
     assert first.ok is True
     assert first.verdict == "PASSED"
@@ -130,6 +144,7 @@ depends_on = ["step_a"]
 
     # Mutating an input invalidates cache digest.
     (tmp_path / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(tmp_path, "commit", "-m", "update input", "src/app.py")
     third = run_gates(cfg, ["all"], use_cache=True)
     assert third.ok is True
     assert all(not g["cache_hit"] for g in third.gates)
@@ -203,7 +218,7 @@ def test_verify_receipt_rejects_missing_and_duplicate_targets() -> None:
         "expected_targets": ["a", "b"],
         "gates": [{"gate": "a", "verdict": "PASSED", "ok": True, "tree_clean": True}],
     }
-    ok, errs = verify_receipt(bad_missing)
+    ok, errs = inspect_manifest(bad_missing)
     assert ok is False
     assert any("Missing expected" in e for e in errs)
 
@@ -216,7 +231,7 @@ def test_verify_receipt_rejects_missing_and_duplicate_targets() -> None:
             {"gate": "a", "verdict": "PASSED", "ok": True, "tree_clean": True},
         ],
     }
-    ok_dup, errs_dup = verify_receipt(bad_dup)
+    ok_dup, errs_dup = inspect_manifest(bad_dup)
     assert ok_dup is False
     assert any("Duplicate gate" in e for e in errs_dup)
 
@@ -582,7 +597,7 @@ def test_doom_loop_run_level_infra_fail_hits_stagnation(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     done = guard.record_attempt(task_id="stag", receipt_path=ok, diff_text="")
-    assert done.decision == "COMPLETE" and done.failure_signatures == ()
+    assert done.decision == "ESCALATE_MISSING_RECEIPT" and "unbound" in done.reason
 
 
 def test_doom_loop_never_continues_forever_on_real_empty_run_receipt(tmp_path: Path) -> None:
@@ -1805,7 +1820,7 @@ assert.equal(decode({"#bigint": "9007199254740993"}), 9007199254740993n);
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SPEC_ADAPTERS = (
-    ("tests/replay_doom_loop_adapter.py", "specs/traces/doom_loop.itf.json", 12),
+    ("tests/replay_gate_adapter.py", "specs/traces/doom_loop.itf.json", 12),
     ("tests/replay_step_cache_adapter.py", "specs/traces/step_cache.itf.json", 9),
 )
 
@@ -1816,7 +1831,13 @@ def _run_adapter(script: str, trace: Path, *, mutant: bool) -> subprocess.Comple
     if mutant:
         env["REPLAY_MUTANT"] = "1"
     return subprocess.run(
-        [sys.executable, "-B", str(_REPO_ROOT / script), str(trace)],
+        [
+            sys.executable,
+            "-B",
+            str(_REPO_ROOT / script),
+            *(["--doom-loop"] if script == "tests/replay_gate_adapter.py" else []),
+            str(trace),
+        ],
         cwd=_REPO_ROOT,
         env=env,
         capture_output=True,
