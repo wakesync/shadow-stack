@@ -13,17 +13,20 @@ or its digest diverges from last_checked_digest, the spec is flagged as drifted.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from shadow_stack.cache import expand_input_globs
-from shadow_stack.config import SpecDriftConfig
+from shadow_stack.config import ShadowStackConfig, SpecDriftConfig, validate_git_ref
+from shadow_stack.patch_guard import path_matches_any
 
 COVERED_RE = re.compile(r"covered_files\s*:\s*(.+)")
-SHA_RE = re.compile(r"last_checked_sha\s*:\s*([0-9a-fA-F]{7,40})")
+SHA_RE = re.compile(r"last_checked_sha\s*:\s*([0-9a-fA-F]{7,40})(?![\w-])")
 DIGEST_RE = re.compile(r"last_checked_digest\s*:\s*([0-9a-fA-F]{64})")
 
 
@@ -144,6 +147,13 @@ def run_spec_drift_check(root: Path, cfg: SpecDriftConfig) -> list[DriftFinding]
     resolved_root = root.resolve()
     findings: list[DriftFinding] = []
 
+    base = None
+    if cfg.require_anchor_on_base:
+        try:
+            base = _commit(root, cfg.base_ref)
+        except (OSError, ValueError) as exc:
+            return [DriftFinding(".", "anchor-not-on-base", str(exc))]
+
     for spec_rel in expand_input_globs(resolved_root, cfg.spec_globs):
         text = (resolved_root / spec_rel).read_text(encoding="utf-8", errors="replace")
         header = parse_spec_header(text)
@@ -158,6 +168,15 @@ def run_spec_drift_check(root: Path, cfg: SpecDriftConfig) -> list[DriftFinding]
                 )
             continue
 
+        if base and header.last_checked_sha:
+            try:
+                _ancestor(root, header.last_checked_sha, base)
+            except (ValueError, OSError) as exc:
+                findings.append(DriftFinding(spec_rel, "anchor-not-on-base", str(exc)))
+        if not header.last_checked_sha and re.search(
+            r"last_checked_sha\s*:", "\n".join(text.splitlines()[:40])
+        ):
+            findings.append(DriftFinding(spec_rel, "invalid-drift-sha", "Malformed SHA"))
         matched_files = expand_input_globs(resolved_root, header.covered_patterns)
         if not matched_files:
             findings.append(
@@ -221,3 +240,117 @@ def run_spec_drift_check(root: Path, cfg: SpecDriftConfig) -> list[DriftFinding]
                 )
 
     return findings
+
+
+def _git(root: Path, *args: str) -> bytes:
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip() or "Git check failed")
+    return result.stdout
+
+
+def _commit(root: Path, ref: str) -> str:
+    validate_git_ref(ref, "commit")
+    sha = (
+        _git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+    )
+    if not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", sha):
+        raise ValueError(f"Invalid commit: {ref}")
+    return sha
+
+
+def _ancestor(root: Path, anchor: str, base: str) -> str:
+    try:
+        sha = _commit(root, anchor)
+        _git(root, "merge-base", "--is-ancestor", sha, base)
+        return sha
+    except ValueError as exc:
+        raise ValueError(f"anchor-not-on-base: {anchor} not reachable from {base}") from exc
+
+
+def _tree(root: Path, sha: str, patterns: tuple[str, ...]) -> dict[str, str]:
+    blobs: dict[str, str] = {}
+    for record in _git(root, "ls-tree", "-rz", sha).split(b"\0"):
+        if record:
+            meta, name = record.split(b"\t", 1)
+            _, kind, oid = meta.split()
+            path = name.decode()
+            if kind == b"blob" and path_matches_any(path, patterns):
+                blobs[path] = oid.decode()
+    return blobs
+
+
+def _tree_digest(root: Path, blobs: dict[str, str]) -> str:
+    digest = hashlib.sha256()
+    for name, blob in sorted(blobs.items()):
+        digest.update(name.encode() + b"\0" + _git(root, "cat-file", "blob", blob) + b"\0")
+    return digest.hexdigest()
+
+
+def pr_range(cfg: ShadowStackConfig, args: argparse.Namespace) -> int:
+    """Inspect the committed head tree, never the caller's working tree."""
+    root, policy = cfg.root, cfg.spec_drift
+    try:
+        left, sep, right = re.split(r"(\.{2,3})", args.pr_range)
+        base, head = _commit(root, left), _commit(root, right)
+        start = _git(root, "merge-base", base, head).decode().strip() if sep == "..." else base
+        changed = set(
+            _git(root, "diff", "--no-renames", "--name-only", "-z", start, head, "--")
+            .decode()
+            .split("\0")
+        )
+        for path, oid in _tree(root, head, policy.spec_globs).items():
+            text = _git(root, "cat-file", "blob", oid).decode()
+            header = parse_spec_header(text)
+            if not header or not header.covered_patterns:
+                if policy.strict:
+                    raise ValueError(f"{path}: missing-drift-header")
+                continue
+            patterns = header.covered_patterns
+            current = _tree(root, head, patterns)
+            if not current:
+                raise ValueError(f"{path}: empty-covered-files")
+            if header.last_checked_sha:
+                anchor = _ancestor(root, header.last_checked_sha, base)
+                previous = _tree(root, anchor, patterns)
+                if previous != current:
+                    affected = sorted(changed.intersection(previous.keys() | current.keys()))
+                    raise ValueError(f"{path}: spec-sha-drift since {anchor}: {affected}")
+            elif re.search(r"last_checked_sha\s*:", "\n".join(text.splitlines()[:40])) or (
+                policy.strict and not header.last_checked_digest
+            ):
+                raise ValueError(f"{path}: missing or invalid drift anchor")
+            if (
+                header.last_checked_digest
+                and _tree_digest(root, current) != header.last_checked_digest
+            ):
+                raise ValueError(f"{path}: spec-digest-drift")
+        return 0
+    except (ValueError, OSError) as exc:
+        sys.stderr.write(f"drift: {exc}\n")
+        return 1
+
+
+def remap(cfg: ShadowStackConfig, args: argparse.Namespace) -> int:
+    root = cfg.root.resolve()
+    try:
+        path = (root / args.spec).resolve(strict=True)
+        if ".." in Path(args.spec).parts or not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("Invalid spec path")
+        header = parse_spec_header(path.read_text(encoding="utf-8"))
+        if not header or not header.last_checked_sha or not header.covered_patterns:
+            raise ValueError("Expected covered_files and last_checked_sha")
+        base = _commit(root, args.base or cfg.spec_drift.base_ref)
+        target = _tree(root, _commit(root, header.last_checked_sha), header.covered_patterns)
+        if not target:
+            raise ValueError("empty-covered-files")
+        if header.last_checked_digest and _tree_digest(root, target) != header.last_checked_digest:
+            raise ValueError("Anchor and digest disagree")
+        for sha in _git(root, "rev-list", base).decode().splitlines():
+            if _tree(root, sha, header.covered_patterns) == target:
+                sys.stdout.write(f"{args.spec}: suggested last_checked_sha: {sha}\n")
+                return 0
+        raise ValueError("No matching commit on base")
+    except (ValueError, OSError, RuntimeError) as exc:
+        sys.stderr.write(f"remap: {exc}\n")
+        return 1
