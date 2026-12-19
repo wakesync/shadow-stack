@@ -799,6 +799,7 @@ class DoctorReport:
     artifact_violations: tuple[str, ...]
     tools: dict[str, bool]
     gate_count: int
+    warnings: tuple[str, ...] = ()
     cleaned_artifacts: tuple[str, ...] = ()
 
 
@@ -856,5 +857,6 @@ def run_doctor(
         artifact_violations=tuple(violations),
         tools=tools,
         gate_count=len(cfg.gates),
+        warnings=cfg.warnings,
         cleaned_artifacts=cleaned,
     )

@@ -621,7 +621,7 @@ allow_cache = false
     (tmp_path / "src" / "a.txt").write_text("1", encoding="utf-8")
     first = run_gates(cfg, None, use_cache=True)
     assert first.verdict == "PASSED"
-    assert first.expected_targets == ("declared", "undeclared", "uncached")
+    assert first.expected_targets == ("declared", "uncached", "undeclared")
     by_name = {g["gate"]: g for g in first.gates}
     assert by_name["declared"]["commands"][0]["stdout"].split() == ["from-gate-env", "1"]
     assert by_name["declared"]["read_set_file_count"] == 1
