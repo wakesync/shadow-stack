@@ -34,7 +34,12 @@ from shadow_stack.doom_loop import (
 )
 from shadow_stack.hygiene import run_hygiene_check
 from shadow_stack.replay import run_adapter, run_all_replays, run_log_checker, validate_itf_trace
-from shadow_stack.runner import compute_watched_tree_digest, run_gates, verify_receipt
+from shadow_stack.runner import (
+    compute_watched_tree_digest,
+    inspect_manifest,
+    run_gates,
+    verify_receipt,
+)
 from shadow_stack.scaffold import detect_language, init_repo, render_default_config, run_doctor
 from shadow_stack.spec_drift import (
     compute_covered_digest,
@@ -272,7 +277,7 @@ def test_spec_drift_sha_anchor_outside_git_fails_closed(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_expand_input_globs_skips_symlinks_dirs_and_skip_dirs(tmp_path: Path) -> None:
+def test_expand_input_globs_tracks_symlinks_skips_dirs_and_skip_dirs(tmp_path: Path) -> None:
     (tmp_path / "src" / "pkg").mkdir(parents=True)
     (tmp_path / "src" / "a.py").write_text("a", encoding="utf-8")
     (tmp_path / "src" / "pkg" / "b.py").write_text("b", encoding="utf-8")
@@ -282,14 +287,21 @@ def test_expand_input_globs_skips_symlinks_dirs_and_skip_dirs(tmp_path: Path) ->
     (tmp_path / ".venv" / "d.py").write_text("d", encoding="utf-8")
     (tmp_path / "src" / "link.py").symlink_to(tmp_path / "src" / "a.py")
 
-    assert expand_input_globs(tmp_path, ("src/**/*.py",)) == ("src/a.py", "src/pkg/b.py")
+    assert expand_input_globs(tmp_path, ("src/**/*.py",)) == (
+        "src/a.py",
+        "src/link.py",
+        "src/pkg/b.py",
+    )
     # Directories matched by a glob are not files; duplicates collapse; output is sorted.
     assert expand_input_globs(tmp_path, ("src/*", "src/pkg/b.py", "src/a.py")) == (
         "src/a.py",
+        "src/link.py",
         "src/pkg/b.py",
     )
     # Direct paths obey the same skip rules as globbed ones.
-    assert expand_input_globs(tmp_path, (".venv/d.py", "src/link.py", "missing.py")) == ()
+    assert expand_input_globs(tmp_path, (".venv/d.py", "src/link.py", "missing.py")) == (
+        "src/link.py",
+    )
     assert expand_input_globs(tmp_path, (".venv/d.py",), skip_dirs=frozenset()) == (".venv/d.py",)
     assert expand_input_globs(tmp_path, ()) == ()
 
@@ -327,7 +339,17 @@ def test_step_cache_get_rejects_corrupt_or_non_passing_rows(tmp_path: Path) -> N
     assert cache.get("g", "d") is None
     assert cache.ledger_count() == 0
 
-    good = {"gate": "g", "verdict": "PASSED", "ok": True, "tree_clean": True}
+    good = {
+        "run_id": "r",
+        "outputs_digest": "a" * 64,
+        "exit": 0,
+        "status": "PASSED",
+        "commands": [dict(cmd=["true"], stdout="", stderr="", returncode=0, timed_out=False)],
+        "gate": "g",
+        "verdict": "PASSED",
+        "ok": True,
+        "tree_clean": True,
+    }
     cache.put(run_id="r1", gate_name="g", input_digest="d", receipt=good)
     cache.put(run_id="r2", gate_name="g", input_digest="d", receipt={**good, "n": 2})
     hit = cache.get("g", "d")
@@ -424,21 +446,21 @@ def _passing_receipt() -> dict[str, Any]:
 
 
 def test_verify_receipt_accepts_consistent_receipts() -> None:
-    assert verify_receipt(_passing_receipt()) == (True, [])
-    assert verify_receipt(_passing_receipt(), required_targets=["test"]) == (True, [])
+    assert inspect_manifest(_passing_receipt()) == (True, [])
+    assert inspect_manifest(_passing_receipt(), required_targets=["test"]) == (True, [])
 
     failing = _passing_receipt()
     failing["verdict"] = "FAILED"
     failing["ok"] = False
     failing["gates"][1] = {"gate": "test", "verdict": "FAILED", "ok": False, "tree_clean": True}
-    assert verify_receipt(failing) == (True, [])
+    assert inspect_manifest(failing) == (True, [])
 
 
 def test_verify_receipt_rejects_every_inconsistency() -> None:
     def errors_after(mutate: Mutator, **kwargs: Any) -> list[str]:
         receipt = _passing_receipt()
         mutate(receipt)
-        ok, errs = verify_receipt(receipt, **kwargs)
+        ok, errs = inspect_manifest(receipt, **kwargs)
         assert ok is False and errs
         return errs
 
@@ -1268,5 +1290,4 @@ def test_doom_loop_top_level_pass_claim_needs_passing_gates(tmp_path: Path) -> N
     done = guard.record_attempt(
         task_id="t", receipt_path=receipt, diff_text="", author_family="openai"
     )
-    assert done.decision == "COMPLETE" and done.should_escalate is False
-    assert done.attempt_number == 1 and done.recommended_reviewer_family == "anthropic"
+    assert done.decision == "ESCALATE_MISSING_RECEIPT" and "unbound" in done.reason

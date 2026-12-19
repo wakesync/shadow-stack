@@ -18,6 +18,15 @@ SECRET = re.compile(
     r"password|passwd|token|secret|credential|api_?key|key|authorization|^AWS_", re.I
 )
 VERSION = re.compile(r"(?<![\w.])v?(\d+(?:\.\d+)+(?:[-+][\w.+-]+)?)(?![\w.])")
+DEFAULT_ENV_ALLOW = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TZ",
+    "SYSTEMROOT",
+    "SHADOW_STACK_PATCH_GUARD_BASE",
+)
 LIMIT = 65536
 
 
@@ -33,11 +42,7 @@ def pins(raw: dict[str, Any], root: Path) -> dict[str, str]:
 
 
 def gate_env(cfg: ShadowStackConfig, spec: GateSpec, *, create: bool = True) -> dict[str, str]:
-    allow = (
-        spec.env_allow
-        if spec.env_allow is not None
-        else ("PATH", "LANG", "LC_ALL", "TERM", "TZ", "SYSTEMROOT", "SHADOW_STACK_PATCH_GUARD_BASE")
-    )
+    allow = DEFAULT_ENV_ALLOW if spec.env_allow is None else spec.env_allow
     env = {k: os.environ[k] for k in allow if k in os.environ}
     env.setdefault("PATH", os.defpath)
     env.update(spec.env)
@@ -187,7 +192,7 @@ def preflight(cfg: ShadowStackConfig, spec: GateSpec, env: dict[str, str]) -> di
                 actual = match[1]
         if pin and actual != pin.removeprefix("v"):
             raise ValueError(f"wrong version: {tool} expected {pin}, got {actual or 'unknown'}")
-        versions[tool] = actual or "sha256:" + binary_digest(Path(path))
+        versions[tool] = (actual + "+" if actual else "") + "sha256:" + binary_digest(Path(path))
     return versions
 
 

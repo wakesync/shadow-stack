@@ -312,6 +312,12 @@ def replay_trace(trace_path: Path, mutant_module: types.ModuleType | None = None
                     "ok": bool(state["lastOk"]),
                     "tree_clean": bool(state["lastTreeClean"]),
                     "run": run,
+                    "run_id": _run_label(run),
+                    "outputs_digest": "a" * 64,
+                    "exit": 0,
+                    "commands": [
+                        dict(cmd=["true"], stdout="", stderr="", returncode=0, timed_out=False)
+                    ],
                     "waivers": [gate] if state["lastWaived"] else [],
                     "status": state["lastStatus"],
                 }

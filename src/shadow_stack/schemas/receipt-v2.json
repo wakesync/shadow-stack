@@ -5,7 +5,7 @@
   "properties":{
     "schema_version":{"type":"integer","const":2},
     "subject":{"type":"object","additionalProperties":false,"required":["repo","base_sha","head_sha","tree_sha","dirty"],"properties":{
-      "repo":{"type":"string"},"base_sha":{"type":"string"},"head_sha":{"type":"string"},"tree_sha":{"type":"string"},"dirty":{"type":"boolean"}}},
+      "repo":{"type":"string"},"base_sha":{"type":"string"},"head_sha":{"type":"string","pattern":"^$|^([0-9a-f]{40}|[0-9a-f]{64})$"},"tree_sha":{"type":"string","pattern":"^$|^([0-9a-f]{40}|[0-9a-f]{64})$"},"dirty":{"type":"boolean"}}},
     "targeted":{"type":"boolean"},"requested_targets":{"$ref":"#/$defs/strings"},"expected_targets":{"$ref":"#/$defs/strings"},
     "plan_digest":{"$ref":"#/$defs/hash"},"policy_digest":{"$ref":"#/$defs/hash"},"receipt_digest":{"$ref":"#/$defs/hash"},
     "toolchain":{"type":"object","additionalProperties":{"type":"string"}},
@@ -22,7 +22,7 @@
     "command":{"type":"object","additionalProperties":false,"required":["cmd","stdout","stderr","returncode","timed_out"],"properties":{"cmd":{"$ref":"#/$defs/strings"},"stdout":{"type":"string"},"stderr":{"type":"string"},"returncode":{"type":"integer"},"timed_out":{"type":"boolean"}}},
     "gate":{"type":"object","additionalProperties":false,"required":["gate","verdict","ok","tree_clean","cache_hit","status","exit","duration","executed_counts","outputs_digest","commands"],"properties":{
       "gate":{"type":"string"},"verdict":{"$ref":"#/$defs/verdict"},"ok":{"type":"boolean"},"tree_clean":{"type":"boolean"},"cache_hit":{"type":"boolean"},
-      "status":{"type":"string","enum":["PASSED","FAILED","INFRA_FAIL","WAIVED"]},"exit":{"type":"integer"},"duration":{"type":"number","minimum":0},"duration_seconds":{"type":"number","minimum":0},
+      "status":{"type":"string","enum":["PASSED","CACHED","FAILED","INFRA_FAIL","WAIVED"]},"exit":{"type":"integer"},"duration":{"type":"number","minimum":0},"duration_seconds":{"type":"number","minimum":0},
       "executed_counts":{"$ref":"#/$defs/counts"},"outputs_digest":{"$ref":"#/$defs/hash"},"cached_from_run":{"type":"string"},"commands":{"type":"array","items":{"$ref":"#/$defs/command"}},"error":{"type":"string"}
     }}
   }

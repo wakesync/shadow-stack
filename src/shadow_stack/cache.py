@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,36 +46,45 @@ class ReadSetDigest:
     files: tuple[str, ...]
 
 
+class UnsafeInput(ValueError):
+    """An input cannot safely participate in cache lookup."""
+
+
+def _file_digest(full: Path) -> str:
+    h = hashlib.sha256(full.read_bytes()).hexdigest()
+    return digest([os.readlink(full), h]) if full.is_symlink() else h
+
+
 def expand_input_globs(
     root: Path,
     patterns: tuple[str, ...],
     skip_dirs: frozenset[str] = DEFAULT_SKIP_DIRS,
+    *,
+    strict: bool = False,
 ) -> tuple[str, ...]:
     """Expand workspace-relative globs into sorted POSIX file paths."""
     matched: set[str] = set()
     for pattern in patterns:
         if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
             raise ValueError(f"Unsafe input glob: {pattern}")
-        direct = root / pattern
-        if not any(c in pattern for c in "*?[") and not direct.resolve().is_relative_to(
-            root.resolve()
-        ):
-            raise ValueError(f"Unsafe input glob: {pattern}")
-        if not any(c in pattern for c in "*?[") and not direct.is_symlink() and direct.is_file():
-            rel = direct.relative_to(root).as_posix()
-            if not any(part in skip_dirs for part in direct.relative_to(root).parts):
-                matched.add(rel)
-            continue
-        for candidate in root.glob(pattern):
-            if any(part in skip_dirs for part in candidate.relative_to(root).parts):
+        candidates = root.glob(pattern) if any(c in pattern for c in "*?[") else (root / pattern,)
+        for candidate in candidates:
+            rel = candidate.relative_to(root)
+            if any(part in skip_dirs for part in rel.parts):
                 continue
-            if (
-                candidate.is_symlink()
-                or not candidate.resolve().is_relative_to(root.resolve())
-                or not candidate.is_file()
-            ):
+            try:
+                safe = candidate.resolve().is_relative_to(root.resolve()) and (
+                    not candidate.is_symlink() or candidate.is_file()
+                )
+            except (OSError, RuntimeError):
+                safe = False
+            if not safe:
+                if strict:
+                    raise UnsafeInput(f"Unsafe input glob: {pattern}")
+                # Planning lists only readable workspace files; fingerprinting must not omit links.
                 continue
-            matched.add(candidate.relative_to(root).as_posix())
+            if candidate.is_file():
+                matched.add(rel.as_posix())
     return tuple(sorted(matched))
 
 
@@ -97,11 +108,11 @@ def compute_gate_input_digest(
             files=(),
         )
 
-    files = expand_input_globs(root, gate.inputs)
+    files = expand_input_globs(root, gate.inputs, strict=True)
     file_digests: list[dict[str, str]] = []
     for rel in files:
         full = root / rel
-        h = hashlib.sha256(full.read_bytes()).hexdigest()
+        h = _file_digest(full)
         file_digests.append({"path": rel, "sha256": h})
 
     payload = {
@@ -135,32 +146,36 @@ def fingerprint(
     import platform
     from dataclasses import replace
 
-    read = compute_gate_input_digest(root, replace(spec, env={}))
-    locks = expand_input_globs(
-        root,
-        (
-            "uv.lock",
-            "package-lock.json",
-            "pnpm-lock.yaml",
-            "Cargo.lock",
-            "poetry.lock",
-            "verify/contracts.lock",
-            "yarn.lock",
-            "go.sum",
-        ),
-    )
+    from shadow_stack.toolchain import DEFAULT_ENV_ALLOW
+
+    allow = DEFAULT_ENV_ALLOW if spec.env_allow is None else spec.env_allow
+    try:
+        read = compute_gate_input_digest(root, replace(spec, env={}))
+        locks = expand_input_globs(
+            root,
+            (
+                "uv.lock",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "Cargo.lock",
+                "poetry.lock",
+                "verify/contracts.lock",
+                "yarn.lock",
+                "go.sum",
+            ),
+            strict=True,
+        )
+        lock_hashes = {name: _file_digest(root / name) for name in locks}
+    except (UnsafeInput, RuntimeError, OSError):
+        return ReadSetDigest("", 0, False, ()), {}
     components = {
         "inputs": read.digest,
         "tool_version": digest(
             [versions, platform.system(), platform.machine(), platform.python_version()]
         ),
-        "env": digest(
-            {k: env.get(k) for k in (set(spec.env_allow or ()) | set(spec.env)) - {"TERM"}}
-        ),
+        "env": digest({k: env.get(k) for k in (set(allow) | set(spec.env)) - {"TERM"}}),
         "exclusive_resources": digest(spec.exclusive_resources),
-        "lockfile": digest(
-            {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in locks}
-        ),
+        "lockfile": digest(lock_hashes),
         "dep_output": digest(list(deps.items())),
         "policy": policy,
     }
@@ -191,7 +206,7 @@ class StepCache:
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS cache_head (
@@ -219,7 +234,7 @@ class StepCache:
 
     def get(self, gate_name: str, input_digest: str) -> dict[str, Any] | None:
         """Return a cached passing gate receipt if present, else None."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute(
                 """
                 SELECT receipt_json FROM cache_head
@@ -231,16 +246,26 @@ class StepCache:
             return None
         try:
             parsed: Any = json.loads(str(row[0]))
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return None
         if not isinstance(parsed, dict):
             return None
+        from shadow_stack.receipts import SCHEMA, passing_gate, validate
+
         parsed_dict = cast(dict[str, Any], parsed)
-        if parsed_dict.get("verdict") != "PASSED" or parsed_dict.get("ok") is not True:
+        run_id = parsed_dict.get("run_id")
+        if (
+            parsed_dict.get("gate") != gate_name
+            or not isinstance(run_id, str)
+            or not run_id.strip()
+        ):
             return None
-        if parsed_dict.get("tree_clean") is not True:
+        try:
+            validate(parsed_dict.get("outputs_digest"), SCHEMA["$defs"]["hash"])
+            validate(parsed_dict.get("commands"), SCHEMA["$defs"]["gate"]["properties"]["commands"])
+        except (ValueError, TypeError, RecursionError):
             return None
-        if parsed_dict.get("waivers") or parsed_dict.get("status", "PASSED") != "PASSED":
+        if not passing_gate(parsed_dict):
             return None
         return parsed_dict
 
@@ -268,7 +293,7 @@ class StepCache:
 
         payload = canonical_json(receipt)
         now = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO cache_head (gate_name, input_digest, run_id, receipt_json, recorded_at_utc)
@@ -289,20 +314,27 @@ class StepCache:
             )
 
     def reasons(self, name: str, components: dict[str, str]) -> list[str]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT receipt_json FROM cache_ledger WHERE gate_name=? ORDER BY seq DESC LIMIT 1",
                 (name,),
             ).fetchone()
         if not row:
             return ["cache_missing"]
-        previous = json.loads(row[0]).get("fingerprint", {})
+        try:
+            previous = json.loads(row[0]).get("fingerprint", {})
+            if not isinstance(previous, dict):
+                return ["cache_corrupt"]
+        except (AttributeError, ValueError, TypeError, RecursionError):
+            return ["cache_corrupt"]
         return [
-            key + "_changed" for key, value in components.items() if previous.get(key) != value
+            key + "_changed"
+            for key, value in components.items()
+            if cast(dict[str, Any], previous).get(key) != value
         ] or ["cache_missing"]
 
     def ledger_count(self) -> int:
         """Return total immutable ledger entries recorded."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT COUNT(*) FROM cache_ledger").fetchone()
         return int(row[0]) if row else 0

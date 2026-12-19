@@ -14,6 +14,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -187,8 +188,21 @@ def lookup(
     return Lookup(env, versions, read, parts, hit)
 
 
+def _safe_path(root: Path, target: Path) -> Path:
+    current = root
+    if not target.is_relative_to(root) or ".." in target.parts:
+        raise ConfigError(f"unsafe path: {target}")
+    for part in target.relative_to(root).parts:
+        current /= part
+        if current.is_symlink():
+            raise ConfigError(f"unsafe symlink: {current}")
+    if not target.resolve().is_relative_to(root.resolve()):
+        raise ConfigError(f"unsafe path: {target}")
+    return target
+
+
 def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
-    db = cfg.root / cfg.cache_dir / "step-cache.sqlite"
+    db = _safe_path(cfg.root, cfg.root / cfg.cache_dir / "step-cache.sqlite")
     cache = StepCache(db, readonly=True) if db.is_file() else None
     outputs: dict[str, str] = {}
     policy = policy_digest(cfg)
@@ -207,10 +221,14 @@ def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
                 check = lookup(cfg, spec, cache, deps, policy, planning=True)
                 if not item["cache_eligible"]:
                     reasons = ["cache_disabled"]
+                elif not check.read.declared:
+                    reasons = ["undeclared"]
                 elif check.hit:
                     outputs[name] = check.hit["outputs_digest"]
                 else:
                     reasons = cache.reasons(name, check.components) if cache else ["cache_missing"]
+        except sqlite3.Error:
+            reasons = ["cache_corrupt"]
         except FileNotFoundError:
             reasons = ["tool_missing"]
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -407,7 +425,7 @@ def _execute_single_gate(
             run_id=run_id,
             gate_name=spec.name,
             input_digest=read_set.digest,
-            receipt=result,
+            receipt=dict(result, status="PASSED", exit=0),
         )
     return result
 
@@ -425,20 +443,11 @@ def verify_receipt(
     The legacy require_clean flag no longer permits dirty passes.
     """
     selected = required_targets if isinstance(required_targets, list) else None
-    if (
-        isinstance(receipt_data, dict)
-        and "schema_version" not in receipt_data
-        and "run_id" not in receipt_data
-        and required_targets is not None
-        and require_full is None
-        and require_clean is None
-    ):
-        return _validate_manifest(receipt_data, required_targets=selected)
     full = require_full if require_full is not None else not selected
     return receipts.verify_receipt(receipt_data, full, required_targets=selected)
 
 
-def _validate_manifest(
+def inspect_manifest(
     receipt_data: dict[str, Any],
     *,
     required_targets: list[str] | None = None,
@@ -518,7 +527,9 @@ def run_gates(
 ) -> RunSummary:
     """Execute requested gate targets in topological DAG order and write a receipt."""
     run_id = uuid.uuid4().hex[:12]
-    receipt_dir = cfg.root / cfg.receipts_dir
+    receipt_dir = _safe_path(cfg.root, cfg.root / cfg.receipts_dir)
+    db = _safe_path(cfg.root, cfg.root / cfg.cache_dir / "step-cache.sqlite")
+    lock_dir = _safe_path(cfg.root, cfg.root / ".build" / "locks")
     receipt_dir.mkdir(parents=True, exist_ok=True)
 
     requested = select_gate_targets(cfg, targets)
@@ -542,7 +553,7 @@ def run_gates(
     )
     if receipt_path.resolve() != receipt_path.absolute() or (receipt_dir / "latest.json").is_dir():
         raise ConfigError("unsafe receipt path")
-    cache = StepCache(cfg.root / cfg.cache_dir / "step-cache.sqlite") if use_cache else None
+    cache: StepCache | None = None
 
     results: list[dict[str, Any]] = []
     verdicts_by_name: dict[str, GateVerdict] = {}
@@ -604,13 +615,34 @@ def run_gates(
         deps = {r["gate"]: r["outputs_digest"] for r in results if r["gate"] in spec.depends_on}
         with ExitStack() as stack:
             for resource in sorted(set(spec.exclusive_resources)):
-                lock_dir = cfg.root / ".build" / "locks"
+                lock_path = _safe_path(cfg.root, lock_dir / digest(resource))
                 lock_dir.mkdir(parents=True, exist_ok=True)
-                lock = stack.enter_context((lock_dir / digest(resource)).open("a"))
+                lock = stack.enter_context(lock_path.open("a"))
                 fcntl.flock(lock, fcntl.LOCK_EX)
-            res = _execute_single_gate(
-                cfg, spec, run_id=run_id, cache=cache, deps=deps, policy=policy, versions=versions
-            )
+            res: dict[str, Any]
+            try:
+                if use_cache and cache is None:
+                    cache = StepCache(db)
+                res = _execute_single_gate(
+                    cfg,
+                    spec,
+                    run_id=run_id,
+                    cache=cache,
+                    deps=deps,
+                    policy=policy,
+                    versions=versions,
+                )
+            except sqlite3.Error as exc:
+                res = dict(
+                    gate=name,
+                    verdict="INFRA_FAIL",
+                    ok=False,
+                    cache_hit=False,
+                    commands=[],
+                    tree_clean=False,
+                    duration_seconds=0.0,
+                    error=f"step cache database error: {exc}",
+                )
         results.append(res)
         verdicts_by_name[name] = res["verdict"]
 
@@ -657,7 +689,7 @@ def run_gates(
     }
 
     # Self-verify receipt integrity before returning.
-    valid, validation_errors = _validate_manifest(receipt_payload, required_targets=ordered_names)
+    valid, validation_errors = inspect_manifest(receipt_payload, required_targets=ordered_names)
     if not results:
         receipt_payload["error"] = "No gate targets configured or requested (fail-closed)"
     elif not valid:

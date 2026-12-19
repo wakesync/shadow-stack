@@ -1,5 +1,5 @@
 // covered_files: src/shadow_stack/cache.py, src/shadow_stack/doom_loop.py
-// last_checked_digest: 0ab2729a67a629d8e4dd2d4bb52d04f28bc53d5426bebc6d42226fd792a92b2f
+// last_checked_digest: f4a6635e25f024b872d0fa619094718cef1eebaa0a31779f980b3e3d36d91de6
 //
 // Formal protocol model for Shadow Stack's step cache and doom-loop circuit breaker.
 // Run with: quint run --invariant=inv --max-samples=300 --max-steps=20 specs/gate_lifecycle.qnt

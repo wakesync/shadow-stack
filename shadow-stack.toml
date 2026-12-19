@@ -55,7 +55,7 @@ timeout_seconds = 60
 [[replay.adapters]]
 name = "doom-loop-itf"
 trace_glob = "specs/traces/doom_loop.itf.json"
-command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_doom_loop_adapter.py"]
+command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_gate_adapter.py", "--doom-loop"]
 mutant_env_var = "REPLAY_MUTANT"
 mutant_env_value = "1"
 require_mutant_fail = true

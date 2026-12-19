@@ -495,7 +495,8 @@ def test_loop_record_status_reviewer_and_reset(tmp_path: Path, capsys: Capture) 
     assert capsys.readouterr().out.strip() == "anthropic"
 
     rc, done = record("--receipt", str(passing), "--diff-file", str(diff_b))
-    assert rc == 0 and done["decision"] == "COMPLETE"
+    assert rc == 2 and done["decision"] == "ESCALATE_MISSING_RECEIPT"
+    assert "unbound" in done["reason"]
 
     assert _run(root, "loop", "reset", "--task", "t") == 0
     assert "doom-loop state reset for task 't'" in capsys.readouterr().out
@@ -590,3 +591,13 @@ def test_module_entrypoint_runs_as_script(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0
     assert proc.stdout.strip() == f"shadow-stack {__version__}"
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_anonymous_gate(tmp_path: Path, capsys: Capture, passed: bool):
+    root = _repo(tmp_path)
+    path = _receipt(root / "anonymous.json", passed=passed)
+    path.write_text(path.read_text().replace('"test"', '"good"'))
+    assert _run(root, "gate", "good", "--verify-receipt", str(path)) == 1
+    captured = capsys.readouterr()
+    assert "unbound" in captured.out + captured.err

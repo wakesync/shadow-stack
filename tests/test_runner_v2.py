@@ -28,6 +28,9 @@ inputs=["shadow-stack.toml"]
     cfg = load_config(tmp_path)
     assert run_gates(cfg).ok
     assert run_gates(cfg).gates[0]["cache_hit"]
+    tool.write_text("#!/bin/sh\n# replacement\necho quint 0.35.0\n")
+    assert "tool_version_changed" in _reasons(tmp_path)
+    assert not run_gates(cfg).gates[0]["cache_hit"]
     tool.unlink()
     missing = run_gates(cfg).gates[0]
     assert missing["exit"] == 127 and missing["status"] == "INFRA_FAIL" and not missing["cache_hit"]
@@ -77,9 +80,10 @@ def test_escape(tmp_path: Path):
     with pytest.raises(ValueError):
         expand_input_globs(tmp_path, ("../../*",))
     (tmp_path / "link").symlink_to(tmp_path.parent)
-    assert not expand_input_globs(tmp_path, ("link/*",))
     with pytest.raises(ValueError):
-        expand_input_globs(tmp_path, ("link",))
+        expand_input_globs(tmp_path, ("link/*",), strict=True)
+    with pytest.raises(ValueError):
+        expand_input_globs(tmp_path, ("link",), strict=True)
 
 
 def test_env_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -176,3 +180,93 @@ commands=[["{sys.executable}","-c","import os;assert os.environ['CI']=='true' an
     assert main(["--root", str(tmp_path), "plan", "--explain-cache"]) == 0
     assert not (tmp_path / ".build/home").exists() and not list(tmp_path.rglob("*.sqlite"))
     assert run_gates(load_config(tmp_path), ["unit:test/a"]).ok
+
+
+def _reasons(root: Path) -> list[str]:
+    from typing import Any
+
+    from shadow_stack.runner import explain_cache
+
+    item: dict[str, Any] = dict(name="x", cache_eligible=True)
+    explain_cache(load_config(root), dict(gates=[item]))
+    return item["cache_reasons"]
+
+
+def _project(root: Path):
+    (root / "shadow-stack.toml").write_text(f'''[gates.x]
+inputs=["input"]
+exclusive_resources=["db"]
+commands=[["{sys.executable}","-c","print(open('input').read())"]]
+''')
+    (root / "input").write_text("one")
+    return load_config(root)
+
+
+def test_default_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg = _project(tmp_path)
+    assert cfg.gates["x"].env_allow is None
+    assert run_gates(cfg).ok
+    for key, value in [("TZ", "Pacific/Guam"), ("LANG", "fr_FR.UTF-8")]:
+        monkeypatch.setenv(key, value)
+        assert "env_changed" in _reasons(tmp_path)
+        assert not run_gates(cfg).gates[0]["cache_hit"]
+
+
+def test_cache_damage(tmp_path: Path):
+    import sqlite3
+
+    cfg = _project(tmp_path)
+    db = tmp_path / ".flows/step-cache.sqlite"
+    assert run_gates(cfg).ok
+    for change in ["run_id", "command"]:
+        with sqlite3.connect(db) as conn:
+            data = json.loads(conn.execute("SELECT receipt_json FROM cache_head").fetchone()[0])
+            if change == "run_id":
+                del data["run_id"]
+            else:
+                data["commands"][0]["returncode"] = 1
+            conn.execute("UPDATE cache_head SET receipt_json=?", (json.dumps(data),))
+        conn.close()
+        run = run_gates(cfg)
+        assert run.ok and not run.gates[0]["cache_hit"]
+    db.write_bytes(b"not a database")
+    assert _reasons(tmp_path) == ["cache_corrupt"]
+    run = run_gates(cfg)
+    assert run.verdict == "INFRA_FAIL" and "database" in run.gates[0]["error"]
+
+
+@pytest.mark.parametrize("name", [".runs", ".flows", ".build/locks"])
+def test_unsafe_directories(tmp_path: Path, name: str):
+    from shadow_stack.config import ConfigError
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    cfg = _project(root)
+    link = root / name
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(outside)
+    with pytest.raises(ConfigError):
+        run_gates(cfg)
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("name", ["input", "uv.lock"])
+@pytest.mark.parametrize("external", [True, False])
+def test_link_inputs(tmp_path: Path, name: str, external: bool):
+    root = tmp_path / "repo"
+    root.mkdir()
+    cfg = _project(root)
+    target = (tmp_path if external else root) / "target"
+    target.write_text("one")
+    link = root / name
+    link.unlink(missing_ok=True)
+    link.symlink_to(target)
+    assert run_gates(cfg).ok
+    assert run_gates(cfg).gates[0]["cache_hit"] is not external
+    target.write_text("two")
+    gate = run_gates(cfg).gates[0]
+    assert gate["ok"] and not gate["cache_hit"]
+    if name == "input":
+        assert gate["commands"][0]["stdout"].strip() == "two"

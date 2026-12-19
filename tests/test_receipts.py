@@ -108,3 +108,32 @@ def test_binding(tmp_path: Path):
             guard.record_attempt(task_id="test", receipt_path=path, diff_text="").decision
             != "COMPLETE"
         )
+
+
+def test_sealed_consistency(tmp_path: Path):
+    from shadow_stack.cache import digest
+    from shadow_stack.receipts import verify_integrity, verify_pass, write_receipt
+
+    config = tmp_path / "shadow-stack.toml"
+    config.write_text('[gates.x]\ncommands=[["true"]]\n')
+    path = run_gates(load_config(tmp_path)).receipt_path
+    data = json.loads(path.read_text())
+    data["subject"].update(head_sha="a" * 40, tree_sha="b" * 64, dirty=False)
+    write_receipt(tmp_path / "sealed.json", data)
+    assert verify_pass(data)[0]
+    for case in ("gate", "ok", "error", "sha"):
+        bad = json.loads(json.dumps(data))
+        if case == "gate":
+            bad["gates"][0].update(verdict="FAILED", ok=False, status="FAILED", exit=1)
+        elif case == "ok":
+            bad["verdict"] = "FAILED"
+        elif case == "error":
+            bad["error"] = "contradiction"
+        else:
+            bad["subject"]["head_sha"] = "zz"
+        del bad["receipt_digest"]
+        bad["receipt_digest"] = digest(bad)
+        assert not verify_integrity(bad)[0] and not verify_pass(bad)[0]
+    config.write_text('[project]\nname="empty"\n')
+    empty = run_gates(load_config(tmp_path)).receipt_path
+    assert verify_integrity(empty)[0] and not verify_pass(empty)[0]

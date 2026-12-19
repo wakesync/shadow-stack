@@ -135,9 +135,25 @@ def read_waiver(root: Path, name: str) -> Record | None:
 
 
 def write_receipt(path: Path, data: Record) -> None:
-    data["receipt_digest"] = digest(data)
+    data["receipt_digest"] = digest({k: v for k, v in data.items() if k != "receipt_digest"})
     validate(data)
     publish(path, data, immutable=True)
+
+
+def passing_gate(gate: Record) -> bool:
+    """Check pass semantics after validating the command schema."""
+    return (
+        gate.get("verdict") == "PASSED"
+        and gate.get("ok") is True
+        and gate.get("tree_clean") is True
+        and gate.get("status") in ("PASSED", "CACHED")
+        and type(gate.get("exit")) is int
+        and gate["exit"] == 0
+        and gate.get("waivers", []) == []
+        and "error" not in gate
+        and bool(gate["commands"])
+        and all(c["returncode"] == 0 and not c["timed_out"] for c in gate["commands"])
+    )
 
 
 def _verify(
@@ -156,7 +172,7 @@ def _verify(
         if not isinstance(raw, dict):
             return False, ["invalid receipt"]
         data = cast(Record, raw)
-        if data.get("schema_version", 1) == 1:
+        if data.get("schema_version") != 2:
             return False, ["unbound"]
         validate(data)
         errors: list[str] = []
@@ -166,13 +182,50 @@ def _verify(
         ):
             errors.append("receipt digest mismatch")
         names = [g["gate"] for g in data["gates"]]
+        empty_failure = (
+            integrity_only
+            and data["verdict"] == "INFRA_FAIL"
+            and isinstance(data.get("error"), str)
+            and data["error"].strip()
+        )
         if (
-            not names
+            (not names and not empty_failure)
             or not all(names)
             or names != data["expected_targets"]
             or len(set(names)) != len(names)
         ):
             errors.append("invalid gate manifest")
+        waived = {w["gate"] for w in data["waivers"]}
+        waiver_gates = {
+            g["gate"] for g in data["gates"] if g.get("error") in ("WAIVED", "expired waiver")
+        }
+        if waived != waiver_gates or len(waived) != len(data["waivers"]):
+            errors.append("inconsistent waivers")
+        expected = "PASSED" if names else "INFRA_FAIL"
+        for gate in data["gates"]:
+            verdict = gate["verdict"]
+            if verdict == "PASSED":
+                if not passing_gate(gate) or gate["gate"] in waived:
+                    errors.append("nonpassing gate: " + gate["gate"])
+            else:
+                if expected == "PASSED" or verdict == "INFRA_FAIL":
+                    expected = verdict
+                status = (
+                    "WAIVED"
+                    if verdict == "FAILED"
+                    and gate["gate"] in waived
+                    and gate.get("error") == "WAIVED"
+                    else verdict
+                )
+                if gate["ok"] or gate["status"] != status or not gate["exit"]:
+                    errors.append("nonpassing gate: " + gate["gate"])
+        if (
+            data["verdict"] != expected
+            or data["ok"] != (expected == "PASSED")
+            or not waived.issubset(names)
+            or (expected == "PASSED" and (waived or "error" in data))
+        ):
+            errors.append("inconsistent receipt verdict")
         if integrity_only:
             return not errors, errors
         binding = data["subject"]
@@ -189,17 +242,6 @@ def _verify(
             errors.append("expired waiver")
         if data["waivers"] or not data["ok"] or data["verdict"] != "PASSED":
             errors.append("not a passing run")
-        for gate in data["gates"]:
-            if (
-                gate["status"] != "PASSED"
-                or gate["verdict"] != "PASSED"
-                or not gate["ok"]
-                or not gate["tree_clean"]
-                or gate["exit"]
-                or not gate["commands"]
-                or any(c["returncode"] or c["timed_out"] for c in gate["commands"])
-            ):
-                errors.append("nonpassing gate: " + gate["gate"])
         return not errors, errors
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         return False, [str(exc)]
