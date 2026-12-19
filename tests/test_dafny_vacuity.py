@@ -1940,6 +1940,8 @@ def test_checked_proof_policy(source: str, rule: str) -> None:
         "type T = x: int | x >= 0 witness 0",
         "module M refines Base { method M ... { ...; } }",
         "module R refines Base { method M(x: int) returns (y: int) { ...; } }",
+        "module R refines Base { class C { constructor ... { ...; } } }",
+        "module R refines Base { class C { constructor Init ... { ...; } } }",
     ],
 )
 def test_checked_proof_controls(source: str) -> None:

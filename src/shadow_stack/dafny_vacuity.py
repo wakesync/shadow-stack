@@ -1092,9 +1092,9 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
             missing, body = _body(parser, i)
             if body is not None:
                 legacy = word == "method" and _at(tokens, i - 1) in {"function", "predicate"}
-                # A refining method may splice base statements with `...;`,
+                # A refining method or constructor may splice base statements with `...;`,
                 # whether its signature is abbreviated or repeated in full.
-                if word == "method" and not legacy:
+                if word in {"method", "constructor"} and not legacy:
                     inherited_methods.add(body)
                 bodies[body] = word not in {"function", "predicate"} and not legacy
             # Only instance members of a trait are abstract. Static ones are concrete.
