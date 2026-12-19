@@ -93,13 +93,24 @@ def publish(path: Path, data: Record, *, immutable: bool = False) -> None:
                 os.replace(tmp, path.parent / "latest.json")
             else:
                 os.replace(tmp, path)
+            fd = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         finally:
             tmp.unlink(missing_ok=True)
 
 
+def safe_name(name: str) -> str:
+    if len(name.encode()) <= 60 and re.fullmatch(r"[\w.-]+", name) and name not in (".", ".."):
+        return name
+    return "~" + digest(name)[:32]
+
+
 def waiver_path(root: Path, name: str) -> Path:
-    path = root / ".runs" / "waivers" / f"{name}.json"
-    if not re.fullmatch(r"[\w.-]+", name) or path.resolve() != path.absolute():
+    path = root / ".runs" / "waivers" / f"{safe_name(name)}.json"
+    if path.resolve() != path.absolute():
         raise ConfigError("unsafe waiver path")
     return path
 
@@ -129,11 +140,11 @@ def write_receipt(path: Path, data: Record) -> None:
     publish(path, data, immutable=True)
 
 
-def verify_receipt(
+def _verify(
     receipt_path: Path | str | Record,
     require_full: bool = True,
     *,
-    require_clean: bool = True,
+    integrity_only: bool = False,
     required_targets: list[str] | None = None,
 ) -> tuple[bool, list[str]]:
     try:
@@ -154,13 +165,23 @@ def verify_receipt(
             != data["receipt_digest"]
         ):
             errors.append("receipt digest mismatch")
-        if require_clean and data["subject"]["dirty"]:
+        names = [g["gate"] for g in data["gates"]]
+        if (
+            not names
+            or not all(names)
+            or names != data["expected_targets"]
+            or len(set(names)) != len(names)
+        ):
+            errors.append("invalid gate manifest")
+        if integrity_only:
+            return not errors, errors
+        binding = data["subject"]
+        if binding["dirty"] is not False:
             errors.append("dirty subject")
+        if not binding["head_sha"].strip() or not binding["tree_sha"].strip():
+            errors.append("unbound")
         if require_full and (data["targeted"] or data["requested_targets"]):
             errors.append("targeted run")
-        names = [g["gate"] for g in data["gates"]]
-        if not names or names != data["expected_targets"] or len(set(names)) != len(names):
-            errors.append("invalid gate manifest")
         missing = [n for n in required_targets or [] if n not in names]
         if missing:
             errors.append(f"Receipt missing required targets: {missing}")
@@ -182,3 +203,25 @@ def verify_receipt(
         return not errors, errors
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         return False, [str(exc)]
+
+
+def verify_integrity(receipt: Path | str | Record) -> tuple[bool, list[str]]:
+    """Check publication integrity, not whether the run passed."""
+    return _verify(receipt, integrity_only=True)
+
+
+def verify_pass(
+    receipt: Path | str | Record, *, required_targets: list[str] | None = None
+) -> tuple[bool, list[str]]:
+    return _verify(receipt, required_targets=required_targets)
+
+
+def verify_receipt(
+    receipt_path: Path | str | Record,
+    require_full: bool = True,
+    *,
+    require_clean: bool = True,
+    required_targets: list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Compatibility entry point. require_clean=False cannot weaken pass verification."""
+    return _verify(receipt_path, require_full, required_targets=required_targets)

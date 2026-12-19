@@ -39,8 +39,6 @@ from shadow_stack.config import (
 from shadow_stack.toolchain import capture, gate_env, preflight, redact
 from shadow_stack.vacuity import check_test_output_vacuity
 
-MAX_STREAM_CHARS = 65_536
-
 
 @dataclass(frozen=True)
 class RunSummary:
@@ -52,12 +50,6 @@ class RunSummary:
     expected_targets: tuple[str, ...]
     gates: tuple[dict[str, Any], ...]
     receipt_path: Path
-
-
-def _truncate(text: str, limit: int = MAX_STREAM_CHARS) -> str:
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}\n...[truncated]"
 
 
 def is_bytecode_forbidden(forbidden_artifacts: tuple[str, ...]) -> bool:
@@ -183,8 +175,10 @@ def lookup(
     cache: StepCache | None,
     deps: dict[str, str],
     policy: str,
+    *,
+    planning: bool = False,
 ) -> Lookup:
-    env = gate_env(cfg, spec)
+    env = gate_env(cfg, spec, create=not planning)
     versions = preflight(cfg, spec, env)
     read, parts = fingerprint(cfg.root, spec, env, versions, deps, policy)
     hit = (
@@ -194,7 +188,8 @@ def lookup(
 
 
 def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
-    cache = StepCache(cfg.root / cfg.cache_dir / "step-cache.sqlite")
+    db = cfg.root / cfg.cache_dir / "step-cache.sqlite"
+    cache = StepCache(db, readonly=True) if db.is_file() else None
     outputs: dict[str, str] = {}
     policy = policy_digest(cfg)
     for item in plan["gates"]:
@@ -207,20 +202,20 @@ def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
             if waiver:
                 reasons = ["expired_waiver" if receipts.expired(waiver) else "waived"]
             elif len(deps) != len(spec.depends_on):
-                reasons = ["dep_output_changed"]
+                reasons = ["dep_not_cached"]
             else:
-                check = lookup(cfg, spec, cache, deps, policy)
+                check = lookup(cfg, spec, cache, deps, policy, planning=True)
                 if not item["cache_eligible"]:
                     reasons = ["cache_disabled"]
                 elif check.hit:
                     outputs[name] = check.hit["outputs_digest"]
                 else:
-                    reasons = cache.reasons(name, check.components)
+                    reasons = cache.reasons(name, check.components) if cache else ["cache_missing"]
         except FileNotFoundError:
             reasons = ["tool_missing"]
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             reasons = [
-                "tool_version_changed" if "wrong version" in str(exc) else "preflight_failed"
+                "tool_version_mismatch" if "wrong version" in str(exc) else "preflight_failed"
             ]
         item.update(cache_status="MISS" if reasons else "HIT", cache_reasons=reasons)
 
@@ -324,15 +319,15 @@ def _execute_single_gate(
         try:
             proc = capture(cmd, cfg.root, env, remaining)
         except subprocess.TimeoutExpired as exc:
-            out_text = exc.stdout if isinstance(exc.stdout, str) else ""
-            err_text = exc.stderr if isinstance(exc.stderr, str) else ""
+            out_text = (exc.stdout or b"").decode()
+            err_text = (exc.stderr or b"").decode()
             cmd_results.append(
                 {
                     "cmd": list(cmd),
                     "returncode": 124,
                     "timed_out": True,
-                    "stdout": _truncate(out_text),
-                    "stderr": _truncate(err_text),
+                    "stdout": out_text,
+                    "stderr": err_text,
                 }
             )
             verdict = "INFRA_FAIL"
@@ -357,8 +352,8 @@ def _execute_single_gate(
                 "cmd": list(cmd),
                 "returncode": proc.returncode,
                 "timed_out": False,
-                "stdout": _truncate(proc.stdout),
-                "stderr": _truncate(proc.stderr),
+                "stdout": redact(proc.stdout, env),
+                "stderr": redact(proc.stderr, env),
             }
         )
         if proc.returncode != 0:
@@ -424,38 +419,23 @@ def verify_receipt(
     require_full: bool | None = None,
     require_clean: bool | None = None,
 ) -> tuple[bool, list[str]]:
-    """Preserve legacy structural checks when no target selection was supplied.
+    """Verify a full clean pass by default. Explicit targets permit targeted runs.
 
-    The CLI explicitly passes None for a full verification. A path or an
-    explicit require_full/require_clean always selects the bound verifier.
+    Anonymous legacy dicts support manifest inspection only, never bound run evidence.
+    The legacy require_clean flag no longer permits dirty passes.
     """
-    full_selection = required_targets is None
-    if isinstance(required_targets, tuple):
-        required_targets = None
+    selected = required_targets if isinstance(required_targets, list) else None
     if (
-        isinstance(receipt_data, (str, Path))
-        or require_full is not None
-        or require_clean is not None
+        isinstance(receipt_data, dict)
+        and "schema_version" not in receipt_data
+        and "run_id" not in receipt_data
+        and required_targets is not None
+        and require_full is None
+        and require_clean is None
     ):
-        return receipts.verify_receipt(
-            receipt_data,
-            require_full is not False,
-            require_clean=require_clean is not False,
-            required_targets=required_targets,
-        )
-    ok, errors = _validate_manifest(receipt_data, required_targets=required_targets)
-    if "schema_version" not in receipt_data:
-        return (
-            (False, [*errors, "unbound"])
-            if full_selection or "run_id" in receipt_data
-            else (ok, errors)
-        )
-    subject = receipt_data.get("subject")
-    bound = isinstance(subject, dict) and bool(cast(dict[str, Any], subject).get("head_sha"))
-    valid, details = receipts.verify_receipt(
-        receipt_data, full_selection, require_clean=full_selection and bound
-    )
-    return ok and valid, errors + details
+        return _validate_manifest(receipt_data, required_targets=selected)
+    full = require_full if require_full is not None else not selected
+    return receipts.verify_receipt(receipt_data, full, required_targets=selected)
 
 
 def _validate_manifest(
@@ -549,6 +529,19 @@ def run_gates(
     targeted = bool(targets and targets != ["all"])
 
     ordered_names = resolve_execution_order(cfg.gates, requested) if requested else []
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    scope = (
+        "all"
+        if not targets or targets == ["all"]
+        else "-".join(receipts.safe_name(t) for t in targets[:3])
+    )
+    receipt_path = receipt_dir / (
+        f"receipt-{ts}-{scope}-{run_id}.json"
+        if ordered_names
+        else f"receipt-{ts}-{run_id}-empty.json"
+    )
+    if receipt_path.resolve() != receipt_path.absolute() or (receipt_dir / "latest.json").is_dir():
+        raise ConfigError("unsafe receipt path")
     cache = StepCache(cfg.root / cfg.cache_dir / "step-cache.sqlite") if use_cache else None
 
     results: list[dict[str, Any]] = []
@@ -557,26 +550,35 @@ def run_gates(
     for name in ordered_names:
         spec = cfg.gates[name]
         failed_deps = [dep for dep in spec.depends_on if verdicts_by_name.get(dep) != "PASSED"]
-        waiver = receipts.read_waiver(cfg.root, name)
-        if waiver:
-            waivers.append(waiver)
-            expired = receipts.expired(waiver)
-            label = "EXPIRED" if expired else "WAIVED"
-            sys.stdout.write(f"{label} {name}: {waiver['reason']} expires {waiver['expires']}\n")
+        try:
+            waiver = receipts.read_waiver(cfg.root, name)
+        except (ValueError, OSError, RecursionError, OverflowError):
+            waiver = None
+            error = "invalid waiver"
+        else:
+            error = "expired waiver" if waiver and receipts.expired(waiver) else ""
+        if waiver or error:
+            if waiver:
+                waivers.append(waiver)
+                label = "EXPIRED" if error else "WAIVED"
+                sys.stdout.write(
+                    f"{label} {name}: {waiver['reason']} expires {waiver['expires']}\n"
+                )
             results.append(
                 dict(
                     gate=name,
                     verdict="FAILED",
-                    status="FAILED" if expired else "WAIVED",
+                    status="FAILED" if error else "WAIVED",
                     ok=False,
-                    error=label,
+                    error=error or "WAIVED",
                     cache_hit=False,
                     tree_clean=True,
                     commands=[],
                     duration_seconds=0.0,
+                    outputs_digest=digest(waiver),
                 )
             )
-            verdicts_by_name[name] = "FAILED"
+            verdicts_by_name[name] = "FAILED" if error else "PASSED"
             continue
         if failed_deps:
             blocked_res: dict[str, Any] = {
@@ -664,13 +666,6 @@ def run_gates(
         receipt_payload["error"] = f"Receipt self-verification failed: {validation_errors}"
         overall = "INFRA_FAIL"
 
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    scope = "all" if not targets or targets == ["all"] else "-".join(targets[:3])
-    receipt_path = receipt_dir / (
-        f"receipt-{ts}-{scope}-{run_id}.json" if results else f"receipt-{ts}-{run_id}-empty.json"
-    )
-    if receipt_path.parent != receipt_dir:
-        raise ConfigError("unsafe receipt path")
     receipts.write_receipt(receipt_path, receipt_payload)
 
     return RunSummary(

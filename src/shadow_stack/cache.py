@@ -55,20 +55,23 @@ def expand_input_globs(
         if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
             raise ValueError(f"Unsafe input glob: {pattern}")
         direct = root / pattern
-        if not direct.resolve().is_relative_to(root.resolve()):
+        if not any(c in pattern for c in "*?[") and not direct.resolve().is_relative_to(
+            root.resolve()
+        ):
             raise ValueError(f"Unsafe input glob: {pattern}")
-        if direct.is_file() and not direct.is_symlink():
+        if not any(c in pattern for c in "*?[") and not direct.is_symlink() and direct.is_file():
             rel = direct.relative_to(root).as_posix()
             if not any(part in skip_dirs for part in direct.relative_to(root).parts):
                 matched.add(rel)
             continue
         for candidate in root.glob(pattern):
-            if not candidate.resolve().is_relative_to(root.resolve()):
-                raise ValueError(f"Unsafe input path: {candidate}")
-            if candidate.is_symlink() or not candidate.is_file():
+            if any(part in skip_dirs for part in candidate.relative_to(root).parts):
                 continue
-            rel_parts = candidate.relative_to(root).parts
-            if any(part in skip_dirs for part in rel_parts):
+            if (
+                candidate.is_symlink()
+                or not candidate.resolve().is_relative_to(root.resolve())
+                or not candidate.is_file()
+            ):
                 continue
             matched.add(candidate.relative_to(root).as_posix())
     return tuple(sorted(matched))
@@ -151,7 +154,9 @@ def fingerprint(
         "tool_version": digest(
             [versions, platform.system(), platform.machine(), platform.python_version()]
         ),
-        "env": digest([spec.env_allow, spec.env, env]),
+        "env": digest(
+            {k: env.get(k) for k in (set(spec.env_allow or ()) | set(spec.env)) - {"TERM"}}
+        ),
         "exclusive_resources": digest(spec.exclusive_resources),
         "lockfile": digest(
             {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in locks}
@@ -165,8 +170,11 @@ def fingerprint(
 class StepCache:
     """SQLite content-addressed step cache with head + immutable ledger rows."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, readonly: bool = False) -> None:
         self._db_path = db_path
+        self.readonly = readonly
+        if readonly:
+            return
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
@@ -175,6 +183,8 @@ class StepCache:
         return self._db_path
 
     def _connect(self) -> sqlite3.Connection:
+        if self.readonly:
+            return sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True)
         conn = sqlite3.connect(str(self._db_path))
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")

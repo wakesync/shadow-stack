@@ -1,17 +1,17 @@
 // covered_files: src/shadow_stack/cache.py
-// last_checked_digest: a3ce5adcb1bc02d157c9d224caf519ee1c6e2f06d2af42b9cb4be9b07eac3f75
+// last_checked_digest: 88823873ff975e23ff8afb0ea01818895144fead632937e8315751936c18ecca
 //
 // Formal model of the content-addressed step cache: StepCache.put / StepCache.get
-// (head table plus append-only ledger) keyed by compute_gate_input_digest over a
-// gate's declared input globs.
+// (head table plus append-only ledger) keyed by fingerprint over a
+// gate's inputs and execution context (tools/platform, env, locks, deps, policy, resources).
 //
 // Verify with:
 //   quint run --invariant=inv --max-samples=300 --max-steps=20 specs/step_cache.qnt
 // Regenerate the replayed trace with:
-//   quint run --invariant=inv --max-samples=300 --max-steps=60 --seed=15 --mbt --out-itf=specs/traces/step_cache.itf.json specs/step_cache.qnt
+//   quint run --invariant=inv --max-samples=300 --max-steps=60 --seed=4 --mbt --out-itf=specs/traces/step_cache.itf.json specs/step_cache.qnt
 //
 // The cache key is modelled as the gate name plus the content of every file its
-// input globs match (absent files included), which is exactly the information
+// input globs match plus ctx (absent files included), which is exactly the information
 // the real SHA-256 digest is computed from. The replay adapter checks that the
 // real digest is a bijection of this abstract key.
 //
@@ -19,8 +19,8 @@
 // direct edits to the SQLite file are outside the model.
 
 module step_cache {
-  // (gate, content of src/a.py, content of src/b.py)
-  type Key = (str, str, str)
+  // (gate, content of src/a.py, content of src/b.py, execution context)
+  type Key = (str, str, str, int)
   type Row = { seq: int, runId: int, key: Key }
 
   pure val ABSENT = "ABSENT"
@@ -34,6 +34,9 @@ module step_cache {
   pure val NO_RUN = -1
 
   // Workspace: path -> content id (ABSENT when the file does not exist).
+  var ctx: int
+  var lastWaived: bool
+  var lastStatus: str
   var files: str -> str
 
   // Cache state.
@@ -56,13 +59,13 @@ module step_cache {
   var passedKeys: Set[Key]
   // What actually passed, recorded independently of how keys are derived: the
   // gate plus a full snapshot of every declared input file at that moment.
-  var passedSnapshots: Set[(str, str -> str)]
+  var passedSnapshots: Set[(str, str -> str, int)]
   var putCalls: int
   var acceptedPuts: int
   var prevLedger: List[Row]
   var prevKeys: Set[Key]
 
-  pure def keyOf(gate: str, fs: str -> str): Key = (gate, fs.get("src/a.py"), fs.get("src/b.py"))
+  pure def keyOf(gate: str, fs: str -> str, context: int): Key = (gate, fs.get("src/a.py"), fs.get("src/b.py"), context)
 
   // Independent statement of "the inputs": the workspace restricted to the
   // declared input paths. Deliberately not defined in terms of keyOf.
@@ -76,6 +79,7 @@ module step_cache {
     rows.foldl(NO_RUN, (acc, r) => if (r.key == k) r.runId else acc)
 
   action init: bool = all {
+    ctx' = 0, lastWaived' = false, lastStatus' = "",
     files' = PATHS.mapBy(p => if (p == "src/a.py") "v1" else ABSENT),
     headRows' = Map(),
     ledger' = [],
@@ -100,6 +104,7 @@ module step_cache {
   // Create, modify, or delete one workspace file. The cache is untouched.
   action writeFile(path: str, content: str): bool = all {
     files.get(path) != content,
+    ctx' = ctx, lastWaived' = false, lastStatus' = "",
     files' = files.set(path, content),
     headRows' = headRows,
     ledger' = ledger,
@@ -121,11 +126,35 @@ module step_cache {
     prevKeys' = headRows.keys(),
   }
 
+  action changeContext: bool = all {
+    ctx' = (ctx + 1) % 4, lastWaived' = false, lastStatus' = "",
+    files' = files,
+    headRows' = headRows,
+    ledger' = ledger,
+    nextRun' = nextRun,
+    lastOp' = "context",
+    lastPath' = "",
+    lastGate' = "",
+    lastVerdict' = "",
+    lastOk' = false,
+    lastTreeClean' = false,
+    lastAccepted' = false,
+    lastHit' = false,
+    lastHitRun' = NO_RUN,
+    passedKeys' = passedKeys,
+    passedSnapshots' = passedSnapshots,
+    putCalls' = putCalls,
+    acceptedPuts' = acceptedPuts,
+    prevLedger' = ledger,
+    prevKeys' = headRows.keys(),
+  }
+
   // A gate finished on the current workspace and its receipt is offered to the cache.
-  action putReceipt(gate: str, verdict: str, ok: bool, treeClean: bool): bool = {
-    val accepted = verdict == "PASSED" and ok and treeClean
-    val k = keyOf(gate, files)
+  action putReceipt(gate: str, verdict: str, ok: bool, treeClean: bool, waived: bool, status: str): bool = {
+    val accepted = verdict == "PASSED" and ok and treeClean and not(waived) and status == "PASSED"
+    val k = keyOf(gate, files, ctx)
     all {
+      ctx' = ctx, lastWaived' = waived, lastStatus' = status,
       files' = files,
       headRows' = if (accepted) headRows.put(k, nextRun) else headRows,
       ledger' = if (accepted) ledger.append({ seq: ledger.length() + 1, runId: nextRun, key: k }) else ledger,
@@ -141,7 +170,7 @@ module step_cache {
       lastHitRun' = NO_RUN,
       passedKeys' = if (accepted) passedKeys.union(Set(k)) else passedKeys,
       passedSnapshots' =
-        if (accepted) passedSnapshots.union(Set((gate, inputView(files)))) else passedSnapshots,
+        if (accepted) passedSnapshots.union(Set((gate, inputView(files), ctx))) else passedSnapshots,
       putCalls' = putCalls + 1,
       acceptedPuts' = if (accepted) acceptedPuts + 1 else acceptedPuts,
       prevLedger' = ledger,
@@ -151,9 +180,10 @@ module step_cache {
 
   // The runner asks whether the gate can be skipped on the current workspace.
   action lookup(gate: str): bool = {
-    val k = keyOf(gate, files)
+    val k = keyOf(gate, files, ctx)
     val hit = headRows.keys().contains(k)
     all {
+      ctx' = ctx, lastWaived' = false, lastStatus' = "",
       files' = files,
       headRows' = headRows,
       ledger' = ledger,
@@ -187,8 +217,10 @@ module step_cache {
     nondet clean = 0.to(3).oneOf()
     any {
       writeFile(path, content),
-      putReceipt(gate, verdict, ok, treeClean),
-      putReceipt(gate, "PASSED", true, clean > 0),
+      changeContext,
+      putReceipt(gate, verdict, ok, treeClean, false, "PASSED"),
+      putReceipt(gate, "PASSED", true, true, true, "WAIVED"),
+      putReceipt(gate, "PASSED", true, clean > 0, false, "PASSED"),
       lookup(gate),
     }
   }
@@ -200,6 +232,7 @@ module step_cache {
   val neverCachesBadInv = lastAccepted implies and {
     lastOp == "put",
     lastVerdict == "PASSED",
+    not(lastWaived), lastStatus == "PASSED",
     lastOk,
     lastTreeClean,
   }
@@ -233,20 +266,20 @@ module step_cache {
   }
 
   // Invalidation: a lookup hits only if this exact gate previously passed on
-  // exactly this input content, and always hits when it did. Any edit to a
+  // exactly this input content and execution context, and always hits when it did. Any edit to a
   // matched file (create, modify, delete) therefore misses until that content
   // passes, while edits to unmatched files never cause a miss.
   //
-  // This is stated over passedSnapshots (gate + full input snapshot), not over
+  // This is stated over passedSnapshots (gate + full input snapshot + ctx), not over
   // keys, so a key derivation that ignores an input file or the gate name
   // violates it instead of agreeing with itself.
   val invalidationInv = lastOp == "get" implies and {
-    lastHit iff passedSnapshots.contains((lastGate, inputView(files))),
-    lastHit implies lastHitRun == latestRun(ledger, keyOf(lastGate, files)),
+    lastHit iff passedSnapshots.contains((lastGate, inputView(files), ctx)),
+    lastHit implies lastHitRun == latestRun(ledger, keyOf(lastGate, files, ctx)),
     not(lastHit) implies lastHitRun == NO_RUN,
   }
 
-  // Keys are a faithful encoding of (gate, input snapshot): the number of
+  // Keys are a faithful encoding of (gate, input snapshot, ctx): the number of
   // distinct cached keys equals the number of distinct snapshots that passed.
   val keyFaithfulInv = and {
     headRows.keys().size() == passedSnapshots.size(),

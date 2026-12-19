@@ -77,8 +77,9 @@ def test_escape(tmp_path: Path):
     with pytest.raises(ValueError):
         expand_input_globs(tmp_path, ("../../*",))
     (tmp_path / "link").symlink_to(tmp_path.parent)
+    assert not expand_input_globs(tmp_path, ("link/*",))
     with pytest.raises(ValueError):
-        expand_input_globs(tmp_path, ("link/*",))
+        expand_input_globs(tmp_path, ("link",))
 
 
 def test_env_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -150,3 +151,28 @@ def test_explain(tmp_path: Path, capsys: pytest.CaptureFixture[str], field: str,
     assert main(["--root", str(tmp_path), "plan", "--explain-cache", "--json"]) == 0
     assert reason in json.loads(capsys.readouterr().out)["gates"][0]["cache_reasons"]
     assert not run_gates(load_config(tmp_path)).gates[0]["cache_hit"]
+
+
+def test_timeout_partial(tmp_path: Path):
+    (tmp_path / "shadow-stack.toml").write_text(f'''[gates.x]
+timeout_seconds=1
+commands=[["{sys.executable}","-c","import time; print('diag'); time.sleep(30)"]]
+''')
+    run = run_gates(load_config(tmp_path))
+    assert run.verdict == "INFRA_FAIL"
+    assert "diag" in json.loads(run.receipt_path.read_text())["gates"][0]["commands"][0]["stdout"]
+
+
+def test_globs_plan_and_isolation(tmp_path: Path):
+    (tmp_path / ".venv/bin").mkdir(parents=True)
+    for name in (".venv/bin/python", ".env"):
+        (tmp_path / name).symlink_to(sys.executable)
+    (tmp_path / "shadow-stack.toml").write_text(f'''schema_version=2
+[gates."unit:test/a"]
+inputs=["*","**/*"]
+env={{ HOME="bad", CI="bad" }}
+commands=[["{sys.executable}","-c","import os;assert os.environ['CI']=='true' and os.environ['HOME']!='bad'"]]
+''')
+    assert main(["--root", str(tmp_path), "plan", "--explain-cache"]) == 0
+    assert not (tmp_path / ".build/home").exists() and not list(tmp_path.rglob("*.sqlite"))
+    assert run_gates(load_config(tmp_path), ["unit:test/a"]).ok

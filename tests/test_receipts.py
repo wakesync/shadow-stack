@@ -18,28 +18,28 @@ def test_receipts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert verify_receipt({"schema_version": 1}) == (False, ["unbound"])
     path = run_gates(cfg, ["x"]).receipt_path
     assert not verify_receipt(path, require_clean=False)[0]
-    assert verify_receipt(path, False, require_clean=False)[0]
+    assert not verify_receipt(path, False, require_clean=False)[0]
     with pytest.raises(FileExistsError):
         publish(path, {}, immutable=True)
     data = json.loads(path.read_text())
     data["project"] = "changed"
     assert "receipt digest mismatch" in verify_receipt(data, False, require_clean=False)[1]
     for year in ("2099", "2001"):
-        assert (
-            main(
-                [
-                    "--root",
-                    str(tmp_path),
-                    "waive",
-                    "x",
-                    "--reason",
-                    "maintenance",
-                    "--expires",
-                    year + "-01-01T00:00:00Z",
-                ]
-            )
-            == 0
-        )
+        assert main(
+            [
+                "--root",
+                str(tmp_path),
+                "waive",
+                "x",
+                "--reason",
+                "maintenance",
+                "--expires",
+                year + "-01-01T00:00:00Z",
+            ]
+        ) == (0 if year == "2099" else 1)
+        if year == "2001":
+            waiver = tmp_path / ".runs/waivers/x.json"
+            waiver.write_text(waiver.read_text().replace("2099", "2001"))
         run = run_gates(cfg)
         assert "maintenance" in capsys.readouterr().out
         assert not run.gates[0]["cache_hit"]
@@ -49,3 +49,62 @@ def test_receipts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
             assert "expired waiver" in verify_receipt(run.receipt_path)[1]
         else:
             assert run.gates[0]["status"] == "WAIVED"
+
+
+def test_waiver_dependency(tmp_path: Path):
+    from shadow_stack.receipts import verify_integrity, waiver_path
+
+    (tmp_path / "shadow-stack.toml").write_text("""[gates."unit:test/a"]
+commands=[["false"]]
+[gates.b]
+depends_on=["unit:test/a"]
+commands=[["true"]]
+""")
+    cfg = load_config(tmp_path)
+    path = waiver_path(tmp_path, "unit:test/a")
+    path.parent.mkdir(parents=True)
+    for value in ("[", "[]", "{}"):
+        path.write_text(value)
+        run = run_gates(cfg)
+        assert run.gates[0]["error"] == "invalid waiver" and not run.gates[1]["commands"]
+        assert verify_integrity(run.receipt_path)[0]
+    for year in ("2001", "2099"):
+        publish(path, dict(gate="unit:test/a", reason="test", expires=year + "-01-01T00:00:00Z"))
+        run = run_gates(cfg)
+        assert not run.ok and verify_integrity(run.receipt_path)[0]
+        if year == "2001":
+            assert run.gates[0]["error"] == "expired waiver" and not run.gates[1]["commands"]
+        else:
+            assert run.gates[0]["status"] == "WAIVED" and run.gates[1]["ok"]
+
+
+def test_binding(tmp_path: Path):
+    import subprocess
+
+    from shadow_stack.config import DoomLoopConfig
+    from shadow_stack.doom_loop import DoomLoopGuard
+    from shadow_stack.receipts import verify_pass
+
+    (tmp_path / "shadow-stack.toml").write_text('[gates.x]\ncommands=[["true"]]\n')
+    cfg = load_config(tmp_path)
+    assert not verify_pass(run_gates(cfg).receipt_path)[0]
+    (tmp_path / ".gitignore").write_text(".runs/\n.flows/\n.build/\n")
+    for args in (
+        ["init"],
+        ["add", "."],
+        ["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-m", "init"],
+    ):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    assert verify_pass(run_gates(cfg).receipt_path)[0]
+    guard = DoomLoopGuard(tmp_path / ".runs/loop", DoomLoopConfig())
+    for dirty in (False, True):
+        if dirty:
+            (tmp_path / "untracked").touch()
+        path = run_gates(cfg, None if dirty else ["x"]).receipt_path
+        assert main(["--root", str(tmp_path), "gate", "x", "--verify-receipt", str(path)]) == int(
+            dirty
+        )
+        assert (
+            guard.record_attempt(task_id="test", receipt_path=path, diff_text="").decision
+            != "COMPLETE"
+        )

@@ -66,7 +66,11 @@ name = "step-cache-itf"
 trace_glob = "specs/traces/step_cache.itf.json"
 command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_step_cache_adapter.py"]
 mutant_env_var = "REPLAY_MUTANT"
-mutant_env_value = "1"
+strict_kills = true
+mutants = ["always-miss", "caches-non-passing-verdict", "caches-not-ok-receipt", "caches-dirty-tree", "digest-ignores-file-content", "digest-ignores-file-set", "digest-ignores-gate-name", "ledger-rewrites-history", "head-keeps-stale-run", "drop-tool_version", "drop-env", "drop-lockfile", "cache-waived"]
+expected_kills = { always-miss = "invalidationInv", caches-non-passing-verdict = "neverCachesBadInv", caches-not-ok-receipt = "neverCachesBadInv", caches-dirty-tree = "neverCachesBadInv", digest-ignores-file-content = "keyFaithfulInv", digest-ignores-file-set = "keyFaithfulInv", digest-ignores-gate-name = "keyFaithfulInv", ledger-rewrites-history = "appendOnlyInv", head-keeps-stale-run = "headMatchesLedgerInv", drop-tool_version = "keyFaithfulInv", drop-env = "keyFaithfulInv", drop-lockfile = "keyFaithfulInv", cache-waived = "neverCachesBadInv" }
+required_actions = ["init", "writeFile", "putReceipt", "changeContext", "lookup"]
+declared_actions = ["init", "writeFile", "putReceipt", "changeContext", "lookup"]
 require_mutant_fail = true
 timeout_seconds = 60
 

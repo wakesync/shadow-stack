@@ -15,15 +15,31 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from shadow_stack.cache import StepCache
+from shadow_stack.cache import StepCache, digest
 from shadow_stack.config import DoomLoopConfig
 from shadow_stack.doom_loop import DoomLoopGuard
+from shadow_stack.receipts import write_receipt
 
 
 def _write_receipt(path: Path, *, passed: bool, error: str = "") -> None:
     verdict = "PASSED" if passed else "FAILED"
     payload: dict[str, Any] = {
-        "run_id": "replay",
+        "schema_version": 2,
+        "subject": dict(
+            repo="shadow-stack",
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            tree_sha="c" * 40,
+            dirty=False,
+        ),
+        "timestamp_utc": "2026-01-01T00:00:00Z",
+        "targeted": False,
+        "requested_targets": [],
+        "plan_digest": digest(["test"]),
+        "policy_digest": digest({}),
+        "toolchain": {},
+        "waivers": [],
+        "run_id": path.stem,
         "project": "shadow-stack",
         "verdict": verdict,
         "ok": passed,
@@ -35,11 +51,25 @@ def _write_receipt(path: Path, *, passed: bool, error: str = "") -> None:
                 "ok": passed,
                 "tree_clean": True,
                 "error": error,
-                "commands": [],
+                "commands": [
+                    dict(
+                        cmd=["test"],
+                        stdout="",
+                        stderr=error,
+                        returncode=int(not passed),
+                        timed_out=False,
+                    )
+                ],
+                "cache_hit": False,
+                "status": verdict,
+                "exit": int(not passed),
+                "duration": 0,
+                "executed_counts": dict(discovered=1, executed=1, skipped=0),
+                "outputs_digest": digest(error),
             }
         ],
     }
-    path.write_text(json.dumps(payload), encoding="utf-8")
+    write_receipt(path, payload)
 
 
 def replay_trace(trace_path: Path, *, mutant: bool) -> None:

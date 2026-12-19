@@ -47,7 +47,8 @@ def waive(args: argparse.Namespace, root: Path) -> int:
         raise ConfigError("unknown gate")
     record = dict(gate=args.gate, reason=redact(args.reason, {}), expires=args.expires)
     try:
-        receipts.expired(record)
+        if receipts.expired(record):
+            raise ConfigError("expired waiver")
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
     receipts.publish(receipts.waiver_path(root, args.gate), record)

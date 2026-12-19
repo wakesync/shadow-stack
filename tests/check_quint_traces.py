@@ -10,7 +10,7 @@ MODELS = {
     "review_lifecycle": (1, 100),
     "gate_lifecycle": (1, 20),
     "doom_loop": (562, 20),
-    "step_cache": (15, 60),
+    "step_cache": (4, 60),
 }
 
 
