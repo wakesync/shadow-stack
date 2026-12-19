@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,28 @@ def test_lock_integrity_and_crlf_and_policy_drift(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("suffix", "source", "old", "new"),
     [
+        (
+            "dfy",
+            "method M(x:nat,y:nat) decreases x decreases y {}",
+            "x decreases y",
+            "y decreases x",
+        ),
+        (
+            "lean",
+            "theorem t (b : Bool) : match b with | true => True | false => True := by trivial",
+            "false => True",
+            "false => False",
+        ),
+        ("rs", "impl Foo<u8> { proof fn f() ensures true {} }", "u8", "u16"),
+        (
+            "rs",
+            "impl<T> Trait<T> for Foo<T> where T: Copy { proof fn f() ensures true {} }",
+            "Copy",
+            "Clone",
+        ),
+        ("rs", "impl a::Foo { proof fn f() ensures true {} }", "a::", "b::"),
+        ("rs", "proof fn f() -> Foo<{ 1 }> ensures true {}", "1", "2"),
+        ("rs", "proof fn f() -> Foo<{ 1 }> ensures true {}", "true", "false"),
         ("dfy", "method M() ensures true { assert true; }", "ensures true", ""),
         ("qnt", "module A { val invSafe = x and y // val invFake = true\n}", " and y", ""),
         ("lean", "/- /- theorem fake -/ -/ theorem t : True := by trivial", "True", "False"),
@@ -467,3 +490,24 @@ def test_symlinked_spec_dir_and_skip_dirs(tmp_path: Path) -> None:
     outside.mkdir()
     (real_specs / "escape").symlink_to(outside, target_is_directory=True)
     assert main([*cmd, "check"]) == 1
+
+
+def test_lean_equation_proof() -> None:
+    statement = contract_lock.extract_statements(
+        "theorem foo : Nat -> Nat | 0 => 0 | n + 1 => n", "lean"
+    )[0][2]
+    assert "|" not in statement and statement.endswith("Nat")
+
+
+@pytest.mark.parametrize(
+    "source", ["impl Foo<T { }", "proof fn f<T() {}", "impl Foo(", "impl Foo[", "impl Foo{"]
+)
+def test_malformed_verus(tmp_path: Path, source: str) -> None:
+    (tmp_path / "shadow-stack.toml").write_text(
+        '[contracts]\nlanguages=["verus"]\n[gates.a]\ncommands=[["true"]]'
+    )
+    (tmp_path / "specs").mkdir()
+    (tmp_path / "specs/a.rs").write_text(source)
+    start = time.monotonic()
+    assert main(["--root", str(tmp_path), "contract", "lock"]) == 1
+    assert time.monotonic() - start < 1

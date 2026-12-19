@@ -14,6 +14,7 @@ or its digest diverges from last_checked_digest, the spec is flagged as drifted.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import os
 import posixpath
@@ -28,9 +29,9 @@ from shadow_stack.cache import DEFAULT_SKIP_DIRS, expand_input_globs
 from shadow_stack.config import ShadowStackConfig, SpecDriftConfig, validate_git_ref
 
 COVERED_RE = re.compile(r"covered_files\s*:\s*(.+)")
-SHA_RE = re.compile(r"last_checked_sha\s*:\s*([0-9a-fA-F]{64}|[0-9a-fA-F]{7,40})(?![\w-])")
+SHA_RE = re.compile(r"last_checked_sha\s*:\s*([0-9a-fA-F]{64}|[0-9a-fA-F]{7,40})\s*$")
 FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
-DIGEST_RE = re.compile(r"last_checked_digest\s*:\s*([0-9a-fA-F]{64})(?![\w-])")
+DIGEST_RE = re.compile(r"last_checked_digest\s*:\s*([0-9a-fA-F]{64})\s*$")
 _SHA_KEY_RE = re.compile(r"last_checked_sha\s*:")
 _DIGEST_KEY_RE = re.compile(r"last_checked_digest\s*:")
 _REGULAR_FILE_MODES = frozenset({b"100644", b"100755"})
@@ -61,11 +62,25 @@ def parse_spec_header(text: str) -> SpecHeader | None:
     sha: str | None = None
     digest: str | None = None
 
+    block_end: str | None = None
     for line in text.splitlines()[:40]:
+        if line.lstrip().startswith("/*"):
+            block_end = "*/"
+        elif line.lstrip().startswith("/-"):
+            block_end = "-/"
+        if block_end and block_end in line:
+            line = line.rstrip().removesuffix(block_end)
+            block_end = None
         if not covered:
             m_cov = COVERED_RE.search(line)
             if m_cov:
-                raw_items = m_cov.group(1).strip().strip("[]")
+                raw_items = m_cov.group(1).strip()
+                if (
+                    raw_items.startswith("[")
+                    and raw_items.endswith("]")
+                    and "]" not in raw_items[1:-1].split("[")[0]
+                ):
+                    raw_items = raw_items[1:-1]
                 for part in raw_items.split(","):
                     cleaned = part.strip().strip("\"'")
                     if cleaned:
@@ -346,6 +361,21 @@ def _compile_tree_globs(patterns: tuple[str, ...]) -> tuple[re.Pattern[str], ...
             elif pat[i] == "*":
                 out.append("[^/]*")
                 i += 1
+            elif pat[i] == "[":
+                # Path.glob uses fnmatch classes: ! negates, ^ is literal.
+                j = i + 1
+                if pat.startswith("!", j):
+                    j += 1
+                if pat.startswith("]", j):
+                    j += 1
+                close = pat.find("]", j)
+                if close < 0 or "/" in pat[i:close]:
+                    out.append(r"\[")
+                    i += 1
+                else:
+                    # Remove fnmatch's end anchor (\Z or \z) for this single token.
+                    out.append("(?!/)" + fnmatch.translate(pat[i : close + 1])[:-2])
+                    i = close + 1
             elif pat[i] == "?":
                 out.append("[^/]")
                 i += 1

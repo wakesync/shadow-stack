@@ -280,3 +280,46 @@ def test_pr_range_pre_branch_drift_reports_non_empty_affected(
     err = capsys.readouterr().err
     assert "spec-sha-drift" in err
     assert "['code.py']" in err
+
+
+@pytest.mark.parametrize("pattern", ["[ab].py", "[!c].py", "[a-z].py"])
+def test_class_globs(tmp_path: Path, pattern: str) -> None:
+    _init_repo(tmp_path)
+    code = tmp_path / "a.py"
+    code.write_text("old")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+    sha = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "switch", "-c", "feature")
+    spec = tmp_path / "specs/a.dfy"
+    spec.parent.mkdir()
+    spec.write_text(f"// covered_files: {pattern}\n// last_checked_sha: {sha}")
+    code.write_text("new")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "change")
+    cmd = ["--root", str(tmp_path), "drift"]
+    assert main(cmd) == 1
+    assert main([*cmd, "--pr-range", "main..HEAD"]) == 1
+    assert main([*cmd, "remap", "specs/a.dfy"]) == 0
+
+
+@pytest.mark.parametrize("key", ["sha", "digest"])
+@pytest.mark.parametrize("suffix", [".junk", " extra", ";"])
+def test_anchor_suffix(tmp_path: Path, key: str, suffix: str) -> None:
+    _init_repo(tmp_path, strict=False)
+    (tmp_path / "a.py").write_text("old")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+    value = (
+        _git(tmp_path, "rev-parse", "HEAD")
+        if key == "sha"
+        else compute_covered_digest(tmp_path, ("a.py",))
+    )
+    spec = tmp_path / "specs/a.dfy"
+    spec.parent.mkdir()
+    spec.write_text(f"// covered_files: a.py\n// last_checked_{key}: {value}{suffix}")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "spec")
+    cmd = ["--root", str(tmp_path), "drift"]
+    assert main(cmd) == 1
+    assert main([*cmd, "--pr-range", "HEAD~1..HEAD"]) == 1

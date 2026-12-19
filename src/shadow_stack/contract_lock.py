@@ -1,4 +1,7 @@
-"""Statement locks for formal specifications. These scanners are not proof checkers.
+"""Statement locks for formal specifications. This is a syntactic declaration lock.
+
+It does not trace semantic dependencies through helper `def` or `spec fn` bodies.
+Proof admissions (`assume false`, `sorry`) belong to vacuity and verification-integrity checks.
 
 Locked declarations by language:
 - Dafny: top-level `include "..."`, `module ... refines ...` (and attributed/modified
@@ -372,7 +375,11 @@ def _parse_dafny_clause_expr(
         except dafny_expr.ParseError as exc:
             raise ValueError(f"{symbol}: {exc}") from exc
 
+    previous = start - 1
     while True:
+        if k <= previous:
+            raise ValueError("clause parser failed to advance")
+        previous = k
         w = _at(code, k)
         if w == "," and (clause_kw in _DAFNY_LIST_CLAUSES or is_loop):
             if clause_kw in _DAFNY_LIST_CLAUSES and _at(code, k + 1) == "*":
@@ -427,7 +434,11 @@ def _extract_dafny(source: str, require: bool) -> Iterator[tuple[str, str, str]]
 
     i = 0
     n = len(code)
+    previous = -1
     while i < n:
+        if i <= previous:
+            raise ValueError("scanner failed to advance")
+        previous = i
         while scope_stack and i >= scope_stack[-1][0]:
             scope_stack.pop()
         while callable_stack and i >= callable_stack[-1][0]:
@@ -681,7 +692,11 @@ def _lex_quint(source: str) -> list[_Tok]:
     tokens: list[_Tok] = []
     pos = 0
     n = len(source)
+    previous = -1
     while pos < n:
+        if pos <= previous:
+            raise ValueError("scanner failed to advance")
+        previous = pos
         if source.startswith("//", pos):
             end = source.find("\n", pos)
             pos = n if end < 0 else end + 1
@@ -726,7 +741,11 @@ def _extract_quint(source: str) -> Iterator[tuple[str, str, str]]:
 
     def walk_scope(start: int, end: int, module_name: str | None) -> Iterator[tuple[str, str, str]]:
         i = start
+        previous = -1
         while i < end:
+            if i <= previous:
+                raise ValueError("scanner failed to advance")
+            previous = i
             tok = toks[i]
             w = tok.text
             if tok.kind != "literal" and w in _OPEN_SET:
@@ -847,7 +866,11 @@ def _lex_lean(source: str) -> list[_Tok]:
     pos = 0
     n = len(source)
     depth = 0
+    previous = -1
     while pos < n:
+        if pos <= previous:
+            raise ValueError("scanner failed to advance")
+        previous = pos
         if source.startswith("/-", pos):
             depth += 1
             pos += 2
@@ -951,7 +974,11 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
 
     i = 0
     n = len(toks)
+    previous = -1
     while i < n:
+        if i <= previous:
+            raise ValueError("scanner failed to advance")
+        previous = i
         tok = toks[i]
         w = tok.text
         if tok.kind != "literal" and w in _OPEN_SET:
@@ -1011,6 +1038,7 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
             if not local_name:
                 raise ValueError(f"Missing {w} name")
             pending_let = 0
+            expression_arms = False
             while j < n:
                 cur = toks[j]
                 if cur.kind != "literal" and cur.text in _OPEN_SET:
@@ -1027,7 +1055,11 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
                         j += 1
                         continue
                     break
-                if cw in {"|", "where"} and pending_let == 0:
+                # Delimited expressions were skipped above. Only bare match/fun
+                # expressions own subsequent bars at statement depth.
+                if cw == "match" or (cw == "fun" and _at(toks, j + 1) == "|"):
+                    expression_arms = True
+                if (cw == "where" or (cw == "|" and not expression_arms)) and pending_let == 0:
                     break
                 if cw in _LEAN_STOPS or is_attr_start(j):
                     break
@@ -1121,7 +1153,11 @@ def _lex_verus(source: str) -> list[_Tok]:
     pos = 0
     n = len(source)
     depth = 0
+    previous = -1
     while pos < n:
+        if pos <= previous:
+            raise ValueError("scanner failed to advance")
+        previous = pos
         if source.startswith("/*", pos):
             depth += 1
             pos += 2
@@ -1186,8 +1222,6 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
     close_to_open = {v: k for k, v in pairs.items()}
 
     def skip_angles(idx: int, limit: int) -> int:
-        if idx >= limit or toks[idx].text != "<":
-            return idx
         depth = 0
         k = idx
         while k < limit:
@@ -1201,10 +1235,10 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
                 depth -= 1
                 if depth == 0:
                     return k + 1
-            elif w in {"{", ";"}:
-                return idx
+            elif w == ";":
+                break
             k += 1
-        return idx
+        raise ValueError("unclosed generic angle group")
 
     def walk_back_prefix(idx: int, floor: int) -> tuple[int, set[str]]:
         r = idx
@@ -1235,39 +1269,21 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
         return r, mods
 
     def impl_scope_name(start: int, brace: int) -> str:
-        k = start
-        if _at(toks, k) == "<":
-            k = skip_angles(k, brace)
-        # Collect top-level path segments before `for` (trait) and after `for` (type).
-        before_for: list[str] = []
-        after_for: list[str] = []
-        target = before_for
-        while k < brace:
-            w = toks[k].text
-            if w == "where":
-                break
-            if w == "for":
-                target = after_for
-                k += 1
-                continue
-            if toks[k].kind != "literal" and w in _OPEN_SET:
-                k = pairs[k] + 1
-                continue
-            if w == "<":
-                k = skip_angles(k, brace)
-                continue
-            if toks[k].kind == "word":
-                target.append(w)
-            k += 1
-        if after_for:
-            ty = after_for[-1]
-            tr = before_for[-1] if before_for else ""
-            return f"{ty}::{tr}" if tr else ty
-        return before_for[-1] if before_for else "impl"
+        header = toks[start:brace]
+        # Retain conventional names only for losslessly representable simple forms.
+        if len(header) == 1 and header[0].kind == "word":
+            return header[0].text
+        if len(header) == 3 and header[1].text == "for" and all(t.kind == "word" for t in header):
+            return f"{header[2].text}::{header[0].text}"
+        return "impl " + " ".join(t.text for t in header)
 
     def walk_items(start: int, end: int, scope: tuple[str, ...]) -> Iterator[tuple[str, str, str]]:
         i = start
+        previous = -1
         while i < end:
+            if i <= previous:
+                raise ValueError("scanner failed to advance")
+            previous = i
             tok = toks[i]
             w = tok.text
 
@@ -1299,6 +1315,9 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
                 trait_name = toks[i + 1].text
                 j = i + 2
                 while j < end and toks[j].text not in {"{", ";"}:
+                    if toks[j].text == "<":
+                        j = skip_angles(j, end)
+                        continue
                     if toks[j].kind != "literal" and toks[j].text in _OPEN_SET:
                         j = pairs[j] + 1
                         continue
@@ -1313,6 +1332,9 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
             if w == "impl":
                 j = i + 1
                 while j < end and toks[j].text != "{":
+                    if toks[j].text == "<":
+                        j = skip_angles(j, end)
+                        continue
                     if toks[j].kind != "literal" and toks[j].text in _OPEN_SET:
                         j = pairs[j] + 1
                         continue
@@ -1336,6 +1358,9 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
                 j = i + 2
                 while j < end:
                     cw = toks[j].text
+                    if toks[j].text == "<":
+                        j = skip_angles(j, end)
+                        continue
                     if toks[j].kind != "literal" and cw in {"(", "["}:
                         j = pairs[j] + 1
                         continue
@@ -1356,6 +1381,9 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
                     cw = toks[k].text
                     if toks[k].kind != "literal" and cw in {"(", "["}:
                         k = pairs[k] + 1
+                        continue
+                    if cw == "<" and _at(toks, k - 1) == "::":
+                        k = skip_angles(k, end)
                         continue
                     if cw == ";":
                         if cur_clause is not None:
@@ -1544,7 +1572,8 @@ def _snapshot(root: Path, policy: Contracts) -> bytes:
                     )
             except ValueError as exc:
                 raise ValueError(f"{rel}: {exc}") from exc
-    entries.sort(key=lambda row: tuple(row.values()))
+    # Stable sorting retains clause order within each declaration (notably Dafny decreases).
+    entries.sort(key=lambda row: (row["path"], row["language"], row["symbol"]))
     return (
         json.dumps(
             {
