@@ -248,9 +248,23 @@ def _as_str_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
     return tuple(cast(list[str], items))
 
 
+def validate_git_ref(value: object, field_name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.startswith("-")
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise ConfigError(
+            f"{field_name} requires a non-empty git ref without a leading '-', "
+            "whitespace or control characters"
+        )
+    return value
+
+
 def _nonempty_strings(raw: Any, field_name: str) -> tuple[str, ...]:
-    values = _as_str_tuple(raw, field_name)
-    if any(not value.strip() for value in values):
+    values = tuple(dict.fromkeys(value.strip() for value in _as_str_tuple(raw, field_name)))
+    if "" in values:
         raise ConfigError(f"{field_name} requires non-empty strings")
     return values
 
@@ -258,12 +272,15 @@ def _nonempty_strings(raw: Any, field_name: str) -> tuple[str, ...]:
 def _expected_kills(raw: Any, field_name: str) -> dict[str, tuple[str, ...]]:
     result: dict[str, tuple[str, ...]] = {}
     for mutant, value in _as_table(raw, field_name).items():
-        actions = _nonempty_strings(
+        mutant = mutant.strip()
+        if mutant in result:
+            raise ConfigError(f"{field_name} duplicate mutant id after stripping: {mutant!r}")
+        invariants = _nonempty_strings(
             [value] if isinstance(value, str) else value, f"{field_name}.{mutant}"
         )
-        if not mutant.strip() or not actions:
-            raise ConfigError(f"{field_name} requires non-empty mutant ids and actions")
-        result[mutant] = actions
+        if not mutant or not invariants:
+            raise ConfigError(f"{field_name} requires non-empty mutant ids and invariant names")
+        result[mutant] = invariants
     return result
 
 
@@ -458,7 +475,8 @@ def load_config(
         except ConfigError:
             raise
         except Exception as exc:
-            raise ConfigError(f"[{name}] invalid configuration: {exc}") from exc
+            label = f"[[{name}]]" if spec.is_array else f"[{name}]"
+            raise ConfigError(f"{label} invalid configuration: {exc}") from exc
 
     project = _as_table(raw.get("project", {}), "[project]")
 
@@ -586,8 +604,7 @@ def load_config(
 
     raw_drift = _as_table(raw.get("spec_drift", {}), "[spec_drift]")
     base_ref = raw_drift.get("base_ref", SpecDriftConfig.base_ref)
-    if not isinstance(base_ref, str) or not base_ref.strip():
-        raise ConfigError("spec_drift.base_ref must be a non-empty string")
+    base_ref = validate_git_ref(base_ref, "spec_drift.base_ref")
     spec_drift = SpecDriftConfig(
         base_ref=base_ref,
         require_anchor_on_base=_as_bool(

@@ -59,7 +59,7 @@ CORE_COMMANDS: frozenset[str] = frozenset(
 ALLOWED_CORE_HOOKS: frozenset[str] = frozenset(
     {"drift.pr_range", "drift.remap", "plan.explain_cache"}
 )
-CORE_HOOKS: dict[str, Callable[..., Any]] = {}
+CORE_HOOKS: dict[str, Callable[..., int]] = {}
 _DISCOVERED: bool = False
 _DISCOVERING: bool = False
 
@@ -127,13 +127,13 @@ def _register[T](entries: dict[str, T], name: str, spec: T) -> None:
     entries[name] = spec
 
 
-def register_hook(name: str, fn: Callable[..., Any]) -> None:
+def register_hook(name: str, fn: Callable[..., int]) -> None:
     if name not in ALLOWED_CORE_HOOKS or not callable(fn) or name in CORE_HOOKS:
         raise ValueError(f"Invalid or duplicate core hook: {name!r}")
     CORE_HOOKS[name] = fn
 
 
-def get_hook(name: str) -> Callable[..., Any] | None:
+def get_hook(name: str) -> Callable[..., int] | None:
     discover_extensions()
     return CORE_HOOKS.get(name)
 
