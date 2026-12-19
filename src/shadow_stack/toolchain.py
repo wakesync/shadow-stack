@@ -26,6 +26,10 @@ DEFAULT_ENV_ALLOW = (
     "TZ",
     "SYSTEMROOT",
     "SHADOW_STACK_PATCH_GUARD_BASE",
+    "SHADOW_STACK_FROZEN_APPROVAL",
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITHUB_BASE_SHA",
 )
 LIMIT = 65536
 
@@ -45,6 +49,8 @@ def gate_env(cfg: ShadowStackConfig, spec: GateSpec, *, create: bool = True) -> 
     allow = DEFAULT_ENV_ALLOW if spec.env_allow is None else spec.env_allow
     env = {k: os.environ[k] for k in allow if k in os.environ}
     env.setdefault("PATH", os.defpath)
+    # Keep the isolated CI default and prevent gate config from overriding the parent.
+    ci = env.get("CI", "true")
     env.update(spec.env)
     home = cfg.root / ".build" / "home" / safe_name(spec.name)
     cache = home / "cache"
@@ -58,7 +64,7 @@ def gate_env(cfg: ShadowStackConfig, spec: GateSpec, *, create: bool = True) -> 
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONUNBUFFERED="1",
         PYTHONPYCACHEPREFIX=str(cfg.root / ".build/pycache"),
-        CI="true",
+        CI=ci,
         INSTA_UPDATE="no",
         UV_CACHE_DIR=str(cache / "uv"),
         RUFF_CACHE_DIR=str(cache / "ruff"),

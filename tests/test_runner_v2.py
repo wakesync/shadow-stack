@@ -382,3 +382,58 @@ def test_file_link_retarget(tmp_path: Path, pattern: str):
         assert run_gates(cfg).gates[0]["cache_hit"]
     link.write_text("edited")
     assert not run_gates(cfg).gates[0]["cache_hit"]
+
+
+def test_gate_policy_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from shadow_stack.toolchain import gate_env
+
+    cfg = _project(tmp_path)
+    policy = {
+        "CI": "1",
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_BASE_SHA": "a" * 40,
+        "SHADOW_STACK_FROZEN_APPROVAL": "b" * 40 + ":frozen.txt",
+    }
+    for key, value in policy.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("SECRET_TOKEN", "private")
+    monkeypatch.setenv("UNLISTED", "private")
+    env = gate_env(cfg, cfg.gates["x"])
+    assert policy.items() <= env.items()
+    assert "SECRET_TOKEN" not in env and "UNLISTED" not in env
+    assert run_gates(cfg).ok
+    for key in policy:
+        monkeypatch.delenv(key)
+        assert not run_gates(cfg).gates[0]["cache_hit"]
+
+
+def test_patch_guard_frozen_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import subprocess
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.org")
+    (tmp_path / "shadow-stack.toml").write_text(f'''[patch_guard]
+frozen_paths=["frozen.txt"]
+[gates.patch_guard]
+allow_cache=false
+commands=[["{sys.executable}","-m","shadow_stack.cli","patch-guard"]]
+''')
+    (tmp_path / ".gitignore").write_text(".flows/\n.build/\n.runs/\n")
+    frozen = tmp_path / "frozen.txt"
+    frozen.write_text("before\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    monkeypatch.setenv("SHADOW_STACK_PATCH_GUARD_BASE", git("rev-parse", "HEAD"))
+    frozen.write_text("after\n")
+    git("commit", "-qam", "change frozen file")
+    cfg = load_config(tmp_path)
+    monkeypatch.setenv("SHADOW_STACK_FROZEN_APPROVAL", git("rev-parse", "HEAD") + ":frozen.txt")
+    assert run_gates(cfg).gates[0]["status"] == "PASSED"
+    monkeypatch.delenv("SHADOW_STACK_FROZEN_APPROVAL")
+    failed = run_gates(cfg).gates[0]
+    assert failed["status"] == "FAILED"
+    assert "frozen-path" in str(failed["commands"])
