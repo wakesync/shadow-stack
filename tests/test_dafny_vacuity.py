@@ -1939,6 +1939,7 @@ def test_checked_proof_policy(source: str, rule: str) -> None:
         "lemma L() ensures forall i: int {:trigger P(i)} :: P(i) ==> P(i) {}",
         "type T = x: int | x >= 0 witness 0",
         "module M refines Base { method M ... { ...; } }",
+        "module R refines Base { method M(x: int) returns (y: int) { ...; } }",
     ],
 )
 def test_checked_proof_controls(source: str) -> None:
