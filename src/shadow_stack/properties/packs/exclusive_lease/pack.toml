@@ -1,0 +1,36 @@
+name = "exclusive_lease"
+version = "1"
+description = "Single writer with generation and head fences"
+template = "adapter_template.py"
+actions = ["silence", "takeover", "death", "wrongHead", "staleWrite", "writeCurrent"]
+witness_steps = 7
+
+[parameters.BASE]
+default = 2
+description = "Positive initial generation"
+
+[expected_kills]
+steal_live = "invLive"
+ignore_head = "invHead"
+reuse_generation = "invFence"
+allow_stale = "invWrite"
+
+[[invariants]]
+id = "invLive"
+val = "invLive"
+description = "Silence never proves death"
+
+[[invariants]]
+id = "invHead"
+val = "invHead"
+description = "Mismatched head cannot acquire"
+
+[[invariants]]
+id = "invFence"
+val = "invFence"
+description = "Replacement advances generation"
+
+[[invariants]]
+id = "invWrite"
+val = "invWrite"
+description = "Old generations cannot write"

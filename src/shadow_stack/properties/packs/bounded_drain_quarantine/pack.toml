@@ -1,0 +1,36 @@
+name = "bounded_drain_quarantine"
+version = "1"
+description = "Drain work and quarantine a single identity"
+template = "adapter_template.py"
+actions = ["admit", "quarantine", "release", "drain", "finish", "tick"]
+witness_steps = 10
+
+[parameters.LIMIT]
+default = 2
+description = "Positive ticks before forced cancellation"
+
+[expected_kills]
+bypass_block = "invIdentity"
+admit_late = "invDrain"
+skip_force = "invDeadline"
+drop_early = "invGrace"
+
+[[invariants]]
+id = "invIdentity"
+val = "invIdentity"
+description = "Blocked identities stay inactive"
+
+[[invariants]]
+id = "invDrain"
+val = "invDrain"
+description = "No admissions while draining"
+
+[[invariants]]
+id = "invDeadline"
+val = "invDeadline"
+description = "No work survives deadline"
+
+[[invariants]]
+id = "invGrace"
+val = "invGrace"
+description = "Ticks preserve work before deadline"
