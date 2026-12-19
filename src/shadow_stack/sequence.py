@@ -85,7 +85,13 @@ def compatible(sql: str, *, nested: int = 0) -> bool:
                     i += 1
             else:
                 return False
-            language_name = len(token) == 1 and tokens and tokens[-1].lower() == "language"
+            # LANGUAGE can itself be the unquoted language name.
+            language_name = (
+                len(token) == 1
+                and len(tokens) >= 2
+                and tokens[-1].lower() == "language"
+                and (tokens[-2].lower() == "do" or tokens[-2] == "LITERAL")
+            )
             if in_do and quote == "'" and not language_name:
                 if do_seen_body or len(token) == 2 or tokens[-1:] == ["&"]:
                     unsafe_body = True

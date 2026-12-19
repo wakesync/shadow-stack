@@ -129,6 +129,13 @@ def test_stacked_and_deleted(tmp_path: Path) -> None:
     [
         "DO 'BEGIN DROP TABLE users; END';",
         "DO LANGUAGE plpgsql 'BEGIN DROP TABLE users; END';",
+        "DO LANGUAGE language 'BEGIN DROP TABLE t; END';",
+        "DO LANGUAGE LANGUAGE 'BEGIN DROP TABLE t; END';",
+        "DO LANGUAGE /*x*/ language /*y*/ 'BEGIN TRUNCATE t; END';",
+        "CREATE LANGUAGE language HANDLER plpgsql_call_handler; "
+        "DO LANGUAGE language 'BEGIN DROP TABLE t; END';",
+        "DO LANGUAGE 'plpgsql' 'SELECT 1' LANGUAGE 'plpgsql' 'DROP TABLE t';",
+        "DO LANGUAGE 'plpgsql' LANGUAGE 'plpgsql' 'DROP TABLE t';",
         "DO E'BEGIN\nDROP TABLE users;\nEND';",
         "DO U&'BEGIN DROP TABLE users; END';",
         "DO 'BEGIN EXECUTE ''drop table t''; END';",
@@ -285,6 +292,7 @@ def test_orphan(tmp_path: Path) -> None:
         "DO LANGUAGE 'plpgsql' $$ SELECT 1; $$;",
         "DO $$ SELECT 1; $$ LANGUAGE 'plpgsql';",
         "DO LANGUAGE 'plpgsql' 'SELECT 1;';",
+        "DO 'SELECT 1' /* c */ LANGUAGE 'plpgsql';",
         "DO $$ BEGIN INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET x = $x$please execute later$x$; END $$;",
         "DO 'BEGIN NULL; END'; SELECT 'ok';",
     ],
@@ -300,6 +308,7 @@ def test_safe_literals_and_actions(sql: str) -> None:
     [
         "\ufeffDO $$ BEGIN DROP TABLE users; END $$;",
         "\ufeffDO 'BEGIN DROP TABLE users; END';",
+        "DO LANGUAGE language 'BEGIN DROP TABLE t; END';",
         "\\echo migrating\nDO $$BEGIN DROP TABLE t; END$$;",
         "\\echo references\nDROP TRIGGER trg ON update CASCADE;",
         "\\set ON_ERROR_STOP on\nDO $$BEGIN DROP TABLE t; END$$;",
