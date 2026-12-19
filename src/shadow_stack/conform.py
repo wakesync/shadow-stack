@@ -1,0 +1,213 @@
+"""Project scalar JSONL events and replay each edge as a Quint test."""
+
+import argparse
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from typing import Any, cast
+
+from shadow_stack.config import ConfigError, load_config
+from shadow_stack.packs.quint import Table, declarations, execute, safe
+
+
+def rules(raw: list[Table], root: Path) -> list[Table]:
+    names: set[str] = set()
+    for r in raw:
+        required = {"name", "logs", "spec", "projection"}
+        if r.keys() - required - {"command", "require_nonempty"} or any(
+            not isinstance(r.get(k), str) or not r[k].strip() for k in required
+        ):
+            raise ConfigError("invalid conform fields")
+        if r["name"] in names or type(r.get("require_nonempty", True)) is not bool:
+            raise ConfigError("duplicate name or invalid require_nonempty")
+        names.add(r["name"])
+        for k in required - {"name"}:
+            safe(root, r[k])
+        if not r["spec"].endswith(".qnt") or not r["projection"].endswith(".toml"):
+            raise ConfigError("invalid spec or projection")
+        if "command" in r and (
+            not isinstance(r["command"], list)
+            or not r["command"]
+            or not all(isinstance(a, str) and a.strip() for a in cast(list[Any], r["command"]))
+        ):
+            raise ConfigError("invalid command")
+    return raw
+
+
+def scalar(event: Table, mapping: Any) -> str | int | bool:
+    field = mapping if isinstance(mapping, str) else mapping["field"]
+    value = event[field]
+    kind = None if isinstance(mapping, str) else mapping.get("type")
+    if kind == "int" and isinstance(value, str):
+        value = int(value)
+    if type(value) not in (str, int, bool) or (kind and type(value).__name__ != kind):
+        raise ValueError(f"invalid field {field}")
+    return value
+
+
+def replay(spec: Path, source: str, states: list[Table]) -> None:
+    """Rehydrate the prior ITF state; test the named edge, dispatcher and each invariant."""
+    ds = declarations(source)
+    action = states[-1]["mbt::actionTaken"]
+    if (len(states) == 1) != (action == "init"):
+        raise ValueError("invalid transition " + action)
+    invs = [k for k in ds["val"] if k.lower().startswith("inv")]
+    if not invs:
+        raise ValueError("missing invariant")
+
+    def state_expr(state: Table, assignment: bool) -> str:
+        terms: list[str] = []
+        for k in ds["var"]:
+            v = state[k]
+            literal = cast(Table, v)["#bigint"] if isinstance(v, dict) else json.dumps(v)
+            terms.append(f"{k}' = {literal}" if assignment else f"{k} == {literal}")
+        return "all { " + ", ".join(terms) + " }" if assignment else " and ".join(terms)
+
+    tests: dict[str, str] = {}
+    expected = state_expr(states[-1], False)
+    for edge in dict.fromkeys([action, "step"] if len(states) > 1 else [action]):
+        start = f"({state_expr(states[-2], True)}).then({edge})" if len(states) > 1 else edge
+        tests["transition " + edge] = f"{start}.expect({expected})"
+    for inv in invs:
+        tests["invariant " + inv] = f"({state_expr(states[-1], True)}).expect({inv})"
+    runs = {f"ssReplay{i}Test": label for i, label in enumerate(tests)}
+    body = "\n".join(f"run {name} = {tests[label]}" for name, label in runs.items())
+    with tempfile.TemporaryDirectory() as tmp:
+        model = Path(tmp) / spec.name
+        model.write_text(source[: source.rindex("}")] + "\n" + body + "\n}\n")
+        proc = subprocess.run(
+            [
+                "quint",
+                "test",
+                str(model),
+                "--backend=typescript",
+                "--seed=1",
+                "--match=^ssReplay[0-9]+Test$",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        for name, label in runs.items():
+            if f"{name} failed" in proc.stdout:
+                raise ValueError(label + " failed")
+        if proc.returncode or any(f"{name} passed" not in proc.stdout for name in runs):
+            raise ValueError("Quint replay unavailable for " + action)
+
+
+def reject_constant(value: str) -> None:
+    raise ValueError("invalid JSON constant: " + value)
+
+
+def unique_fields(pairs: list[tuple[str, Any]]) -> Table:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate event field")
+    return result
+
+
+def check(root: Path, r: Table) -> Table:
+    result: Table = {"name": r["name"], "ok": False, "records": 0}
+    try:
+        rules([r], root)
+        spec = safe(root, r["spec"])
+        source = spec.read_text()
+        ds = declarations(source)
+        data = safe(root, r["projection"]).read_bytes()
+        result["projection_sha256"] = hashlib.sha256(data).hexdigest()
+        proj = tomllib.loads(data.decode())
+        state = cast(Table, proj.get("state", {}))
+        if (
+            set(proj) != {"action", "state"}
+            or not isinstance(proj["action"], str)
+            or not proj["action"]
+            or not isinstance(proj.get("state"), dict)
+            or not state
+            or set(state) != set(ds["var"])
+        ):
+            raise ValueError("invalid projection fields")
+        for m in state.values():
+            if isinstance(m, str) and m:
+                continue
+            if (
+                not isinstance(m, dict)
+                or set(cast(Table, m)) - {"field", "type"}
+                or not isinstance(cast(Table, m).get("field"), str)
+                or not cast(Table, m)["field"].strip()
+                or cast(Table, m).get("type") not in ("int", "str", "bool")
+            ):
+                raise ValueError("invalid projection mapping")
+        for path in sorted(root.glob(r["logs"])):
+            rel = str(path.relative_to(root))
+            result["log"] = rel
+            states: list[Table] = []
+            for i, line in enumerate(safe(root, rel).read_text().splitlines()):
+                result.update(step=i, line=i + 1)
+                raw_event = json.loads(
+                    line, parse_constant=reject_constant, object_pairs_hook=unique_fields
+                )
+                if not isinstance(raw_event, dict):
+                    raise ValueError("expected JSON object")
+                event = cast(Table, raw_event)
+                action = event[proj["action"]]
+                if not isinstance(action, str) or action not in ds["action"]:
+                    raise ValueError("invalid action")
+                current = {k: scalar(event, v) for k, v in state.items()}
+                states.append(
+                    {
+                        "#meta": {"index": i},
+                        "mbt::actionTaken": action,
+                        **{
+                            k: {"#bigint": str(v)} if type(v) is int else v
+                            for k, v in current.items()
+                        },
+                    }
+                )
+                if "command" in r:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        trace = Path(tmp) / "trace.itf.json"
+                        trace.write_text(
+                            json.dumps(
+                                {
+                                    "#meta": {"format": "ITF"},
+                                    "vars": [*state, "mbt::actionTaken"],
+                                    "states": states,
+                                },
+                                sort_keys=True,
+                            )
+                        )
+                        execute([*r["command"], str(spec), str(trace)])
+                else:
+                    replay(spec, source, states)
+                result["records"] += 1
+            if not states and r.get("require_nonempty", True):
+                raise ValueError("empty log")
+        if not result["records"] and r.get("require_nonempty", True):
+            raise ValueError("no records")
+        result["ok"] = True
+    except (ValueError, TypeError, KeyError, IndexError, OSError, subprocess.TimeoutExpired) as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def parser(sub: Any) -> None:
+    p = sub.add_parser("conform")
+    p.add_argument("action", choices=["check"])
+    p.add_argument("--name")
+    p.add_argument("--json", action="store_true")
+
+
+def handle(args: argparse.Namespace, root: Path) -> int:
+    cfg = load_config(root, Path(args.config).resolve() if args.config else None)
+    rows = [
+        check(root, r)
+        for r in cfg.sections["conform"]
+        if args.name is None or args.name == r["name"]
+    ]
+    ok = bool(rows) and all(row["ok"] for row in rows)
+    sys.stdout.write(json.dumps(dict(ok=ok, checks=rows), sort_keys=True) + "\n")
+    return int(not ok)
