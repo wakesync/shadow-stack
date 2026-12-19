@@ -857,6 +857,38 @@ def run_doctor(
         artifact_violations=tuple(violations),
         tools=tools,
         gate_count=len(cfg.gates),
-        warnings=cfg.warnings,
+        warnings=cfg.warnings
+        + lane_warnings(resolved, cfg.sections.get("sandbox", ""), cfg.patch_guard.frozen_paths),
         cleaned_artifacts=cleaned,
     )
+
+
+def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str, ...]:
+    if not user:
+        return ()
+    from shadow_stack.patch_guard import path_matches_any
+
+    try:
+        import pwd
+
+        account = pwd.getpwnam(user)
+        groups = os.getgrouplist(user, account.pw_gid)
+    except (ImportError, KeyError, OSError, ValueError):
+        return (f"Cannot resolve sandbox lane_user {user}",)
+    warnings: list[str] = []
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in {".git", ".venv"}]
+        for name in dirs + files:
+            path = Path(directory) / name
+            rel = path.relative_to(root).as_posix()
+            if not path_matches_any(rel, patterns):
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                warnings.append(f"Cannot inspect frozen path {rel}")
+                continue
+            shift = 6 if account.pw_uid == info.st_uid else 3 if info.st_gid in groups else 0
+            if account.pw_uid == 0 or (info.st_mode >> shift) & 2:
+                warnings.append(f"Frozen path {rel} is writable by lane_user {user}")
+    return tuple(warnings)

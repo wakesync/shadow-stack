@@ -169,6 +169,12 @@ class PatchGuardConfig:
     allow_binary_globs: tuple[str, ...] = ()
     forbid_binary: bool = True
     include_untracked: bool = True
+    intent_approvers: tuple[str, ...] = ()
+    intent_dir: str = ".runs/verifier-intent"
+    append_only_registries: tuple[str, ...] = ("verify/mutation_targets.toml",)
+    contract_lock_paths: tuple[str, ...] = ("verify/contracts.lock",)
+    approver_env_var: str = "SHADOW_STACK_INTENT_APPROVER"
+    spec_globs: tuple[str, ...] = SpecDriftConfig.spec_globs
 
 
 @dataclass(frozen=True)
@@ -331,7 +337,18 @@ def _as_glob_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
 
 
 _PATCH_GUARD_KEYS: frozenset[str] = frozenset(
-    {"frozen_paths", "allow_frozen", "allow_binary_globs", "forbid_binary", "include_untracked"}
+    {
+        "frozen_paths",
+        "allow_frozen",
+        "allow_binary_globs",
+        "forbid_binary",
+        "include_untracked",
+        "intent_approvers",
+        "intent_dir",
+        "append_only_registries",
+        "contract_lock_paths",
+        "approver_env_var",
+    }
 )
 
 
@@ -648,7 +665,38 @@ def load_config(
     if unknown_guard_keys:
         # A misspelled frozen_paths key must never silently disable the guard.
         raise ConfigError(f"[patch_guard] has unknown keys: {unknown_guard_keys}")
+    directory = raw_guard.get("intent_dir", PatchGuardConfig.intent_dir)
+    env = raw_guard.get("approver_env_var", PatchGuardConfig.approver_env_var)
+    if not isinstance(env, str) or not re.fullmatch("[A-Za-z_][A-Za-z_0-9]*", env):
+        raise ConfigError("invalid patch_guard.approver_env_var")
+    registries = _as_glob_tuple(
+        raw_guard.get("append_only_registries", list(PatchGuardConfig.append_only_registries)),
+        "patch_guard.append_only_registries",
+    )
+    locks = _as_glob_tuple(
+        raw_guard.get("contract_lock_paths", list(PatchGuardConfig.contract_lock_paths)),
+        "patch_guard.contract_lock_paths",
+    )
+    for pattern in (directory, *registries, *locks):
+        if (
+            not isinstance(pattern, str)
+            or pattern.strip() != pattern
+            or not pattern.isprintable()
+            or any(c in pattern for c in (":", chr(92)))
+            or any(part.casefold() in ("", ".", "..", ".git") for part in pattern.split("/"))
+        ):
+            raise ConfigError("expected canonical repository-relative patch_guard path")
+    if any(c in directory for c in "*?[]"):
+        raise ConfigError("expected literal intent_dir")
     patch_guard = PatchGuardConfig(
+        spec_globs=spec_drift.spec_globs,
+        intent_approvers=_nonempty_strings(
+            raw_guard.get("intent_approvers", []), "patch_guard.intent_approvers"
+        ),
+        intent_dir=directory,
+        approver_env_var=env,
+        append_only_registries=registries,
+        contract_lock_paths=locks,
         frozen_paths=_as_glob_tuple(raw_guard.get("frozen_paths", []), "patch_guard.frozen_paths"),
         allow_frozen=_as_glob_tuple(raw_guard.get("allow_frozen", []), "patch_guard.allow_frozen"),
         allow_binary_globs=_as_glob_tuple(
