@@ -103,3 +103,56 @@ def test_stacked_and_edit(tmp_path: Path) -> None:
     commit(tmp_path, "1_a.sql", "select 1; drop table x;")
     with pytest.raises(ValueError, match="destructive"):
         scan(tmp_path, "main", rule)
+
+
+def test_stacked_and_deleted(tmp_path: Path) -> None:
+    r = tmp_path
+    repo(r)
+    rule = {"pattern": r"(\d+)_.*", "glob": "*.sql", "check_expand_contract": True}
+    commit(r, "1_base.sql", "")
+    git(r, "checkout", "-b", "parent")
+    commit(r, "2_a.sql", "select 1")
+    git(r, "checkout", "-b", "child")
+    commit(r, "2_a.sql", "select 2")
+    scan(r, "main", rule)
+    commit(r, "2_a.sql", "drop table x")
+    with pytest.raises(ValueError, match="destructive"):
+        scan(r, "main", rule)
+    git(r, "rm", "1_base.sql")
+    git(r, "commit", "-m", "delete")
+    with pytest.raises(ValueError, match="deleted migration"):
+        scan(r, "main", rule)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "drop schema s cascade",
+        "drop view v",
+        "drop materialized view v",
+        "drop type t",
+        "alter foreign table t drop c",
+        "alter table t set schema s",
+        "alter view v rename to w",
+        "alter index i rename to j",
+        "alter table t drop identity",
+        "alter table t drop expression",
+        "do $$ begin drop table x; end $$;",
+        "do $tag$ begin alter table x drop y; end $tag$;",
+    ],
+)
+def test_destructive(sql: str) -> None:
+    from shadow_stack.sequence import compatible
+
+    assert not compatible(sql)
+    assert compatible("-- shadow-stack: allow-destructive reviewed\n" + sql)
+
+
+@pytest.mark.parametrize(
+    "clause",
+    ["alter column x drop not null", "alter x drop identity", "alter column x drop expression"],
+)
+def test_expand(clause: str) -> None:
+    from shadow_stack.sequence import compatible
+
+    assert compatible("alter table t " + clause)

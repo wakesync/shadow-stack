@@ -63,7 +63,7 @@ def lane_parser(sub: Any) -> None:
         p.add_argument(
             "--pid",
             type=int,
-            help="persistent owner PID (default SHADOW_STACK_HOLDER_PID, then direct parent PID)",
+            help="persistent owner PID (or set SHADOW_STACK_HOLDER_PID)",
         )
         if name == "acquire":
             p.add_argument("--accept-head")
@@ -93,6 +93,12 @@ def handle(args: argparse.Namespace, root: Path) -> int:
     action = args.action
     try:
         if "lane_id" in a or action == "status":
+            if (
+                action == "acquire"
+                and a.get("pid") is None
+                and not os.getenv("SHADOW_STACK_HOLDER_PID")
+            ):
+                raise ValueError("lane acquire requires --pid or SHADOW_STACK_HOLDER_PID")
             result = lanes.lease(
                 root,
                 action,

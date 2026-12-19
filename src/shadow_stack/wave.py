@@ -205,6 +205,7 @@ def run(
     head: str,
     inputs: tuple[str, ...],
 ) -> str:
+    root = root.resolve()
     path = (root / settings["manifest"]).resolve()
     if not path.is_relative_to(root):
         raise ValueError("manifest outside root")
@@ -241,8 +242,8 @@ def run(
             state = rows[dep].get("state")
             if state == "merged":
                 continue
-            if state in ("pending", "running", "in_progress", "blocked"):
-                raise ValueError(f"unmerged dependency {dep}")
+            if state not in (None, "done"):
+                raise ValueError(f"unmerged dependency {dep} (state={state})")
             dependency = resolve(root, rows[dep]["head"]) if rows[dep].get("head") else None
             if not dependency or git(root, "merge-base", dependency, base).strip() != dependency:
                 raise ValueError(f"unmerged dependency {dep}")

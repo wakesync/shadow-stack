@@ -9,15 +9,19 @@ from shadow_stack.patch_guard import path_matches_any
 from shadow_stack.wave import git, resolve
 
 TOKEN = re.compile(r"--[^\r\n]*|/\*|[Ee]?'|\"|\$(?:[^\W\d]\w*)?\$|[\w][\w$]*|\s+|.")
-DDL = re.compile(r"\b(?:drop (?:table|column)|truncate)\b", re.I)
+DDL = re.compile(r"\b(?:drop (?:table|column|schema|view|materialized view|type)|truncate)\b", re.I)
 ALTER = re.compile(
-    r"\balter table\b[^;]*?\b(?:drop (?!constraint\b|default\b)\w+|alter (?:column )?[\w$]+ (?:set data )?type|rename (?:(?:column )?[\w$]+ )?to)\b",
+    r"\balter (?:foreign table|table|view|index)\b[^;]*?\b(?:set schema|drop (?!constraint\b|default\b)\w+|alter (?:column )?[\w$]+ (?:set data )?type|rename (?:(?:column )?[\w$]+ )?to)\b",
     re.I,
 )
 
 
-def compatible(sql: str) -> bool:
+SAFE_DROP = re.compile(r"\balter (?:column )?[\w$]+ drop (?:not null|identity|expression)\b", re.I)
+
+
+def compatible(sql: str, *, nested: bool = False) -> bool:
     reviewed = False
+    unsafe_body = False
     tokens: list[str] = []
     i = 0
     while i < len(sql):
@@ -61,12 +65,16 @@ def compatible(sql: str) -> bool:
             end = sql.find(token, i)
             if end < 0:
                 return False
+            if tokens and tokens[-1].lower() == "do" and not compatible(sql[i:end], nested=True):
+                unsafe_body = True
             i = end + len(token)
             tokens.append("LITERAL")
         else:
             tokens.append(token)
-    clean = " ".join(tokens)
-    return reviewed or not (DDL.search(clean) or ALTER.search(clean))
+    clean = SAFE_DROP.sub("SAFE", " ".join(tokens))
+    return (reviewed and not nested) or not (
+        unsafe_body or DDL.search(clean) or ALTER.search(clean)
+    )
 
 
 def scan(
@@ -101,11 +109,17 @@ def scan(
     collisions: set[int] = set()
     floor = max((int(m[1]) for m in original.values()), default=-1)
     highest = floor
+    seen_path: dict[int, str] = {}
     seen: dict[int, str] = {}
     local: dict[str, re.Match[str]] = {}
 
     def visit(label: str, entries: dict[str, re.Match[str]], directory: Path | None = None) -> None:
         nonlocal highest
+        check_sql = not renumber and (compat or rule.get("check_expand_contract"))
+        if check_sql:
+            for name in original:
+                if name not in entries or (directory and not (directory / name).exists()):
+                    raise ValueError(f"deleted migration: {label}:{name}")
         for name, m in entries.items():
             if directory and not (directory / name).exists():
                 continue
@@ -124,7 +138,7 @@ def scan(
             blobs.add((name, blob))
             if name in original and git(root, "rev-parse", base + ":" + name).strip() == blob:
                 continue
-            if not renumber and (compat or rule.get("check_expand_contract")):
+            if check_sql:
                 sql = (
                     (directory / name).read_text()
                     if directory
@@ -137,10 +151,11 @@ def scan(
             highest = max(highest, number)
             if not renumber and number <= floor:
                 raise ValueError(f"{name} not above base {floor}")
-            if number in seen:
+            if number in seen and seen_path[number] != name:
                 collisions.add(number)
                 if not renumber:
                     raise ValueError(f"duplicate {number}: {seen[number]} and {label}:{name}")
+            seen_path[number] = name
             seen[number] = f"{label}:{name}"
 
     checked: set[str] = set()

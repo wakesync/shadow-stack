@@ -119,7 +119,18 @@ def test_dependency_state_and_config(tmp_path: Path) -> None:
     commit(tmp_path, "owned", "ok")
     config.write_text('[wave]\nmanifest="plan.toml"\n')
     args = ["--root", str(tmp_path), "--config", str(config), "wave", "check", "b", "--head"]
-    for state, ref in [("running", "main"), ("merged", "deleted")]:
+    for state in (
+        "running",
+        "queued",
+        "paused",
+        "approval_pending",
+        "no_progress",
+        "abandoned",
+        "unknown",
+        "done",
+        "merged",
+    ):
+        ref = "deleted" if state == "merged" else "main"
         (tmp_path / "plan.toml").write_text(f'''base="main"
 [slices.a]
 state="{state}"
@@ -130,5 +141,17 @@ head="topic"
 depends_on=["a"]
 owned_paths=["owned"]
 ''')
-        assert main([*args, "topic"]) == int(state == "running")
+        assert main([*args, "topic"]) == int(state not in ("done", "merged"))
         assert main([*args, "main"]) == 1
+
+
+def test_symlink_root(tmp_path: Path) -> None:
+    from shadow_stack.wave import run
+
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / "plan.toml").write_text('[slices.a]\nowned_paths=["a"]')
+    assert (
+        run(link, {"manifest": "plan.toml", "max_concurrent": 1}, "main", "validate", "", "", ())
+        == "ok"
+    )

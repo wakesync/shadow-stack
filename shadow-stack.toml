@@ -94,7 +94,7 @@ timeout_seconds = 60
 
 [gates.drift]
 commands = [["uv", "run", "--locked", "shadow-stack", "drift"]]
-inputs = ["specs/**/*", "src/shadow_stack/cache.py", "src/shadow_stack/doom_loop.py"]
+inputs = ["specs/**/*", "src/shadow_stack/cache.py", "src/shadow_stack/doom_loop.py", "src/shadow_stack/lanes.py"]
 allow_cache = false
 timeout_seconds = 60
 
@@ -119,7 +119,7 @@ timeout_seconds = 180
 
 [gates.replay]
 commands = [["uv", "run", "--locked", "shadow-stack", "replay"]]
-inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/replay_doom_loop_adapter.py", "tests/replay_step_cache_adapter.py", "tests/replay_support.py", "tests/check_receipt_logs.py", "shadow-stack.toml"]
+inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/replay_doom_loop_adapter.py", "tests/replay_step_cache_adapter.py", "tests/replay_support.py", "tests/replay_lane_lease_adapter.py", "tests/check_receipt_logs.py", "shadow-stack.toml"]
 depends_on = ["test"]
 timeout_seconds = 120
 
@@ -129,3 +129,13 @@ allow_cache = false
 commands = [["uv", "run", "--locked", "python", "-B", "tests/check_quint_traces.py"]]
 inputs = ["specs/**/*", "tests/check_quint_traces.py", "shadow-stack.toml"]
 timeout_seconds = 120
+
+[[replay.adapters]]
+name = "lane-lease-itf"
+trace_glob = "specs/traces/lane_lease.itf.json"
+command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_lane_lease_adapter.py"]
+mutant_env_var = "REPLAY_MUTANT"
+require_mutant_fail = true
+strict_kills = true
+expected_kills = { allow-double-acquire = "inv_single_writer", allow-steal-on-silence = "inv_no_takeover_on_silence", allow-steal-on-head-mismatch = "inv_no_steal_on_head_mismatch", stale-generation-write = "inv_no_stale_generation_write" }
+declared_actions = ["init", "step", "acquire", "heartbeat", "go_silent", "process_exit", "head_advance", "steal_attempt", "recover", "release", "stale_write"]

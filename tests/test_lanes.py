@@ -45,10 +45,10 @@ def test_replay() -> None:
         )
         assert result.returncode == int(value)
         if value == "1":
-            assert b"all 3 mutants killed" in result.stderr
+            assert b"all 4 mutants killed" in result.stderr
 
 
-def test_cli(tmp_path: Path) -> None:
+def test_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
 
     repo(tmp_path)
@@ -74,6 +74,8 @@ def test_cli(tmp_path: Path) -> None:
         assert result.returncode == int(fail), result.stderr
         return result.stderr if fail else result.stdout
 
+    monkeypatch.delenv("SHADOW_STACK_HOLDER_PID", raising=False)
+    assert "--pid" in cli("acquire", "a", "--expected-head", "HEAD", fail=True)
     owner = str(os.getpid())
     with subprocess.Popen(["sleep", "60"]) as child:
         pid = str(child.pid)
@@ -98,8 +100,17 @@ def test_cli(tmp_path: Path) -> None:
 def test_schema(tmp_path: Path) -> None:
     repo(tmp_path)
     record = lease(tmp_path, "acquire", "a", "HEAD")
+    with pytest.raises(ValueError, match="generation"):
+        lease(tmp_path, "heartbeat", "a", generation=True)
     for key, value in [
         ("pid", True),
+        ("extra", 1),
+        ("lane_id", False),
+        ("lane_id", ""),
+        ("heartbeat", True),
+        ("heartbeat", "1"),
+        ("heartbeat", float("inf")),
+        ("heartbeat", float("nan")),
         ("generation", False),
         ("host", ""),
         ("holder", ""),
@@ -109,3 +120,30 @@ def test_schema(tmp_path: Path) -> None:
         (tmp_path / ".runs/lane.lock").write_text(json.dumps({**record, key: value}))
         with pytest.raises(ValueError):
             lease(tmp_path, "status")
+
+
+def test_strict_replay() -> None:
+    from shadow_stack.config import ReplayAdapterConfig
+    from shadow_stack.replay import run_adapter
+
+    expected = {
+        "allow-double-acquire": ("inv_single_writer",),
+        "allow-steal-on-silence": ("inv_no_takeover_on_silence",),
+        "allow-steal-on-head-mismatch": ("inv_no_steal_on_head_mismatch",),
+        "stale-generation-write": ("inv_no_stale_generation_write",),
+    }
+    for value in ("named", "1", "typo"):
+        adapter = ReplayAdapterConfig(
+            name="lane",
+            trace_glob="specs/traces/lane_lease.itf.json",
+            command=(sys.executable, "-B", "tests/replay_lane_lease_adapter.py"),
+            strict_kills=True,
+            mutant_env_value=value,
+            expected_kills=expected if value == "named" else {},
+        )
+        result = run_adapter(Path(__file__).resolve().parents[1], adapter)
+        assert result.verdict == ("INFRA_FAIL" if value == "typo" else "PASSED"), result
+        if value == "named":
+            assert {m.mutant: (m.status, m.killed_by) for m in result.mutant_results} == {
+                k: ("KILLED", v[0]) for k, v in expected.items()
+            }

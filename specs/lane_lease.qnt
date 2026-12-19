@@ -1,5 +1,5 @@
 // shadow-stack: covered_files: src/shadow_stack/lanes.py
-// shadow-stack: last_checked_digest: f29e6d2f75671378090900b1a1e37b543dbab2319d94ae36cf8a3b0f201c121a
+// shadow-stack: last_checked_digest: 6b6a512333fb44f8c8ebf88d8716317b28a7b52227cd009477e56a7e3255f3ec
 // Model single ownership, monotonic fencing and guarded takeover. Replay compares
 // acceptance, recorded head, generation, owner and real process liveness on disk.
 module lane_lease {
@@ -10,10 +10,12 @@ module lane_lease {
   var writers: Set[str]
   var event: str
   var accepted: bool
-  action init = all { lease' = empty, before' = empty, writers' = Set(), event' = "init", accepted' = false }
+  var stale_accepted: bool
+  action init = all { stale_accepted' = false, lease' = empty, before' = empty, writers' = Set(), event' = "init", accepted' = false }
   val other = if (lease.holder == "lane_a") "lane_b" else "lane_a"
   val vacant = lease.holder == ""
   action update(label: str, result: Lease, ok: bool, owners: Set[str]): bool = all {
+    stale_accepted' = (stale_accepted or (label == "stale_write" and ok)),
     event' = label, before' = lease, lease' = result, accepted' = ok, writers' = owners
   }
   action claim(label: str, ok: bool): bool = {
@@ -23,13 +25,18 @@ module lane_lease {
   }
   action acquire = claim("acquire", vacant)
   action steal_attempt = all { not(vacant), claim("steal_attempt", not(lease.holder_alive) and lease.head == lease.expected_head) }
-  action heartbeat = all { lease.holder_alive, update("heartbeat", lease.with("silent", false).with("expected_head", lease.head), true, writers) }
+  action refresh(label: str, generation: int): bool = {
+    val ok = generation == lease.generation
+    update(label, if (ok) lease.with("silent", false).with("expected_head", lease.head) else lease, ok, writers)
+  }
+  action heartbeat = all { lease.holder_alive, refresh("heartbeat", lease.generation) }
+  action stale_write = all { lease.holder_alive, refresh("stale_write", lease.generation - 1) }
   action go_silent = all { lease.holder_alive, update("go_silent", lease.with("silent", true), true, writers) }
   action process_exit = all { lease.holder_alive, update("process_exit", lease.with("holder_alive", false), true, writers) }
   action head_advance = all { not(vacant), update("head_advance", lease.with("head", lease.head + 1), true, writers) }
   action release = all { lease.holder_alive, update("release", lease.with("holder", "").with("holder_alive", false).with("silent", false).with("state", "done"), true, Set()) }
   action recover = all { not(vacant), claim("recover", not(lease.holder_alive)) }
-  // Cover all three refusal guards before exploring arbitrary interleavings.
+  // Cover all four refusal guards before exploring arbitrary interleavings.
   action step = if (lease.generation == 0) acquire
     else if (lease.generation == 1) {
       if (event == "acquire" and accepted) acquire
@@ -41,7 +48,8 @@ module lane_lease {
       else if (lease.holder_alive) process_exit
       else if (event == "process_exit") steal_attempt
       else recover
-    } else any { acquire, heartbeat, go_silent, process_exit, head_advance, steal_attempt, recover, release }
+    } else if (lease.generation == 2 and event == "recover") stale_write
+    else any { acquire, stale_write, heartbeat, go_silent, process_exit, head_advance, steal_attempt, recover, release }
   val changed = not(vacant) and before.holder != lease.holder
   val inv_single_writer = all {
     writers.size() <= 1, writers == (if (vacant) Set() else Set(lease.holder)),
@@ -52,5 +60,6 @@ module lane_lease {
   val inv_no_steal_on_head_mismatch = (event == "steal_attempt" and before.expected_head != before.head).implies(not(accepted) and lease == before)
   val inv_recovery = (event == "recover" and accepted).implies(not(before.holder_alive) and changed and lease.expected_head == lease.head)
   val inv_refresh = (event == "heartbeat").implies(lease.expected_head == lease.head)
-  val inv = inv_recovery and inv_refresh and inv_single_writer and inv_no_takeover_on_silence and inv_no_steal_on_head_mismatch
+  val inv_no_stale_generation_write = not(stale_accepted)
+  val inv = inv_no_stale_generation_write and inv_recovery and inv_refresh and inv_single_writer and inv_no_takeover_on_silence and inv_no_steal_on_head_mismatch
 }

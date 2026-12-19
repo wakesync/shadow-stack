@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import math
 import os
 import socket
 import time
@@ -49,6 +50,8 @@ def lease(
     accept_head: str | None = None,
     generation: int | None = None,
 ) -> dict[str, Any]:
+    if generation is not None and type(generation) is not int:
+        raise ValueError("invalid generation")
     directory = root / ".runs"
     directory.mkdir(exist_ok=True)
     fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -65,10 +68,26 @@ def lease(
             if not isinstance(raw, dict):
                 raise ValueError("invalid lane.lock")
             record = cast(dict[str, Any], raw)
+            heartbeat = record.get("heartbeat", 0)
             if not (
-                all(
-                    isinstance(record.get(k), str) and record[k]
-                    for k in ("holder", "host", "expected_head")
+                record.keys()
+                <= {
+                    "holder",
+                    "host",
+                    "expected_head",
+                    "generation",
+                    "pid",
+                    "state",
+                    "heartbeat",
+                    "lane_id",
+                }
+                and (
+                    type(heartbeat) is int
+                    or (type(heartbeat) is float and math.isfinite(heartbeat))
+                )
+                and all(
+                    isinstance(record.get(k), str) and record[k].strip()
+                    for k in ("holder", "host", "expected_head", "lane_id")
                 )
                 and type(record.get("generation")) is int
                 and record["generation"] >= 1

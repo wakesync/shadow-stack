@@ -37,7 +37,14 @@ MUTANTS = (
             ),
         ),
     ),
+    Mutant(
+        "stale-generation-write",
+        "ignore fencing token",
+        "shadow_stack.lanes",
+        (('or generation not in (None, record["generation"])', "or False", 1),),
+    ),
 )
+MUTANTS_BY_NAME = {m.name: m for m in MUTANTS}
 
 
 def replay_trace(path: Path, module: types.ModuleType | None) -> tuple[int, str | None]:
@@ -90,6 +97,18 @@ def replay_trace(path: Path, module: types.ModuleType | None) -> tuple[int, str 
                         children.pop()
                         child.terminate()
                         child.wait()
+                elif event == "stale_write":
+                    try:
+                        api.lease(
+                            root,
+                            "heartbeat",
+                            holder,
+                            heads[-1],
+                            pid=children[-1].pid,
+                            generation=step["before"]["generation"] - 1,
+                        )
+                    except ValueError:
+                        ok = False
                 else:
                     api.lease(
                         root,
@@ -114,7 +133,9 @@ def replay_trace(path: Path, module: types.ModuleType | None) -> tuple[int, str 
                 )
                 if not matches:
                     invariant = "inv_single_writer"
-                    if event == "steal_attempt":
+                    if event == "stale_write":
+                        invariant = "inv_no_stale_generation_write"
+                    elif event == "steal_attempt":
                         invariant = (
                             "inv_no_takeover_on_silence"
                             if step["before"]["holder_alive"]
@@ -130,33 +151,35 @@ def replay_trace(path: Path, module: types.ModuleType | None) -> tuple[int, str 
 
 def main() -> int:
     trace = sys.argv[1] if len(sys.argv) == 2 else ""
-    testing = os.getenv("REPLAY_MUTANT") == "1"
-    success = True
-    for mutant in MUTANTS if testing else (None,):
-        phase = "verdict"
-        try:
-            step, killed = replay_trace(Path(trace), load_mutant_module(mutant) if mutant else None)
-            success &= (killed is not None) == testing
-        except Exception as exc:
-            print(exc, file=sys.stderr)
-            phase, step, killed = "setup", 0, None
-            success = False
-        print(
-            json.dumps(
-                dict(
-                    ss_verdict=1,
-                    phase=phase,
-                    mutant=mutant.name if mutant else None,
-                    killed_by=killed,
-                    trace=trace,
-                    step=step,
-                    timed_out=False,
-                )
+    raw = os.getenv("REPLAY_MUTANT", "").strip()
+    name = None if raw in ("", "0") else raw
+    phase = "verdict"
+    try:
+        if name == "1":
+            results = [replay_trace(Path(trace), load_mutant_module(m)) for m in MUTANTS]
+            step, killed = next((r for r in results if r[1] is None), results[0])
+            if killed:
+                print(f"all {len(MUTANTS)} mutants killed", file=sys.stderr)
+        else:
+            module = load_mutant_module(MUTANTS_BY_NAME[name]) if name else None
+            step, killed = replay_trace(Path(trace), module)
+    except Exception as exc:
+        print(exc, file=sys.stderr)
+        phase, step, killed = "setup", 0, None
+    print(
+        json.dumps(
+            dict(
+                ss_verdict=1,
+                phase=phase,
+                mutant=name,
+                killed_by=killed,
+                trace=trace,
+                step=step,
+                timed_out=False,
             )
         )
-    if testing and success:
-        print(f"all {len(MUTANTS)} mutants killed", file=sys.stderr)
-    return int(success if testing else not success)
+    )
+    return int(phase == "setup" or killed is not None)
 
 
 if __name__ == "__main__":
