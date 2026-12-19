@@ -59,6 +59,8 @@ owned_paths = [
 id = "W3-E"
 wave = 3
 owned_paths = [
+  "src/shadow_stack/config.py",
+  "src/shadow_stack/scaffold.py",
   "src/shadow_stack/patch_guard.py",
   "src/shadow_stack/intent.py",
   "src/shadow_stack/extensions/patch_guard_v2.py",

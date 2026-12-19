@@ -68,6 +68,9 @@ def test_named_kills(name: str, count: int) -> None:
 @pytest.mark.parametrize(
     "gate,path",
     [
+        *((gate, "uv.toml") for gate in ("vacuity", "test", "lint", "types", "contracts", "wave")),
+        ("test", ".github/workflows/ci.yml"),
+        ("vacuity", "tests/__tests__/probe.test.ts"),
         ("wave", "src/shadow_stack/wave.py"),
         ("contracts", "src/shadow_stack/extensions/drift_contracts.py"),
         ("vacuity", "src/shadow_stack/vacuity.py"),
@@ -78,8 +81,14 @@ def test_named_kills(name: str, count: int) -> None:
 def test_cache_inputs(tmp_path: Path, gate: str, path: str) -> None:
     spec = load_config(ROOT).gates[gate]
     target = tmp_path / path
-    target.parent.mkdir(parents=True)
-    target.write_bytes((ROOT / path).read_bytes())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if path != "tests/__tests__/probe.test.ts":
+        target.write_bytes((ROOT / path).read_bytes())
     before = compute_gate_input_digest(tmp_path, spec)
-    target.write_bytes(target.read_bytes() + b"\n")
+    with target.open("ab") as stream:
+        stream.write(b"\n")
     assert compute_gate_input_digest(tmp_path, spec).digest != before.digest
+
+
+def test_replay_audits_live_receipts_without_cache() -> None:
+    assert not load_config(ROOT).gates["replay"].allow_cache

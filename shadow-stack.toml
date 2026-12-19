@@ -116,7 +116,7 @@ timeout_seconds = 60
 
 [gates.vacuity]
 commands = [["uv", "run", "--locked", "shadow-stack", "vacuity"]]
-inputs = ["specs/**/*", "tests/check_quint_traces.py", "shadow-stack.toml", ".github/workflows/*.yml", "src/**/*.py", ".github/workflows/*.yaml", "pyproject.toml", "uv.lock"]
+inputs = ["**/*"]
 timeout_seconds = 60
 
 [gates.drift]
@@ -131,25 +131,26 @@ commands = [
   ["uv", "run", "--locked", "ruff", "check", "src", "tests"],
   ["uv", "run", "--locked", "ruff", "format", "--check", "src", "tests"],
 ]
-inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock"]
+inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 120
 
 [gates.types]
 required_tools = ["pyright"]
 commands = [["uv", "run", "--locked", "pyright"]]
-inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock"]
+inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 120
 
 [gates.test]
 required_tools = ["pytest"]
 commands = [["uv", "run", "--locked", "pytest"]]
-inputs = ["src/**/*", "tests/**/*", "specs/**/*", "waves.toml", "verify/contracts.lock", "shadow-stack.toml", "pyproject.toml", "uv.lock", "examples/**/*"]
+inputs = ["src/**/*", "tests/**/*", "specs/**/*", "waves.toml", "verify/contracts.lock", "shadow-stack.toml", "pyproject.toml", "uv.lock", "examples/**/*", ".github/workflows/**", "uv.toml"]
 depends_on = ["hygiene", "vacuity", "drift"]
 timeout_seconds = 300
 
 [gates.replay]
 commands = [["uv", "run", "--locked", "shadow-stack", "replay"]]
-inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/replay_doom_loop_adapter.py", "tests/replay_step_cache_adapter.py", "tests/replay_review_fsm_adapter.py", "tests/replay_lane_lease_adapter.py", "tests/replay_support.py", "tests/check_receipt_logs.py", "shadow-stack.toml"]
+inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/replay_doom_loop_adapter.py", "tests/replay_step_cache_adapter.py", "tests/replay_review_fsm_adapter.py", "tests/replay_lane_lease_adapter.py", "tests/replay_support.py", "tests/check_receipt_logs.py", "shadow-stack.toml", "src/shadow_stack/schemas/*.json", "pyproject.toml", "uv.lock", "uv.toml"]
+allow_cache = false
 depends_on = ["test"]
 timeout_seconds = 120
 
@@ -183,10 +184,10 @@ declared_actions = ["init", "step", "acquire", "heartbeat", "go_silent", "proces
 
 [gates.contracts]
 commands = [["uv", "run", "--locked", "shadow-stack", "contracts", "check"]]
-inputs = ["specs/**/*.qnt", "verify/contracts.lock", "shadow-stack.toml", "src/**/*.py", "pyproject.toml", "uv.lock"]
+inputs = ["specs/**/*.qnt", "verify/contracts.lock", "shadow-stack.toml", "src/**/*.py", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 60
 
 [gates.wave]
 commands = [["uv", "run", "--locked", "shadow-stack", "wave", "validate"]]
-inputs = ["waves.toml", "src/**/*.py", "shadow-stack.toml", "pyproject.toml", "uv.lock"]
+inputs = ["waves.toml", "src/**/*.py", "shadow-stack.toml", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 60

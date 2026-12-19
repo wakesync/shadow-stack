@@ -101,7 +101,7 @@ The ideas that hold it together:
 - **Fail closed.** An unknown gate target is a configuration error (exit `1`), not `INFRA_FAIL`. An empty target list, a duplicate result, a missing executable, a timeout, or a command that edits the source tree is an `INFRA_FAIL`, never a pass. Verdicts are typed: `PASSED`, `FAILED`, or `INFRA_FAIL`.
 - **Receipts beat self-reports.** Every run writes `.runs/gates/receipt-<timestamp>-<scope>-<id>.json` and an atomically replaced `latest.json`. The receipt lists the expected targets, each gate's commands, exit codes, output, and the watched-tree digest before and after. `gate --verify-receipt` requires a full clean pass and rejects failed runs. The `verify_integrity` API checks tamper evidence without certifying a pass.
 - **Honest caching.** A gate is cached only if it declares `inputs`, passed, and left the tree clean. The cache key is a SHA-256 over the gate name, commands, environment, toolchain, and the content of every input file. `FAILED` and `INFRA_FAIL` results are never cached.
-- **A check you have never seen fail proves nothing.** With `strict_kills = true`, each `REPLAY_MUTANT=<name>` must fail on an invariant listed for it in `expected_kills`. `REPLAY_MUTANT=1` is legacy unattributed mode. Test output that ran zero tests is treated as a failure.
+- **A check you have never seen fail proves nothing.** With `strict_kills = true`, each `REPLAY_MUTANT=<name>` must fail on an invariant listed for it in `expected_kills`. `REPLAY_MUTANT=1` selects unattributed mode for legacy adapters only. Test output that ran zero tests is treated as a failure.
 
 ## Commands
 
@@ -274,13 +274,15 @@ Start with `uv sync --locked`. The repository pins uv in `uv.toml` so setup-uv a
 
 ### Check behavior and contracts
 
-In `[[replay.adapters]]`, set `strict_kills = true`, name each mutant in `expected_kills` (for example `{ ignore-identical-diff = "identicalDiffInv" }`) and list transitions in `declared_actions`. `shadow-stack replay` checks baseline success and action witnesses, then runs named mutants individually. On an observed mismatch, exit nonzero and emit one JSON line like:
+In `[[replay.adapters]]`, set `strict_kills = true`, name each mutant in `expected_kills` (for example `expected_kills = { ignore-identical-diff = "inv" }`) and list transitions in `declared_actions`. `shadow-stack replay` checks baseline success and action witnesses, then runs named mutants individually. On an observed mismatch, exit nonzero and emit one JSON line like:
 
 ```json
-{"ss_verdict":1,"phase":"verdict","mutant":"ignore-identical-diff","killed_by":"identicalDiffInv","trace":"specs/traces/gate_lifecycle.itf.json","step":3,"timed_out":false}
+{"ss_verdict":1,"phase":"verdict","mutant":"ignore-identical-diff","killed_by":"inv","trace":"specs/traces/gate_lifecycle.itf.json","step":3,"timed_out":false}
 ```
 
 Emit `phase: "setup"` with a null killer for unknown mutants. Crashes, setup failures and unrelated mismatches do not prove a strict kill.
+
+This repo disables caching in `[gates.replay]` (`allow_cache = false`) because `gate-receipts` audits live `.runs/gates/receipt-*.json` logs.
 
 Use `shadow-stack drift --pr-range BASE..HEAD` to check anchors across a PR. `shadow-stack drift remap SPEC --base main` suggests squash replacements without editing files. `[contracts]` selects `languages`, `globs` and `lock_file`. Run `shadow-stack contracts check` against the committed statements. After intentional spec changes, run `shadow-stack contracts lock`, inspect the statement diff and commit it with the spec. Singular `contract` remains supported.
 
