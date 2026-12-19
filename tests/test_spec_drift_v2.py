@@ -5,7 +5,7 @@ import pytest
 
 from shadow_stack.cli import main
 from shadow_stack.config import SpecDriftConfig
-from shadow_stack.spec_drift import compute_covered_digest, run_spec_drift_check
+from shadow_stack.spec_drift import compute_covered_digest, parse_spec_header, run_spec_drift_check
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -364,3 +364,13 @@ def test_invalid_header_all_modes(
         assert (
             "duplicate drift header" if duplicate else "invalid covered_files pattern"
         ) in out.out + out.err
+
+
+def test_header_ignores_prefixed_keys() -> None:
+    text = (
+        "// uncovered_files: none\n// covered_files: a.py\n// old_last_checked_sha: abcdef0\n// old_last_checked_digest: "
+        + "a" * 64
+    )
+    header = parse_spec_header(text, reject_duplicates=True)
+    assert header and header.covered_patterns == ("a.py",)
+    assert header.last_checked_sha is None and header.last_checked_digest is None

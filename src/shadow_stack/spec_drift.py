@@ -28,12 +28,12 @@ from pathlib import Path
 from shadow_stack.cache import DEFAULT_SKIP_DIRS, expand_input_globs
 from shadow_stack.config import ConfigError, ShadowStackConfig, SpecDriftConfig, validate_git_ref
 
-COVERED_RE = re.compile(r"covered_files\s*:\s*(.+)")
-SHA_RE = re.compile(r"last_checked_sha\s*:\s*([0-9a-fA-F]{64}|[0-9a-fA-F]{7,40})\s*$")
+COVERED_RE = re.compile(r"\bcovered_files\s*:\s*(.+)")
+SHA_RE = re.compile(r"\blast_checked_sha\s*:\s*([0-9a-fA-F]{64}|[0-9a-fA-F]{7,40})\s*$")
 FULL_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
-DIGEST_RE = re.compile(r"last_checked_digest\s*:\s*([0-9a-fA-F]{64})\s*$")
-_SHA_KEY_RE = re.compile(r"last_checked_sha\s*:")
-_DIGEST_KEY_RE = re.compile(r"last_checked_digest\s*:")
+DIGEST_RE = re.compile(r"\blast_checked_digest\s*:\s*([0-9a-fA-F]{64})\s*$")
+_SHA_KEY_RE = re.compile(r"\blast_checked_sha\s*:")
+_DIGEST_KEY_RE = re.compile(r"\blast_checked_digest\s*:")
 _REGULAR_FILE_MODES = frozenset({b"100644", b"100755"})
 
 
@@ -72,7 +72,7 @@ def parse_spec_header(text: str, *, reject_duplicates: bool = False) -> SpecHead
         if block_end and block_end in line:
             line = line.rstrip().removesuffix(block_end)
             block_end = None
-        for key in re.findall(r"(covered_files|last_checked_sha|last_checked_digest)\s*:", line):
+        for key in re.findall(r"\b(covered_files|last_checked_sha|last_checked_digest)\s*:", line):
             if reject_duplicates and key in seen:
                 raise ValueError(f"duplicate drift header key: {key}")
             seen.add(key)

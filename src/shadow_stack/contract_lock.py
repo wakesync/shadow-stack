@@ -972,10 +972,14 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
     def is_attr_start(idx: int) -> bool:
         return toks[idx].text == "@" and _at(toks, idx + 1) == "["
 
-    def declaration_stop(idx: int) -> bool:
+    def is_field_access(idx: int) -> bool:
+        if idx <= 0:
+            return False
         prev, cur = toks[idx - 1], toks[idx]
-        field = prev.text == "." and prev.offset + len(prev.text) == cur.offset
-        return (not field and cur.text in _LEAN_STOPS) or is_attr_start(idx)
+        return prev.text in {".", "|>."} and prev.offset + len(prev.text) == cur.offset
+
+    def declaration_stop(idx: int) -> bool:
+        return (not is_field_access(idx) and toks[idx].text in _LEAN_STOPS) or is_attr_start(idx)
 
     def equation_arm(idx: int) -> bool:
         k = idx + 1
@@ -984,7 +988,19 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
             if tok.kind != "literal" and tok.text in _OPEN_SET:
                 k = pairs[k] + 1
                 continue
-            if tok.text in {"|", ":=", "where"} or declaration_stop(k):
+            if is_field_access(k):
+                k += 1
+                continue
+            if tok.text in {
+                "|",
+                ":=",
+                "where",
+                "fun",
+                "λ",
+                "match",
+                "let",
+                "have",
+            } or declaration_stop(k):
                 return False
             if tok.text == "=>":
                 return True
@@ -1002,6 +1018,10 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
         w = tok.text
         if tok.kind != "literal" and w in _OPEN_SET:
             i = pairs[i] + 1
+            continue
+
+        if is_field_access(i):
+            i += 1
             continue
 
         if w == "namespace":
@@ -1063,6 +1083,9 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
                 if cur.kind != "literal" and cur.text in _OPEN_SET:
                     j = pairs[j] + 1
                     continue
+                if is_field_access(j):
+                    j += 1
+                    continue
                 cw = cur.text
                 if cw in {"let", "have"}:
                     pending_let += 1
@@ -1076,7 +1099,7 @@ def _extract_lean(source: str) -> Iterator[tuple[str, str, str]]:
                     break
                 # Delimited expressions were skipped above. Only bare match/fun
                 # expressions own subsequent bars at statement depth.
-                if cw == "match" or (cw == "fun" and _at(toks, j + 1) == "|"):
+                if cw == "match" or (cw in {"fun", "λ"} and _at(toks, j + 1) == "|"):
                     expression_arms = True
                 if (
                     cw == "where" or (cw == "|" and not expression_arms and equation_arm(j))
@@ -1247,6 +1270,8 @@ def _extract_verus(source: str) -> Iterator[tuple[str, str, str]]:
         k = idx
         while k < limit:
             w = toks[k].text
+            if w in {"struct", "enum", "trait", "mod"} or (w == "fn" and _at(toks, k + 1) != "("):
+                break
             if w == "{" and toks[k - 1].text not in {"<", ",", "=", "const"}:
                 break
             if toks[k].kind != "literal" and w in _OPEN_SET:

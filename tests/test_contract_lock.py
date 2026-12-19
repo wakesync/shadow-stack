@@ -570,17 +570,73 @@ def test_trait_header(tmp_path: Path, old: str, new: str) -> None:
     _check_edit(tmp_path, "verus", src, src.replace(old, new))
 
 
-def test_unclosed_impl_before_comparison() -> None:
+@pytest.mark.parametrize("header", ["Foo<T { }", "Foo<T, { }", "Foo<{ }", "Foo<N = { }", "Foo<T"])
+def test_unclosed_impl_before_comparison(header: str) -> None:
     with pytest.raises(ValueError, match="unclosed generic angle group"):
         contract_lock.extract_statements(
-            "impl Foo<T { }\nproof fn bar(x: u8) ensures x > 0 {}", "verus"
+            "impl " + header + "\nproof fn bar(x: u8) ensures x > 0 {}", "verus"
         )
 
 
 @pytest.mark.parametrize(
-    "header", ["Foo<{ 1 }>", "Foo<T, { N + 1 }>", "Foo<[(); { N + 1 }]>", "Foo::<{ 1 }>"]
+    "header",
+    [
+        "Foo<{ 1 } + 1>",
+        "Box<fn(u32) -> u32>",
+        "Option<impl Trait>",
+        "Foo<{ 1 }>",
+        "Foo<T, { N + 1 }>",
+        "Foo<[(); { N + 1 }]>",
+        "Foo::<{ 1 }>",
+    ],
 )
-def test_const_generic_impl(header: str) -> None:
+def test_generic_impl(header: str) -> None:
     assert contract_lock.extract_statements(
         "impl " + header + " { proof fn f() ensures true {} }", "verus"
     )[0][0].endswith("::f")
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "theorem t : |x| = Finset.sum s fun i => f i := by simp",
+        "theorem t : |x| ≤ g λ i => f i := by simp",
+        "theorem t : |x| ≤ |y| ∧ P fun i => i := h",
+        "theorem f : |x| = fun y => y := rfl",
+        "theorem t (x : Int) : |x| ≥ 0 → ∀ f, f = fun y => y := by sorry",
+        "theorem t (x : Int) : |x| ≥ 0 → P <| fun y => y := by sorry",
+        "theorem t : P λ | 0 => 1 := h",
+    ],
+)
+def test_lean_lambda_body_locked(src: str) -> None:
+    statement = contract_lock.extract_statements(src, "lean")[0][2]
+    assert statement.replace(" ", "") == src.split(":=")[0].replace(" ", "")
+    changed = src.replace("=>", "=> g")
+    assert statement != contract_lock.extract_statements(changed, "lean")[0][2]
+
+
+@pytest.mark.parametrize("pattern", ["0", ".where"])
+def test_lean_abs_before_equation(pattern: str) -> None:
+    src = f"theorem t (x : Int) : |x| ≥ 0\n| {pattern} => 0"
+    assert (
+        contract_lock.extract_statements(src, "lean")[0][2] == "theorem t ( x : Int ) : | x | ≥ 0"
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["x |>.end", "x |>.class", "x |>.open", "s.where", "s.let", "s.have", "s.match", "s.fun"],
+)
+def test_lean_keyword_field(field: str) -> None:
+    for value in (1, 999):
+        signature = f"theorem t : {field} = {value}"
+        statement = contract_lock.extract_statements(signature + " := by sorry", "lean")[0][2]
+        assert statement.replace(" ", "") == signature.replace(" ", "")
+
+
+@pytest.mark.parametrize(
+    ("prop", "body"), [("s.end = 1", "s.end"), ("True", "s.theorem"), ("True", "x |>.end")]
+)
+def test_lean_proof_field_preserves_scope(prop: str, body: str) -> None:
+    src = f"namespace NS\ntheorem a : {prop} := by exact {body}\ntheorem b : True := by trivial\nend NS"
+    assert [s[0] for s in contract_lock.extract_statements(src, "lean")] == ["NS.a", "NS.b"]
