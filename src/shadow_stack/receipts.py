@@ -1,0 +1,184 @@
+"""Bound run receipts, atomic publication and UTC waiver records."""
+
+import json
+import math
+import os
+import re
+import subprocess
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, cast
+
+from shadow_stack.cache import digest
+from shadow_stack.config import ConfigError, ShadowStackConfig, canonical_json
+
+Record = dict[str, Any]
+SCHEMA: Record = json.loads(
+    Path(__file__).with_name("schemas").joinpath("receipt-v2.json").read_text()
+)
+
+
+def validate(value: Any, rule: Record = SCHEMA) -> None:
+    """Validate the closed subset of JSON Schema used by our bundled schema."""
+    if "$ref" in rule:
+        rule = SCHEMA["$defs"][rule["$ref"].split("/")[-1]]
+    types = {
+        "array": (list,),
+        "object": (dict,),
+        "integer": (int,),
+        "number": (int, float),
+        "boolean": (bool,),
+        "string": (str,),
+    }
+    if (
+        type(value) not in types[rule["type"]]
+        or value not in rule.get("enum", [value])
+        or value != rule.get("const", value)
+    ):
+        raise ValueError("schema: invalid value")
+    if "minimum" in rule and (not math.isfinite(value) or value < rule["minimum"]):
+        raise ValueError("schema: invalid count or duration")
+    if "pattern" in rule and not re.fullmatch(rule["pattern"], value):
+        raise ValueError("schema: invalid digest")
+    if rule["type"] == "array":
+        for item in cast(list[Any], value):
+            validate(item, rule["items"])
+    if rule["type"] == "object":
+        if set(rule.get("required", [])) - set(value):
+            raise ValueError("schema: missing fields")
+        for key, item in cast(Record, value).items():
+            child = rule.get("properties", {}).get(key, rule["additionalProperties"])
+            if not child:
+                raise ValueError(f"schema: unexpected {key}")
+            validate(item, child)
+
+
+def subject(cfg: ShadowStackConfig) -> Record:
+    def git(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args], cwd=cfg.root, capture_output=True, text=True, timeout=10, check=True
+        )
+        return result.stdout.strip()
+
+    try:
+        head = git("rev-parse", "HEAD")
+        tree = git("rev-parse", "HEAD^{tree}")
+        dirty = bool(git("status", "--porcelain"))
+        base = git("rev-list", "--parents", "-n", "1", "HEAD").split()
+        return dict(
+            repo=cfg.project_name,
+            base_sha=base[1] if len(base) > 1 else head,
+            head_sha=head,
+            tree_sha=tree,
+            dirty=dirty,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return dict(repo=cfg.project_name, base_sha="", head_sha="", tree_sha="", dirty=True)
+
+
+def publish(path: Path, data: Record, *, immutable: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            stream.write((canonical_json(data) + "\n").encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+            if immutable:
+                # link is atomic and cannot replace an existing run, even under races.
+                os.link(tmp, path)
+                tmp.unlink()
+                tmp.symlink_to(path.name)
+                os.replace(tmp, path.parent / "latest.json")
+            else:
+                os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def waiver_path(root: Path, name: str) -> Path:
+    path = root / ".runs" / "waivers" / f"{name}.json"
+    if not re.fullmatch(r"[\w.-]+", name) or path.resolve() != path.absolute():
+        raise ConfigError("unsafe waiver path")
+    return path
+
+
+def expired(record: Record) -> bool:
+    validate(record, SCHEMA["$defs"]["waiver"])
+    stamp = datetime.fromisoformat(record["expires"])
+    if stamp.utcoffset() != timedelta() or not record["reason"].strip():
+        raise ConfigError("waiver needs a reason and UTC timestamp")
+    return stamp <= datetime.now(UTC)
+
+
+def read_waiver(root: Path, name: str) -> Record | None:
+    path = waiver_path(root, name)
+    if not path.exists():
+        return None
+    record: Record = json.loads(path.read_text())
+    expired(record)
+    if record["gate"] != name:
+        raise ConfigError("waiver gate mismatch")
+    return record
+
+
+def write_receipt(path: Path, data: Record) -> None:
+    data["receipt_digest"] = digest(data)
+    validate(data)
+    publish(path, data, immutable=True)
+
+
+def verify_receipt(
+    receipt_path: Path | str | Record,
+    require_full: bool = True,
+    *,
+    require_clean: bool = True,
+    required_targets: list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    try:
+        raw: Any = (
+            json.loads(Path(receipt_path).read_text())
+            if isinstance(receipt_path, (Path, str))
+            else receipt_path
+        )
+        if not isinstance(raw, dict):
+            return False, ["invalid receipt"]
+        data = cast(Record, raw)
+        if data.get("schema_version", 1) == 1:
+            return False, ["unbound"]
+        validate(data)
+        errors: list[str] = []
+        if (
+            digest({k: v for k, v in data.items() if k != "receipt_digest"})
+            != data["receipt_digest"]
+        ):
+            errors.append("receipt digest mismatch")
+        if require_clean and data["subject"]["dirty"]:
+            errors.append("dirty subject")
+        if require_full and (data["targeted"] or data["requested_targets"]):
+            errors.append("targeted run")
+        names = [g["gate"] for g in data["gates"]]
+        if not names or names != data["expected_targets"] or len(set(names)) != len(names):
+            errors.append("invalid gate manifest")
+        missing = [n for n in required_targets or [] if n not in names]
+        if missing:
+            errors.append(f"Receipt missing required targets: {missing}")
+        if any(expired(w) for w in data["waivers"]):
+            errors.append("expired waiver")
+        if data["waivers"] or not data["ok"] or data["verdict"] != "PASSED":
+            errors.append("not a passing run")
+        for gate in data["gates"]:
+            if (
+                gate["status"] != "PASSED"
+                or gate["verdict"] != "PASSED"
+                or not gate["ok"]
+                or not gate["tree_clean"]
+                or gate["exit"]
+                or not gate["commands"]
+                or any(c["returncode"] or c["timed_out"] for c in gate["commands"])
+            ):
+                errors.append("nonpassing gate: " + gate["gate"])
+        return not errors, errors
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+        return False, [str(exc)]

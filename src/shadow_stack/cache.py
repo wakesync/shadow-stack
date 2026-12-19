@@ -52,13 +52,19 @@ def expand_input_globs(
     """Expand workspace-relative globs into sorted POSIX file paths."""
     matched: set[str] = set()
     for pattern in patterns:
+        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+            raise ValueError(f"Unsafe input glob: {pattern}")
         direct = root / pattern
+        if not direct.resolve().is_relative_to(root.resolve()):
+            raise ValueError(f"Unsafe input glob: {pattern}")
         if direct.is_file() and not direct.is_symlink():
             rel = direct.relative_to(root).as_posix()
             if not any(part in skip_dirs for part in direct.relative_to(root).parts):
                 matched.add(rel)
             continue
         for candidate in root.glob(pattern):
+            if not candidate.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"Unsafe input path: {candidate}")
             if candidate.is_symlink() or not candidate.is_file():
                 continue
             rel_parts = candidate.relative_to(root).parts
@@ -109,6 +115,51 @@ def compute_gate_input_digest(
         declared=True,
         files=files,
     )
+
+
+def digest(value: Any) -> str:
+    return sha256_hex(canonical_json(value))
+
+
+def fingerprint(
+    root: Path,
+    spec: GateSpec,
+    env: dict[str, str],
+    versions: dict[str, str],
+    deps: dict[str, str],
+    policy: str,
+) -> tuple[ReadSetDigest, dict[str, str]]:
+    import platform
+    from dataclasses import replace
+
+    read = compute_gate_input_digest(root, replace(spec, env={}))
+    locks = expand_input_globs(
+        root,
+        (
+            "uv.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "Cargo.lock",
+            "poetry.lock",
+            "verify/contracts.lock",
+            "yarn.lock",
+            "go.sum",
+        ),
+    )
+    components = {
+        "inputs": read.digest,
+        "tool_version": digest(
+            [versions, platform.system(), platform.machine(), platform.python_version()]
+        ),
+        "env": digest([spec.env_allow, spec.env, env]),
+        "exclusive_resources": digest(spec.exclusive_resources),
+        "lockfile": digest(
+            {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in locks}
+        ),
+        "dep_output": digest(list(deps.items())),
+        "policy": policy,
+    }
+    return replace(read, digest=digest(components)), components
 
 
 class StepCache:
@@ -179,6 +230,8 @@ class StepCache:
             return None
         if parsed_dict.get("tree_clean") is not True:
             return None
+        if parsed_dict.get("waivers") or parsed_dict.get("status", "PASSED") != "PASSED":
+            return None
         return parsed_dict
 
     def put(
@@ -198,6 +251,8 @@ class StepCache:
                 f"Refusing to cache non-passing verdict for gate '{gate_name}': "
                 f"{receipt.get('verdict')}"
             )
+        if receipt.get("waivers") or receipt.get("status", "PASSED") != "PASSED":
+            raise ValueError("Cannot cache waiver")
         if receipt.get("tree_clean") is not True:
             raise ValueError(f"Refusing to cache dirty-tree execution for gate '{gate_name}'")
 
@@ -222,6 +277,19 @@ class StepCache:
                 """,
                 (run_id, gate_name, input_digest, payload, now),
             )
+
+    def reasons(self, name: str, components: dict[str, str]) -> list[str]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT receipt_json FROM cache_ledger WHERE gate_name=? ORDER BY seq DESC LIMIT 1",
+                (name,),
+            ).fetchone()
+        if not row:
+            return ["cache_missing"]
+        previous = json.loads(row[0]).get("fingerprint", {})
+        return [
+            key + "_changed" for key, value in components.items() if previous.get(key) != value
+        ] or ["cache_missing"]
 
     def ledger_count(self) -> int:
         """Return total immutable ledger entries recorded."""
