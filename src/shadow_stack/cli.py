@@ -212,6 +212,17 @@ def _cmd_vacuity(args: argparse.Namespace) -> int:
 def _cmd_drift(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     cfg = _load_config(root, Path(args.config) if args.config else None)
+    remap = args.drift_cmd == "remap"
+    if sum((remap, args.print_digests, args.pr_range is not None)) > 1:
+        print("drift remap, --print-digests and --pr-range are mutually exclusive", file=sys.stderr)
+        return 1
+    if remap or args.pr_range is not None:
+        hook = registry.get_hook("drift.remap" if remap else "drift.pr_range")
+        if hook is None:
+            mode = "remap" if remap else "--pr-range"
+            print(f"drift {mode} is not available (extension not registered)", file=sys.stderr)
+            return 1
+        return int(hook(cfg, args))
     if args.print_digests:
         for spec_rel in expand_input_globs(cfg.root, cfg.spec_drift.spec_globs):
             text = (cfg.root / spec_rel).read_text(encoding="utf-8", errors="replace")
@@ -416,6 +427,15 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         property_packs=sorted(registry.get_property_packs()),
     )
 
+    if args.explain_cache:
+        hook = registry.get_hook("plan.explain_cache")
+        if hook is None:
+            print(
+                "plan --explain-cache is not available (extension not registered)", file=sys.stderr
+            )
+            return 1
+        return int(hook(cfg, args, plan))
+
     def encode(value: Any) -> Any:
         if is_dataclass(value) and not isinstance(value, type):
             return {f.name: getattr(value, f.name) for f in fields(value)}
@@ -423,7 +443,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             if not value.is_absolute():
                 return value.as_posix()
             try:
-                return value.relative_to(cfg.root.resolve()).as_posix()
+                return value.resolve().relative_to(cfg.root.resolve()).as_posix()
             except ValueError:
                 return value.as_posix()
         if isinstance(value, Mapping):
@@ -518,6 +538,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print current covered_files SHA-256 digests for all specs",
     )
+    p_drift.add_argument(
+        "--pr-range",
+        default=None,
+        metavar="BASE..HEAD",
+        help="Check spec drift over a git range <base>..<head>",
+    )
+    drift_sub = p_drift.add_subparsers(dest="drift_cmd", required=False)
+    p_remap = drift_sub.add_parser(
+        "remap",
+        help="Suggest base-branch squash commits for an orphaned spec anchor (report-only).",
+    )
+    p_remap.add_argument("spec")
+    p_remap.add_argument("--base", default=None)
     p_drift.set_defaults(func=_cmd_drift)
 
     p_rep = sub.add_parser("replay", help="Run ITF trace replay adapters and log-trace checkers.")
@@ -579,6 +612,9 @@ def build_parser() -> argparse.ArgumentParser:
     plan = sub.add_parser("plan", help="Preview gate execution without running commands.")
     plan.add_argument("--target", default="all")
     plan.add_argument("--json", action="store_true")
+    plan.add_argument(
+        "--explain-cache", action="store_true", help="Explain cache hit/miss reasons for each gate"
+    )
     plan.set_defaults(func=_cmd_plan)
     for name, spec in sorted(registry.get_commands().items()):
         if name in sub.choices:

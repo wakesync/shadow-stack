@@ -44,6 +44,10 @@ def _empty_str_dict() -> dict[str, str]:
     return {}
 
 
+def _empty_str_tuple_dict() -> dict[str, tuple[str, ...]]:
+    return {}
+
+
 def _empty_gate_dict() -> dict[str, GateSpec]:
     return {}
 
@@ -62,6 +66,8 @@ class GateSpec:
     env: dict[str, str] = field(default_factory=_empty_str_dict)
     # Declared tool names/paths for plan and Wave 2 toolchain preflight.
     required_tools: tuple[str, ...] | None = None
+    exclusive_resources: tuple[str, ...] = ()
+    env_allow: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +145,8 @@ class SpecDriftConfig:
         "packages/**/dafny/**/*.dfy",
     )
     strict: bool = True
+    base_ref: str = "origin/main"
+    require_anchor_on_base: bool = False
 
 
 @dataclass(frozen=True)
@@ -174,6 +182,9 @@ class ReplayAdapterConfig:
     mutant_env_value: str = "1"
     require_mutant_fail: bool = True
     timeout_seconds: float = 120.0
+    strict_kills: bool = False
+    expected_kills: dict[str, tuple[str, ...]] = field(default_factory=_empty_str_tuple_dict)
+    declared_actions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -235,6 +246,25 @@ def _as_str_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
     if not all(isinstance(item, str) for item in items):
         raise ConfigError(f"{field_name} must be a list of strings")
     return tuple(cast(list[str], items))
+
+
+def _nonempty_strings(raw: Any, field_name: str) -> tuple[str, ...]:
+    values = _as_str_tuple(raw, field_name)
+    if any(not value.strip() for value in values):
+        raise ConfigError(f"{field_name} requires non-empty strings")
+    return values
+
+
+def _expected_kills(raw: Any, field_name: str) -> dict[str, tuple[str, ...]]:
+    result: dict[str, tuple[str, ...]] = {}
+    for mutant, value in _as_table(raw, field_name).items():
+        actions = _nonempty_strings(
+            [value] if isinstance(value, str) else value, f"{field_name}.{mutant}"
+        )
+        if not mutant.strip() or not actions:
+            raise ConfigError(f"{field_name} requires non-empty mutant ids and actions")
+        result[mutant] = actions
+    return result
 
 
 def _as_commands(raw: Any, field_name: str) -> tuple[tuple[str, ...], ...]:
@@ -413,7 +443,15 @@ def load_config(
     for name, spec in sorted(specs.items()):
         try:
             if name in raw:
-                raw_section = _as_table(raw[name], f"[{name}]")
+                raw_section = raw[name]
+                if spec.is_array:
+                    if not isinstance(raw_section, list) or not all(
+                        isinstance(item, dict) for item in cast(list[Any], raw_section)
+                    ):
+                        raise ConfigError(f"[[{name}]] must be an array of tables")
+                    raw_section = cast(list[dict[str, Any]], raw_section)
+                else:
+                    raw_section = _as_table(raw_section, f"[{name}]")
                 sections[name] = spec.parser(copy.deepcopy(raw_section), resolved_root)
             else:
                 sections[name] = spec.default_factory()
@@ -471,6 +509,12 @@ def load_config(
             raise ConfigError(f"gates.{gate_name}.env must be a string-to-string table")
         gates[gate_name] = GateSpec(
             name=gate_name,
+            exclusive_resources=_nonempty_strings(
+                gate_body.get("exclusive_resources"), f"gates.{gate_name}.exclusive_resources"
+            ),
+            env_allow=_nonempty_strings(gate_body["env_allow"], f"gates.{gate_name}.env_allow")
+            if "env_allow" in gate_body
+            else None,
             commands=commands,
             required_tools=_required_tools(
                 gate_body["required_tools"], f"gates.{gate_name}.required_tools"
@@ -541,7 +585,14 @@ def load_config(
     )
 
     raw_drift = _as_table(raw.get("spec_drift", {}), "[spec_drift]")
+    base_ref = raw_drift.get("base_ref", SpecDriftConfig.base_ref)
+    if not isinstance(base_ref, str) or not base_ref.strip():
+        raise ConfigError("spec_drift.base_ref must be a non-empty string")
     spec_drift = SpecDriftConfig(
+        base_ref=base_ref,
+        require_anchor_on_base=_as_bool(
+            raw_drift.get("require_anchor_on_base"), "spec_drift.require_anchor_on_base", False
+        ),
         spec_globs=_as_str_tuple(
             raw_drift.get("spec_globs", list(SpecDriftConfig.spec_globs)),
             "spec_drift.spec_globs",
@@ -616,6 +667,15 @@ def load_config(
             ReplayAdapterConfig(
                 name=name,
                 trace_glob=trace_glob,
+                strict_kills=_as_bool(
+                    item.get("strict_kills"), f"replay.adapters[{idx}].strict_kills", False
+                ),
+                expected_kills=_expected_kills(
+                    item.get("expected_kills", {}), f"replay.adapters[{idx}].expected_kills"
+                ),
+                declared_actions=_nonempty_strings(
+                    item.get("declared_actions"), f"replay.adapters[{idx}].declared_actions"
+                ),
                 command=tuple(cast(list[str], cmd_parts)),
                 mutant_env_var=str(item.get("mutant_env_var", "REPLAY_MUTANT")),
                 mutant_env_value=str(item.get("mutant_env_value", "1")),
