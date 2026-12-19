@@ -142,6 +142,18 @@ def test_stacked_and_deleted(tmp_path: Path) -> None:
         "drop sequence x",
         "drop domain x",
         "drop owned by x",
+        "DROP TRIGGER trg ON update CASCADE;",
+        "DROP TRIGGER references ON update CASCADE;",
+        "DROP POLICY p ON update CASCADE;",
+        "DROP RULE r ON delete CASCADE;",
+        "CREATE TABLE x (a INT REFERENCES y(id)); DROP TRIGGER trg ON update CASCADE;",
+        "ALTER TABLE t DROP CONSTRAINT c CASCADE, ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES other(id) ON DELETE CASCADE;",
+        "DO /* c /* nested */ */ $$ DROP TABLE t; $$;",
+        "DO -- c\n LANGUAGE plpgsql $$ DROP TABLE t; $$;",
+        "DO U&'DROP TABLE t;';",
+        "DO E'DROP TABLE t;';",
+        "DO $$ BEGIN DO $x$ EXECUTE query_text; $x$; END $$;",
+        "DO 'DROP '\n'TABLE t;';",
         "drop index x",
         "alter materialized view x rename to y",
         "alter sequence x rename to y",
@@ -252,6 +264,10 @@ def test_orphan(tmp_path: Path) -> None:
         "CREATE RULE r AS ON INSERT TO t DO INSTEAD SELECT $x$EXECUTE$x$;",
         "ALTER TABLE t ALTER COLUMN x DROP DEFAULT, ADD CONSTRAINT fk FOREIGN KEY (y) REFERENCES z(id) ON DELETE CASCADE;",
         "ALTER TABLE t DROP CONSTRAINT old_fk, ADD CONSTRAINT new_fk FOREIGN KEY (y) REFERENCES z(id) ON UPDATE CASCADE;",
+        "ALTER TABLE t ALTER COLUMN x DROP DEFAULT, ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES other(id) ON DELETE CASCADE ON UPDATE CASCADE;",
+        "ALTER TABLE t DROP CONSTRAINT old_fk, ADD CONSTRAINT new_fk FOREIGN KEY (a) REFERENCES other(id) ON DELETE CASCADE;",
+        "DO $$ SELECT 1; $$; SELECT 'ok';",
+        "DO $$ BEGIN INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET x = $x$please execute later$x$; END $$;",
         "DO 'BEGIN NULL; END'; SELECT 'ok';",
     ],
 )
@@ -259,3 +275,60 @@ def test_safe_literals_and_actions(sql: str) -> None:
     from shadow_stack.sequence import compatible
 
     assert compatible(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "\ufeffDO $$ BEGIN DROP TABLE users; END $$;",
+        "\ufeffDO 'BEGIN DROP TABLE users; END';",
+        "\\echo migrating\nDO $$BEGIN DROP TABLE t; END$$;",
+        "\\set ON_ERROR_STOP on\nDO $$BEGIN DROP TABLE t; END$$;",
+        "\\if :x\nDO $$BEGIN DELETE FROM t; END$$;\n\\endif",
+        "SELECT 1 \\g\nDO $$BEGIN DROP TABLE t; END$$;",
+    ],
+)
+def test_prefixed_do(tmp_path: Path, sql: str) -> None:
+    from shadow_stack.sequence import compatible
+
+    assert not compatible(sql)
+    repo(tmp_path)
+    git(tmp_path, "checkout", "-b", "feat")
+    commit(tmp_path, "1_new.sql", sql)
+    with pytest.raises(ValueError, match="destructive"):
+        scan(tmp_path, "main", {"pattern": r"(\d+)_.*", "glob": "*.sql"}, compat=True)
+
+
+def deleted_branch(root: Path) -> None:
+    repo(root)
+    commit(root, "1_init.sql", "select 1")
+    git(root, "checkout", "-b", "feat")
+    commit(root, "trace", "intermediate")
+    git(root, "rm", "1_init.sql")
+    git(root, "commit", "-m", "delete")
+
+
+@pytest.mark.parametrize("scope", ["branches", "worktrees", "all"])
+def test_missing_parent(tmp_path: Path, scope: str) -> None:
+    deleted_branch(tmp_path)
+    parent = git(tmp_path, "rev-parse", "HEAD^").strip()
+    (tmp_path / ".git" / "objects" / parent[:2] / parent[2:]).unlink()
+    with pytest.raises(ValueError, match=parent):
+        scan(
+            tmp_path, "main", {"pattern": r"(\d+)_.*", "glob": "*.sql", "scope": scope}, compat=True
+        )
+
+
+@pytest.mark.parametrize("scope", ["branches", "worktrees"])
+def test_shallow_history(tmp_path: Path, scope: str) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    deleted_branch(source)
+    git(tmp_path, "clone", "--depth", "1", "--no-single-branch", source.as_uri(), "clone")
+    with pytest.raises(ValueError, match="shallow history"):
+        scan(
+            tmp_path / "clone",
+            "origin/main",
+            {"pattern": r"(\d+)_.*", "glob": "*.sql", "scope": scope},
+            compat=True,
+        )

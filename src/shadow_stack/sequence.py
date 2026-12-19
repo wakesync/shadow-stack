@@ -25,6 +25,7 @@ SAFE_DROP = re.compile(r"\balter (?:column )?[\w$]+ drop (?:not null|identity|ex
 
 
 def compatible(sql: str, *, nested: int = 0) -> bool:
+    sql = sql.lstrip("\ufeff")
     if nested > 32:
         return False
     in_do = False
@@ -44,7 +45,8 @@ def compatible(sql: str, *, nested: int = 0) -> bool:
         if token.startswith("--"):
             if re.match(r"-- shadow-stack: allow-destructive[ \t]+\S", token):
                 reviewed = True
-        elif token == "/*":
+            continue
+        if token == "/*":
             depth = 1
             while depth and i < len(sql):
                 if sql.startswith("/*", i):
@@ -57,7 +59,20 @@ def compatible(sql: str, *, nested: int = 0) -> bool:
                     i += 1
             if depth:
                 return False
-        elif token[-1] in ("'", '"'):
+            continue
+        # Look at the next significant token after DO, even across nested comments.
+        if (
+            tokens
+            and tokens[-1].lower() == "do"
+            and (
+                token.endswith("'")
+                or (token.startswith("$") and len(token) > 1)
+                or token.lower() == "language"
+                or sql.startswith(("U&'", "u&'"), match.start())
+            )
+        ):
+            in_do = True
+        if token[-1] in ("'", '"'):
             quote = token[-1]
             start = i
             while i < len(sql):
@@ -93,16 +108,17 @@ def compatible(sql: str, *, nested: int = 0) -> bool:
             if token == ";":
                 in_do = False
                 do_seen_body = False
-            elif token.lower() == "do" and (
-                not tokens
-                or tokens[-1] == ";"
-                or (nested and tokens[-1].lower() in {"begin", "then", "else", "loop"})
-            ):
-                in_do = True
             elif nested and token.lower() == "execute":
                 unsafe_body = True
             tokens.append(token)
-    clean = SAFE_DROP.sub("SAFE", FK_ACTION.sub("FK", " ".join(tokens)))
+    statements = " ".join(tokens).split(";")
+    for index, statement in enumerate(statements):
+        if re.match(r"\s*drop (?:trigger|policy|rule)\b", statement, re.I):
+            continue
+        if ref := re.search(r"\breferences\b", statement, re.I):
+            # Replace every action after REFERENCES, including paired DELETE/UPDATE.
+            statements[index] = statement[: ref.end()] + FK_ACTION.sub("FK", statement[ref.end() :])
+    clean = SAFE_DROP.sub("SAFE", ";".join(statements))
     return (reviewed and not nested) or not (
         unsafe_body or DDL.search(clean) or ALTER.search(clean)
     )
@@ -154,7 +170,7 @@ def scan(
         nonlocal highest
         check_sql = not renumber and (compat or rule.get("check_expand_contract"))
         if check_sql:
-            # The git wrapper loses exit status; only 1 means unrelated histories.
+            # The git wrapper loses exit status; a clean 1 requires complete history.
             ancestor_entries = {}
             if not unborn:
                 result = subprocess.run(
@@ -165,10 +181,14 @@ def scan(
                 if result.returncode == 0:
                     ancestor = result.stdout.decode().strip()
                     ancestor_entries = original if ancestor == base else tree(ancestor)
-                elif result.returncode != 1:
+                elif result.returncode != 1 or result.stderr:
                     raise ValueError(
                         result.stderr.decode(errors="replace") or "git merge-base failed"
                     )
+                elif (
+                    git(directory or root, "rev-parse", "--is-shallow-repository").strip() == "true"
+                ):
+                    raise ValueError("shallow history: cannot verify deletions")
             deleted = [
                 name
                 for name in ancestor_entries
