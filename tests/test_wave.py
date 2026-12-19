@@ -50,6 +50,7 @@ def test_extension(tmp_path: Path) -> None:
 shared_allow=["lock"]
 [[slice]]
 id="a"
+state="done"
 owned_paths=["src/a/**","lock"]
 head="feature"
 [[slice]]
@@ -120,6 +121,7 @@ def test_dependency_state_and_config(tmp_path: Path) -> None:
     config.write_text('[wave]\nmanifest="plan.toml"\n')
     args = ["--root", str(tmp_path), "--config", str(config), "wave", "check", "b", "--head"]
     for state in (
+        None,
         "running",
         "queued",
         "paused",
@@ -130,10 +132,11 @@ def test_dependency_state_and_config(tmp_path: Path) -> None:
         "done",
         "merged",
     ):
+        declaration = f'state="{state}"' if state else ""
         ref = "deleted" if state == "merged" else "main"
         (tmp_path / "plan.toml").write_text(f'''base="main"
 [slices.a]
-state="{state}"
+{declaration}
 head="{ref}"
 owned_paths=["owned"]
 [slices.b]

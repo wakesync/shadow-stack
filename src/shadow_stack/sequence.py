@@ -9,9 +9,12 @@ from shadow_stack.patch_guard import path_matches_any
 from shadow_stack.wave import git, resolve
 
 TOKEN = re.compile(r"--[^\r\n]*|/\*|[Ee]?'|\"|\$(?:[^\W\d]\w*)?\$|[\w][\w$]*|\s+|.")
-DDL = re.compile(r"\b(?:drop (?:table|column|schema|view|materialized view|type)|truncate)\b", re.I)
+DDL = re.compile(
+    r"\b(?:drop (?:foreign table|extension|sequence|domain|owned|index|table|column|schema|view|materialized view|type)|drop\b[^;]*\bcascade|delete from|truncate)\b",
+    re.I,
+)
 ALTER = re.compile(
-    r"\balter (?:foreign table|table|view|index)\b[^;]*?\b(?:set schema|drop (?!constraint\b|default\b)\w+|alter (?:column )?[\w$]+ (?:set data )?type|rename (?:(?:column )?[\w$]+ )?to)\b",
+    r"\balter (?:foreign table|table|materialized view|sequence|view|index)\b[^;]*?\b(?:set schema|drop (?!constraint\b|default\b)\w+|alter (?:column )?[\w$]+ (?:set data )?type|rename (?:(?:column )?[\w$]+ )?to)\b",
     re.I,
 )
 
@@ -19,7 +22,10 @@ ALTER = re.compile(
 SAFE_DROP = re.compile(r"\balter (?:column )?[\w$]+ drop (?:not null|identity|expression)\b", re.I)
 
 
-def compatible(sql: str, *, nested: bool = False) -> bool:
+def compatible(sql: str, *, nested: int = 0) -> bool:
+    if nested > 32:
+        return False
+    in_do = False
     reviewed = False
     unsafe_body = False
     tokens: list[str] = []
@@ -65,11 +71,17 @@ def compatible(sql: str, *, nested: bool = False) -> bool:
             end = sql.find(token, i)
             if end < 0:
                 return False
-            if tokens and tokens[-1].lower() == "do" and not compatible(sql[i:end], nested=True):
+            if in_do and not compatible(sql[i:end], nested=nested + 1):
                 unsafe_body = True
             i = end + len(token)
             tokens.append("LITERAL")
         else:
+            if token == ";":
+                in_do = False
+            elif token.lower() == "do":
+                in_do = True
+            elif nested and token.lower() == "execute":
+                unsafe_body = True
             tokens.append(token)
     clean = SAFE_DROP.sub("SAFE", " ".join(tokens))
     return (reviewed and not nested) or not (
@@ -117,9 +129,31 @@ def scan(
         nonlocal highest
         check_sql = not renumber and (compat or rule.get("check_expand_contract"))
         if check_sql:
-            for name in original:
-                if name not in entries or (directory and not (directory / name).exists()):
-                    raise ValueError(f"deleted migration: {label}:{name}")
+            if directory:
+                ancestor = git(directory, "merge-base", base, "HEAD").strip()
+                deleted = [
+                    name
+                    for name in tree(ancestor)
+                    if name not in entries or not (directory / name).exists()
+                ]
+            else:
+                deleted = list(
+                    files(
+                        git(
+                            root,
+                            "diff",
+                            "-z",
+                            "--name-only",
+                            "--diff-filter=D",
+                            "--end-of-options",
+                            f"{base}...{label}",
+                            "--",
+                            ":(glob)" + rule["glob"],
+                        )
+                    )
+                )
+            if deleted:
+                raise ValueError(f"deleted migration: {label}:{deleted[0]}")
         for name, m in entries.items():
             if directory and not (directory / name).exists():
                 continue

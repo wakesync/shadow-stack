@@ -242,8 +242,10 @@ def run(
             state = rows[dep].get("state")
             if state == "merged":
                 continue
-            if state not in (None, "done"):
-                raise ValueError(f"unmerged dependency {dep} (state={state})")
+            if state != "done":
+                raise ValueError(
+                    f"unmerged dependency {dep} (expected done or merged, state={state})"
+                )
             dependency = resolve(root, rows[dep]["head"]) if rows[dep].get("head") else None
             if not dependency or git(root, "merge-base", dependency, base).strip() != dependency:
                 raise ValueError(f"unmerged dependency {dep}")

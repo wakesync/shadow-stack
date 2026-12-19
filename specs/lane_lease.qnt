@@ -60,6 +60,7 @@ module lane_lease {
   val inv_no_steal_on_head_mismatch = (event == "steal_attempt" and before.expected_head != before.head).implies(not(accepted) and lease == before)
   val inv_recovery = (event == "recover" and accepted).implies(not(before.holder_alive) and changed and lease.expected_head == lease.head)
   val inv_refresh = (event == "heartbeat").implies(lease.expected_head == lease.head)
+  // True by construction here; replay catches the stale-generation-write mutant in code.
   val inv_no_stale_generation_write = not(stale_accepted)
   val inv = inv_no_stale_generation_write and inv_recovery and inv_refresh and inv_single_writer and inv_no_takeover_on_silence and inv_no_steal_on_head_mismatch
 }

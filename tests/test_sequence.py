@@ -127,6 +127,19 @@ def test_stacked_and_deleted(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "sql",
     [
+        "drop foreign table x",
+        "drop extension x",
+        "drop function f() cascade",
+        "drop sequence x",
+        "drop domain x",
+        "drop owned by x",
+        "drop index x",
+        "alter materialized view x rename to y",
+        "alter sequence x rename to y",
+        "delete from x",
+        "truncate x",
+        "do language plpgsql $$ begin drop table x; end $$;",
+        "do $$ begin execute query_text; end $$;",
         "drop schema s cascade",
         "drop view v",
         "drop materialized view v",
@@ -156,3 +169,27 @@ def test_expand(clause: str) -> None:
     from shadow_stack.sequence import compatible
 
     assert compatible("alter table t " + clause)
+
+
+def test_behind_base(tmp_path: Path) -> None:
+    repo(tmp_path)
+    rule = {"pattern": r"(\d+)_.*", "glob": "*.sql", "check_expand_contract": True}
+    commit(tmp_path, "1_a.sql", "select 1")
+    git(tmp_path, "branch", "old")
+    commit(tmp_path, "2_b.sql", "select 2")
+    scan(tmp_path, "main", rule)
+    git(tmp_path, "checkout", "old")
+    scan(tmp_path, "main", dict(rule, scope="worktrees"))
+    (tmp_path / "1_a.sql").unlink()
+    with pytest.raises(ValueError, match="deleted migration"):
+        scan(tmp_path, "main", dict(rule, scope="worktrees"))
+
+
+def test_do_limits() -> None:
+    from shadow_stack.sequence import compatible
+
+    tags = [f"$tag{i}$" for i in range(2000)]
+    sql = "".join(f"do {tag} " for tag in tags) + "select 1; " + "; ".join(reversed(tags))
+    assert not compatible(sql)
+    assert not compatible("do $$ -- shadow-stack: allow-destructive reviewed\n execute x; $$")
+    assert compatible("do $$ begin null; end $$; select $$execute x$$")
