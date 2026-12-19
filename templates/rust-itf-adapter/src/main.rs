@@ -9,6 +9,7 @@ struct Counter {
 impl Step for Counter {
     fn apply(&mut self, state: &State) -> Result<(), String> {
         let v = state.get("count").ok_or("missing count")?;
+        // Accept plain JSON integers as well as ITF #bigint values.
         self.expected = v
             .as_i64()
             .or_else(|| bigint(v)?.parse().ok())

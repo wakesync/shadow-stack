@@ -124,12 +124,13 @@ def test_adapter(tmp_path: Path):
 def test_incomplete_evidence():
     kani = (F / "kani.txt").read_text()
     receipt = (F / "dst.json").read_text()
-    assert rust.validate("dst", receipt * 2) == 2
+    assert rust.validate("dst", receipt + receipt.replace("42", "43")) == 2
     for tool, text in [
         ("kani", kani.replace("SUCCESSFUL", "UNDETERMINED", 1)),
         ("kani", kani.replace("Checking harness b...", "")),
         ("dst", receipt.replace("42", "1e999")),
         ("dst", receipt + "{"),
+        ("dst", receipt * 2),
         ("dst", "[]"),
         ("dst", receipt.replace('"seed"', '"failed_invariants":["balance"],"seed"')),
         ("test", "running 1 test\nrunning 1 test\n" + (F / "test.txt").read_text().splitlines()[1]),
@@ -154,3 +155,87 @@ def test_symlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     (root / "target").symlink_to(tmp_path)
     with pytest.raises(ValueError):
         rust.check(root, rust.Policy(), "test", "logs")
+
+
+@pytest.mark.parametrize(
+    "tool,patterns",
+    [
+        (
+            "verus",
+            [
+                "#[verifier(external)]",
+                "external_fn_specification",
+                "external_trait_specification",
+                "external_type_specification",
+                "assume_specification[x]",
+                "assume_termination",
+                "exec_allows_no_decreases_clause",
+                "assume::<>(false)",
+                "admit::<>()",
+                "use vstd::prelude::assume as ok; ok(false)",
+                "let g = assume;",
+            ],
+        ),
+        (
+            "kani",
+            [
+                "use kani::assume; assume(false)",
+                "use kani as k; k::assume(false)",
+                "kani::assume(1 == 2)",
+                "kani::assume(!true)",
+                "kani::assume({false})",
+                "kani::assume(false && true)",
+                "kani::assume::<>(false)",
+                "#[kani::stub(a,b)]",
+                "#[kani::stub_verified(a,b)]",
+                "#[kani::should_panic]",
+            ],
+        ),
+    ],
+)
+def test_constructs(tool: str, patterns: list[str]):
+    for code in [*patterns, '#[path="outside"]', 'include!("x")', 'include_str!("x")']:
+        with pytest.raises(ValueError):
+            rust.scan(tool, code)
+
+
+def test_bounds():
+    for bound in ["0x0", "0_u32", "0b0", "0o0", "0_0", "{ 0 }", "1 - 1"]:
+        with pytest.raises(ValueError):
+            rust.scan("kani", f"#[kani::unwind({bound})]")
+    rust.scan("kani", "#[kani::unwind(0x10_u32)] fn proof(){ kani::assume(x > 0); }")
+
+
+def test_bad_evidence():
+    for path in F.glob("kani-*.txt"):
+        with pytest.raises(ValueError):
+            rust.validate("kani", path.read_text())
+    for line in ["0 of 3 failed (3 unreachable)", "0 of 1 cover properties satisfied", "FAILURE"]:
+        with pytest.raises(ValueError):
+            rust.validate("kani", line + "\n" + (F / "kani.txt").read_text())
+    text = (F / "test.txt").read_text()
+    for bad in [
+        text.replace("0 filtered", "1 filtered"),
+        text.replace("running 2", "running 5"),
+        text.split("\n", 1)[1],
+        text + "running 2 tests\n",
+    ]:
+        with pytest.raises(ValueError):
+            rust.validate("test", bad)
+
+
+@pytest.mark.parametrize("folder", ["target", ".git", ".venv"])
+def test_nested(tmp_path: Path, folder: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    (tmp_path / "Cargo.toml").touch()
+    src = tmp_path / "src" / folder
+    src.mkdir(parents=True)
+    (src.parent / "lib.rs").write_text("mod target;")
+    for tool, code in [("kani", "kani::assume(false)"), ("verus", "admit()")]:
+        (src / "mod.rs").write_text(code)
+        with pytest.raises(ValueError, match="forbidden"):
+            rust.check(tmp_path, rust.Policy(), tool, "logs")
+    (tmp_path / "target").symlink_to("target")
+    with pytest.raises(ValueError):
+        rust.local(tmp_path, "target")
+    rust.parse({}, Path("."))

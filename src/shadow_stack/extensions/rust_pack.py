@@ -22,6 +22,10 @@ def run(args: argparse.Namespace, root: Path) -> int:
         counts = rust.check(root, cfg.sections["rust"], args.tool, args.output_dir)
     except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as e:
         sys.stderr.write(f"Rust gate failed: {e}\n")
+        if isinstance(e, subprocess.TimeoutExpired):
+            return 124
+        if isinstance(e, rust.MissingTool):
+            return 127
         return 1
     sys.stdout.write(json.dumps({"tool": args.tool, "counts": counts}) + "\n")
     return 0

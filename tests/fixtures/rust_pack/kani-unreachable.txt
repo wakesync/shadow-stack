@@ -1,0 +1,7 @@
+Checking harness a...
+Check 1: UNREACHABLE
+0 of 3 failed (3 unreachable)
+VERIFICATION:- SUCCESSFUL
+Checking harness b...
+VERIFICATION:- SUCCESSFUL
+Complete - 2 successfully verified harnesses, 0 failures, 2 total.
