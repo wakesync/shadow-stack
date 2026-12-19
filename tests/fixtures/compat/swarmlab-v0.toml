@@ -1,0 +1,11 @@
+[project]
+name = "swarmlab"
+watched_paths = ["src", "scripts", "tests"]
+
+[gates.hygiene]
+commands = [["shadow-stack", "hygiene"]]
+
+[gates.test]
+commands = [["python", "-m", "pytest"]]
+depends_on = ["hygiene"]
+inputs = ["src/**/*.py", "tests/**/*.py"]

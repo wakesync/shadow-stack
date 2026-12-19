@@ -1,6 +1,25 @@
+schema_version = 2
+strict = true
+
+[toolchain]
+uv = "0.10.10"
+quint = "0.33.1"
+ruff = "0.17.6"
+pyright = "1.1.414"
+pytest = "8.4.2"
+
+[contracts]
+lock_file = "verify/contracts.lock"
+languages = ["quint"]
+globs = ["specs/**/*.qnt"]
+
+[review]
+require_attestation = true
+require_files_cover = ["specs/**", "src/shadow_stack/**", "verify/contracts.lock", "shadow-stack.toml", "tests/replay_*.py", ".github/workflows/**", "pyproject.toml", "uv.lock", "uv.toml", "waves.toml"]
+
 [project]
 name = "shadow-stack"
-watched_paths = ["src", "tests", "specs", "playbooks", "shadow-stack.toml", "pyproject.toml"]
+watched_paths = ["src", "tests", "specs", "playbooks", "shadow-stack.toml", "uv.toml", "waves.toml", "verify/contracts.lock", "pyproject.toml", "uv.lock", ".github", "examples"]
 forbidden_artifacts = ["__pycache__", ".pytest_cache", ".ruff_cache"]
 receipts_dir = ".runs/gates"
 cache_dir = ".flows"
@@ -48,7 +67,9 @@ name = "gate-lifecycle-itf"
 trace_glob = "specs/traces/gate_lifecycle.itf.json"
 command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_gate_adapter.py"]
 mutant_env_var = "REPLAY_MUTANT"
-mutant_env_value = "1"
+strict_kills = true
+declared_actions = ["init", "recordPass", "recordFailNewDiff", "recordFailSameDiff"]
+expected_kills = { ignore-identical-diff = "inv" }
 require_mutant_fail = true
 timeout_seconds = 60
 
@@ -57,7 +78,9 @@ name = "doom-loop-itf"
 trace_glob = "specs/traces/doom_loop.itf.json"
 command = ["uv", "run", "--locked", "python3", "-B", "tests/replay_gate_adapter.py", "--doom-loop"]
 mutant_env_var = "REPLAY_MUTANT"
-mutant_env_value = "1"
+strict_kills = true
+declared_actions = ["init", "step"]
+expected_kills = { retry-budget-off-by-one = "retryCapInv", identical-diff-off-by-one = "identicalDiffInv", stagnation-breaker-disabled = "stagnationInv", run-level-fallback-signature-dropped = "signatureCoverage", run-level-failing-marker-dropped = "ledgerInv", run-level-signature-ignores-error = "signatureIdentity", run-level-marker-ignores-verdict = "signatureCoverage", reviewer-rotation-disabled = "reviewerInv", reviewer-may-be-author = "reviewerInv", signature-keeps-line-numbers = "signatureIdentity", diff-hash-keeps-index-lines = "identicalDiffInv", malformed-receipt-accepted = "decisionInv" }
 require_mutant_fail = true
 timeout_seconds = 60
 
@@ -83,7 +106,7 @@ allow_empty_logs = true
 
 [gates.hygiene]
 commands = [["uv", "run", "--locked", "shadow-stack", "hygiene"]]
-inputs = ["src/**/*", "tests/**/*", "specs/**/*", "playbooks/**/*", "shadow-stack.toml", "pyproject.toml", "*.md"]
+inputs = ["**/*"]
 timeout_seconds = 60
 
 [gates.patch_guard]
@@ -93,7 +116,7 @@ timeout_seconds = 60
 
 [gates.vacuity]
 commands = [["uv", "run", "--locked", "shadow-stack", "vacuity"]]
-inputs = ["specs/**/*", "tests/check_quint_traces.py", "shadow-stack.toml", ".github/workflows/*.yml"]
+inputs = ["**/*"]
 timeout_seconds = 60
 
 [gates.drift]
@@ -103,31 +126,36 @@ allow_cache = false
 timeout_seconds = 60
 
 [gates.lint]
+required_tools = ["ruff"]
 commands = [
   ["uv", "run", "--locked", "ruff", "check", "src", "tests"],
   ["uv", "run", "--locked", "ruff", "format", "--check", "src", "tests"],
 ]
-inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock"]
+inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 120
 
 [gates.types]
+required_tools = ["pyright"]
 commands = [["uv", "run", "--locked", "pyright"]]
-inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock"]
+inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 120
 
 [gates.test]
+required_tools = ["pytest"]
 commands = [["uv", "run", "--locked", "pytest"]]
-inputs = ["src/**/*.py", "tests/**/*.py", "specs/**/*", "pyproject.toml", "uv.lock"]
+inputs = ["src/**/*", "tests/**/*", "specs/**/*", "waves.toml", "verify/contracts.lock", "shadow-stack.toml", "pyproject.toml", "uv.lock", "examples/**/*", ".github/workflows/**/*", "uv.toml"]
 depends_on = ["hygiene", "vacuity", "drift"]
-timeout_seconds = 180
+timeout_seconds = 300
 
 [gates.replay]
 commands = [["uv", "run", "--locked", "shadow-stack", "replay"]]
-inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/replay_doom_loop_adapter.py", "tests/replay_step_cache_adapter.py", "tests/replay_review_fsm_adapter.py", "tests/replay_lane_lease_adapter.py", "tests/replay_support.py", "tests/check_receipt_logs.py", "shadow-stack.toml"]
+inputs = ["src/**/*.py", "specs/**/*", "tests/replay_gate_adapter.py", "tests/replay_doom_loop_adapter.py", "tests/replay_step_cache_adapter.py", "tests/replay_review_fsm_adapter.py", "tests/replay_lane_lease_adapter.py", "tests/replay_support.py", "tests/check_receipt_logs.py", "shadow-stack.toml", "src/shadow_stack/schemas/*.json", "pyproject.toml", "uv.lock", "uv.toml"]
+allow_cache = false
 depends_on = ["test"]
 timeout_seconds = 120
 
 [gates.quint]
+required_tools = ["quint"]
 required = true
 allow_cache = false
 commands = [["uv", "run", "--locked", "python", "-B", "tests/check_quint_traces.py"]]
@@ -153,3 +181,13 @@ require_mutant_fail = true
 strict_kills = true
 expected_kills = { allow-double-acquire = "inv_single_writer", allow-steal-on-silence = "inv_no_takeover_on_silence", allow-steal-on-head-mismatch = "inv_no_steal_on_head_mismatch", stale-generation-write = "inv_no_stale_generation_write" }
 declared_actions = ["init", "step", "acquire", "heartbeat", "go_silent", "process_exit", "head_advance", "steal_attempt", "recover", "release", "stale_write"]
+
+[gates.contracts]
+commands = [["uv", "run", "--locked", "shadow-stack", "contracts", "check"]]
+inputs = ["specs/**/*.qnt", "verify/contracts.lock", "shadow-stack.toml", "src/**/*.py", "pyproject.toml", "uv.lock", "uv.toml"]
+timeout_seconds = 60
+
+[gates.wave]
+commands = [["uv", "run", "--locked", "shadow-stack", "wave", "validate"]]
+inputs = ["waves.toml", "src/**/*.py", "shadow-stack.toml", "pyproject.toml", "uv.lock", "uv.toml"]
+timeout_seconds = 60

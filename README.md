@@ -16,6 +16,7 @@ It is a single Python package with zero runtime dependencies. It drives whatever
 - [Quickstart](#quickstart)
 - [Architecture](#architecture)
 - [Commands](#commands)
+- [Wave 2: strict repository policy](#wave-2-strict-repository-policy)
 - [Configuration](#configuration)
 - [Formal verification workflow](#formal-verification-workflow)
 - [Using Shadow Stack with coding agents](#using-shadow-stack-with-coding-agents)
@@ -68,7 +69,7 @@ Add `.runs/`, `.flows/`, and `.build/` to your `.gitignore`. They hold receipts,
 3. **Public hygiene gate (`shadow-stack hygiene`)**: Blocks secrets, private key headers, local home paths, em dashes, and configurable denylist patterns without printing secret values.
 4. **Anti-vacuity gate (`shadow-stack vacuity`)**: Flags `quint run` without `--invariant`, trivial invariants (`val inv = true`), Dafny bypasses (`{:verify false}`, `{:axiom}`, `assume false`), zero-test suites, and skipped-everything suites.
 5. **Spec-to-code drift detector (`shadow-stack drift`)**: Every formal spec declares `covered_files` and `last_checked_sha` (or `last_checked_digest`). When covered implementation files change, the gate flags the stale spec.
-6. **Model-to-code ITF trace replay + mutant gate (`shadow-stack replay`)**: Replays Quint ITF traces through per-language adapters and enforces `REPLAY_MUTANT=1` failure ("a check you have never seen fail proves nothing"), plus real production log-trace invariant checking.
+6. **Model-to-code ITF trace replay + mutant gate (`shadow-stack replay`)**: Replays Quint ITF traces through per-language adapters and requires mutant failures ("a check you have never seen fail proves nothing"), plus real production log-trace invariant checking.
 7. **Anti-doom-loop circuit breaker (`shadow-stack loop`)**: Enforces retry budgets per normalized failure signature, detects identical diffs submitted twice, escalates on stagnant failing target sets, rotates reviewer model families, and fails closed on missing receipts.
 8. **Patch guard (`shadow-stack patch-guard`)**: Inspects the git working tree (optionally against `--base <ref>`) or a unified diff (`--diff-file`) and rejects path traversal, absolute paths, writes into `.git/`, symlinks escaping the repository root, binary content outside `allow_binary_globs`, and edits to configurable `frozen_paths` (recorded traces, test vectors, CI workflows) unless explicitly allowed with `--allow-frozen`. Unparseable diffs fail closed.
 9. **pstack-style playbooks (`playbooks/`)**: Short, mode-routed engineering playbooks plus a living `PRIMITIVES-CATALOG.md` that grows as new anti-slop primitives are proven.
@@ -98,17 +99,26 @@ Imports only flow downward. Each Layer 1 module is a pure checker or state machi
 The ideas that hold it together:
 
 - **Fail closed.** An unknown gate target is a configuration error (exit `1`), not `INFRA_FAIL`. An empty target list, a duplicate result, a missing executable, a timeout, or a command that edits the source tree is an `INFRA_FAIL`, never a pass. Verdicts are typed: `PASSED`, `FAILED`, or `INFRA_FAIL`.
-- **Receipts beat self-reports.** Every run writes `.runs/gates/receipt-<timestamp>-<scope>-<id>.json` and an atomically replaced `latest.json`. The receipt lists the expected targets, each gate's commands, exit codes, output, and the watched-tree digest before and after. `gate --verify-receipt` checks receipt structure and digest consistency. Even a failed run verifies with exit `0` if its receipt is internally consistent. CI must also require the gate command itself to succeed.
+- **Receipts beat self-reports.** Every run writes `.runs/gates/receipt-<timestamp>-<scope>-<id>.json` and an atomically replaced `latest.json`. The receipt lists the expected targets, each gate's commands, exit codes, output, and the watched-tree digest before and after. `gate --verify-receipt` requires a full clean pass and rejects failed runs. The `verify_integrity` API checks tamper evidence without certifying a pass.
 - **Honest caching.** A gate is cached only if it declares `inputs`, passed, and left the tree clean. The cache key is a SHA-256 over the gate name, commands, environment, toolchain, and the content of every input file. `FAILED` and `INFRA_FAIL` results are never cached.
-- **A check you have never seen fail proves nothing.** Replay adapters must fail when `REPLAY_MUTANT=1` is set, and test output that ran zero tests is treated as a failure.
+- **A check you have never seen fail proves nothing.** With `strict_kills = true`, each `REPLAY_MUTANT=<name>` must fail on an invariant listed for it in `expected_kills`. `REPLAY_MUTANT=1` selects unattributed mode for legacy adapters only. Test output that ran zero tests is treated as a failure.
 
 ## Commands
 
 Global options go before the command: `--root <dir>` (default `.`), `--config <path>` (default `<root>/shadow-stack.toml`), and `--version`.
 
+Run `uv run --locked shadow-stack ...` so the pinned virtual environment tools (`ruff`, `pyright`, `pytest`) come first on `PATH` for `required_tools`.
+
 | Command | Purpose | Exit code |
 | --- | --- | --- |
 | `init` | Scaffold `shadow-stack.toml` and `playbooks/` | `0` |
+| `plan` | Show the gate execution order | `0` on success |
+| `contract` / `contracts` | Lock or check contract statements | `0` on success |
+| `lane` | Manage worktree leases | `0` on success |
+| `review` | Manage review state | `0` on success |
+| `sequence` | Check or renumber migrations | `0` on success |
+| `waive` | Manage gate waivers | `0` on success |
+| `wave` | Validate slice ownership and integration | `0` on success |
 | `doctor` | Check config, watched tree, and tools | `0` healthy, `1` otherwise |
 | `gate` | Run gates, or verify a receipt | `0` passed, `1` otherwise |
 | `hygiene` | Scan for secrets and public-release hazards | `0` clean, `1` findings |
@@ -251,13 +261,45 @@ In `[vacuity]`, `dafny_allowed_abstract_modules = ["Contracts.API"]` exempts onl
 
 Set `dafny_audit = true` to also run `dafny audit` on each matched file using the CLI on `PATH`. A missing CLI, a nonzero exit or a 30-second timeout fails the gate. This optional exit-status check does not interpret audit reports or replace proof verification.
 
+## Wave 2: strict repository policy
+
+Start with `uv sync --locked`. The repository pins uv in `uv.toml` so setup-uv and local runs use the same version. Install Quint 0.33.1 separately. The working example is [shadow-stack.toml](shadow-stack.toml). Put `schema_version = 2` and `strict = true` before any table to reject unknown configuration keys. Older configs without a version retain legacy defaults.
+
+### Plan and verify a run
+
+- `shadow-stack plan --json` prints the gate graph and execution order without running gates. Add `--explain-cache` to inspect input and context fingerprints. Cache identity includes tool versions, environment and lockfiles, not just source files.
+- `[toolchain]` maps executable names to exact versions. Preflight checks command executables and `required_tools` before cache lookup. Declare tools invoked through wrappers there too, for example `required_tools = ["quint"]`.
+- A gate's custom `env_allow` **replaces** `DEFAULT_ENV_ALLOW`. For `patch_guard`, explicitly include `PATH`, `SHADOW_STACK_PATCH_GUARD_BASE`, `SHADOW_STACK_FROZEN_APPROVAL`, `CI`, `GITHUB_ACTIONS` and `GITHUB_BASE_SHA`.
+- Run `shadow-stack gate all --no-cache` then `shadow-stack gate --verify-receipt .runs/gates/latest.json`. Preserve the immutable receipt-v2 run file, not just the latest pointer. Check the subject, expected targets, verdict and waivers before accepting evidence. Integrity alone is not a pass.
+
+### Check behavior and contracts
+
+In `[[replay.adapters]]`, set `strict_kills = true`, name each mutant in `expected_kills` (for example `expected_kills = { ignore-identical-diff = "inv" }`) and list transitions in `declared_actions`. `shadow-stack replay` checks baseline success and action witnesses, then runs named mutants individually. On an observed mismatch, exit nonzero and emit one JSON line like:
+
+```json
+{"ss_verdict":1,"phase":"verdict","mutant":"ignore-identical-diff","killed_by":"inv","trace":"specs/traces/gate_lifecycle.itf.json","step":3,"timed_out":false}
+```
+
+Emit `phase: "setup"` with a null killer for unknown mutants. Crashes, setup failures and unrelated mismatches do not prove a strict kill.
+
+This repo disables caching in `[gates.replay]` (`allow_cache = false`) because `gate-receipts` audits live `.runs/gates/receipt-*.json` logs.
+
+Use `shadow-stack drift --pr-range BASE..HEAD` to check anchors across a PR. `shadow-stack drift remap SPEC --base main` suggests squash replacements without editing files. `[contracts]` selects `languages`, `globs` and `lock_file`. Run `shadow-stack contracts check` against the committed statements. After intentional spec changes, run `shadow-stack contracts lock`, inspect the statement diff and commit it with the spec. Singular `contract` remains supported.
+
+### Coordinate ownership and review
+
+`shadow-stack wave validate` checks the dependency graph and disjoint ownership in `waves.toml`. Use `wave check` for a slice and `wave merge-tree` to test integration. Inspect `lane status --json`, then `lane acquire ID --expected-head SHA --pid PID` for the persistent owner. Use `lane heartbeat` and `lane release` with its generation. Silence alone does not authorize takeover. For configured migration sequences, run `sequence check --check-compat` and inspect `sequence renumber --to next` before adding `--apply`.
+
+`[review]` requires attestation and can customize `families` and `require_files_cover`; `[review_loop]` sets circuit limits. Start `shadow-stack review init ID --kind product --head SHA --base BASE`. Run `review record --id ID --builder --receipt FILE` for the builder, then record each independent reviewer without `--builder`. The `attest` function runs inside review recording and verification, not as a standalone CLI. It checks runtime identity and commit evidence rather than trusting a requested model name. Consult `review status` and `review check-spawn` before another round, `review park` when blocked and `review verify` before merge.
+
+
 ## Dogfooding
 
 Shadow Stack runs its own gates on itself from commit 1:
 
 ```bash
 npm install --global @informalsystems/quint@0.33.1
-uv sync
+uv sync --locked
 uv run shadow-stack doctor
 uv run shadow-stack gate all
 ```
@@ -372,7 +414,7 @@ quint run --invariant=inv --mbt --out-itf=specs/traces/ledger.itf.json specs/led
 
 Write a small adapter in your own language that reads the ITF file, performs each step against the real implementation, and exits non-zero on the first divergence. Register it under `[[replay.adapters]]`.
 
-**4. Prove the adapter can fail.** When `REPLAY_MUTANT=1` is set, the adapter must break the implementation in a known way and exit non-zero. `shadow-stack replay` runs both modes and fails the adapter if the mutant survives.
+**4. Prove the adapter can fail.** In legacy mode, when `REPLAY_MUTANT=1` is set, the adapter must break the implementation in a known way and exit non-zero. `shadow-stack replay` runs both modes and fails the adapter if the mutant survives.
 
 **5. Keep the anchor current.** After editing a covered file, `shadow-stack drift` fails. Re-run the model checker, regenerate traces if behaviour changed, then update the header:
 
@@ -398,7 +440,7 @@ case $? in
 esac
 ```
 
-Before review, require both the gate command and `shadow-stack gate --verify-receipt .runs/gates/latest.json` to succeed. Verification checks receipt structure and digest consistency, not whether the gates passed. Configure at least two distinct families for cross-family review, then run `shadow-stack loop next-reviewer --author-family <family>`. With only the author's family configured, the command returns that family.
+Before review, require both the gate command and `shadow-stack gate --verify-receipt .runs/gates/latest.json` to succeed. By default, verification requires a full clean pass, not just digest consistency. Configure at least two distinct families for cross-family review, then run `shadow-stack loop next-reviewer --author-family <family>`. With only the author's family configured, the command returns that family.
 
 [`AGENTS.md`](AGENTS.md) is a short router that tells an agent which playbook to load for the task at hand. `shadow-stack init` copies the playbooks into your repository:
 
@@ -424,7 +466,7 @@ uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json
 
 The CLI suppresses bytecode writes automatically. Use `doctor --fix` for existing cache artifacts.
 
-The gates are `patch_guard`, `quint`, `hygiene`, `vacuity`, `drift`, `lint` (ruff), `types` (pyright strict), `test` (pytest), and `replay`. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full workflow.
+The gates are `contracts`, `wave`, `patch_guard`, `quint`, `hygiene`, `vacuity`, `drift`, `lint` (ruff), `types` (pyright strict), `test` (pytest), and `replay`. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full workflow.
 
 ## Security
 

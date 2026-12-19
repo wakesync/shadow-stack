@@ -1,0 +1,560 @@
+{
+  "contracts": [
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "1ba0dded4707b6dc94a48833e1580d7a594458af52771a9d56b23f5e7aae5ceb",
+      "statement": "pure val ALL_FAMILIES = Set ( \"anthropic\" , \"openai\" , \"google\" )",
+      "symbol": "doom_loop.ALL_FAMILIES"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "4c94feec9edc5d39b070083e9df6e8ee915a1baf5c5aaedfcc5069e38f26f2cf",
+      "statement": "pure val ALL_SIGS = tuples ( GATES , ERRORS ) . union ( tuples ( RUN_MARKERS , RUN_ERRORS ) )",
+      "symbol": "doom_loop.ALL_SIGS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "297756671d248bb79d3bb9cfac52c8851094536b7ce0603c364fcbb626185304",
+      "statement": "pure val DIFF_IDS = Set ( \"d1\" , \"d2\" , \"d3\" , \"d4\" )",
+      "symbol": "doom_loop.DIFF_IDS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "09c5e76cafe0ade1115e655edeab5389ea17d5a13d20aeca1964aa1af9538da5",
+      "statement": "pure val ERRORS = Set ( \"e1\" , \"e2\" , \"e3\" )",
+      "symbol": "doom_loop.ERRORS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "d03307cf5963501b21dd1b3f87d2704ee09e01c0c5b95d25737b340e50e1484f",
+      "statement": "pure val ESCALATIONS = Set ( \"ESCALATE_RETRY_BUDGET\" , \"ESCALATE_IDENTICAL_DIFF\" , \"ESCALATE_STAGNANT_FAILURE\" , \"ESCALATE_MISSING_RECEIPT\" )",
+      "symbol": "doom_loop.ESCALATIONS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "cab24d42973a73a422949e0093f8cb2c5588d1cd55ff6468f327c0c127e8b3f6",
+      "statement": "pure val FAMILY_CONFIGS = Set ( [ \"anthropic\" , \"openai\" , \"google\" ] , [ \"anthropic\" , \"openai\" ] , [ \"anthropic\" ] )",
+      "symbol": "doom_loop.FAMILY_CONFIGS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "db77cd75b8e8ca9e9bc94bf1c264c58171988f733599b59b03e9a9b27f014eab",
+      "statement": "pure val GATES = Set ( \"lint\" , \"test\" )",
+      "symbol": "doom_loop.GATES"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "476df5b46bbc3a0015806fc75c720beb35aafd51be6cf5aad05f7697673e6964",
+      "statement": "pure val MAX_IDENTICAL_DIFF = 2",
+      "symbol": "doom_loop.MAX_IDENTICAL_DIFF"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "abc4289d17d8d197b34ac89aedc7c866e2042d3769ccd3f8e0eb31af78a2cfcc",
+      "statement": "pure val MAX_RETRIES = 2",
+      "symbol": "doom_loop.MAX_RETRIES"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "427a6fa7ca3eb28de1096842bd414647ecf57f3046c03a101c5b8df69f3e08b1",
+      "statement": "pure val MAX_STAGNANT = 3",
+      "symbol": "doom_loop.MAX_STAGNANT"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "2cc7fb9a6a1b5780efbbd1c1e75d7c47d36c83c191529f44b26e83397d3ead50",
+      "statement": "pure val MISSING_KINDS = Set ( \"absent\" , \"not-json\" , \"not-object\" , \"no-targets\" )",
+      "symbol": "doom_loop.MISSING_KINDS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "30a778e74917ae942cb5be31ad52f2e62edc9e3f14dd914e13e803e493633940",
+      "statement": "pure val NO_DIFF = \"\"",
+      "symbol": "doom_loop.NO_DIFF"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "6a1eb76f04641a0fd18b631e9818452bbaadacc97aacea65b886d89c7352c037",
+      "statement": "pure val NO_ERR = \"\"",
+      "symbol": "doom_loop.NO_ERR"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "831da8514d196d8ec981a1db2a35426b56a185519d7b509a066ca81755ef69dd",
+      "statement": "pure val NO_FAMILY = \"\"",
+      "symbol": "doom_loop.NO_FAMILY"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "fdd962bb3021cc60ba3a966334937c6448fa3b1a97b49867d1859e6815cb43b8",
+      "statement": "pure val RUN_ERRORS = Set ( \"e1\" , NO_ERR )",
+      "symbol": "doom_loop.RUN_ERRORS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "1c1c56dc7b950eff09c45eb77bd16b70a8c1030557869915f51debb3cbd68d06",
+      "statement": "pure val RUN_MARKERS = Set ( \"__run__:INFRA_FAIL\" , \"__run__:FAILED\" , \"__run__:PASSED_NOT_OK\" )",
+      "symbol": "doom_loop.RUN_MARKERS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "6c01c2653485191f5f74818db1e8c523d2070c0f029eae19e64cce6f9c4c7f4a",
+      "statement": "val decisionInv = and { lastKind == \"pass\" iff lastDecision == \"COMPLETE\" , lastKind == \"missing\" iff lastDecision == \"ESCALATE_MISSING_RECEIPT\" , lastKind == \"fail\" implies ( lastDecision == \"CONTINUE\" or ESCALATIONS . contains ( lastDecision ) ) , lastKind == \"init\" iff lastDecision == \"NONE\" , }",
+      "symbol": "doom_loop.decisionInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "4498158c72b18030c114495b7c48e73679ea60abe168b4d1120dddef0b056f1b",
+      "statement": "val identicalDiffInv = DIFF_IDS . forall ( d => continuesPerDiff . get ( d ) < MAX_IDENTICAL_DIFF )",
+      "symbol": "doom_loop.identicalDiffInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "d64a6305b5758086e2305ea734f1b826d2c1147c2a5aa0a5a0710cf8b3c1bd77",
+      "statement": "val inv = and { retryCapInv , identicalDiffInv , stagnationInv , decisionInv , ledgerInv , reviewerInv , noFreeContinueInv , }",
+      "symbol": "doom_loop.inv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "361b469a153acfa7b01f0936c8cc12fd303527f63df5c51eb8714fe9182d060c",
+      "statement": "val ledgerInv = and { attempts . length ( ) == recorded , DIFF_IDS . forall ( d => diffCounts . get ( d ) == attempts . select ( a => a . diff == d ) . length ( ) ) , ALL_SIGS . forall ( s => sigCounts . get ( s ) == attempts . select ( a => not ( a . passed ) and a . failing . contains ( s . _1 ) and a . err == s . _2 ) . length ( ) ) , }",
+      "symbol": "doom_loop.ledgerInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "66f8d65e6c73391cdf0871c4ecd614b101ec8bf51d47120c99ee4ff1ce236ecd",
+      "statement": "val noFreeContinueInv = and { lastKind == \"fail\" implies lastGates . size ( ) > 0 , totalContinues <= ALL_SIGS . fold ( 0 , ( acc , s ) => acc + continuesPerSig . get ( s ) ) , totalContinues <= MAX_RETRIES * ALL_SIGS . size ( ) , }",
+      "symbol": "doom_loop.noFreeContinueInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "aeee9bd311ea92de958a2137cfb791f27cc52a203d8f49423a151e3ee9e3922d",
+      "statement": "val retryCapInv = ALL_SIGS . forall ( s => continuesPerSig . get ( s ) <= MAX_RETRIES )",
+      "symbol": "doom_loop.retryCapInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "475a63e7d05651748690c398b9e7021a060e9db2db5b495871344626190dfa6b",
+      "statement": "val reviewerInv = lastKind != \"init\" implies { val pool = reviewerPool ( families , lastAuthor ) val poolSet = pool . indices ( ) . map ( i => pool [ i ] ) val familySet = families . indices ( ) . map ( i => families [ i ] ) and { ( familySet . exclude ( Set ( lastAuthor ) ) . size ( ) == 0 ) == ( lastRecommended == NO_FAMILY ) , poolSet . size ( ) > 0 implies poolSet . contains ( lastRecommended ) , familySet . exclude ( Set ( lastAuthor ) ) . size ( ) > 0 implies lastRecommended != lastAuthor , poolSet . exclude ( Set ( lastEffReviewer ) ) . size ( ) > 0 implies lastRecommended != lastEffReviewer , } }",
+      "symbol": "doom_loop.reviewerInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/doom_loop.qnt",
+      "sha256": "6c1064c0df3f66c8e5a62450e1f9242685a353f31385bc771bf2a6693d200f0e",
+      "statement": "val stagnationInv = and { lastDecision == \"CONTINUE\" implies stagnantRun < MAX_STAGNANT , ( lastKind == \"fail\" and stagnantRun >= MAX_STAGNANT ) implies ESCALATIONS . contains ( lastDecision ) , }",
+      "symbol": "doom_loop.stagnationInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/gate_lifecycle.qnt",
+      "sha256": "5f954f7ecda3cef7035e9883e1b822f128323cdbe971e8f3cbbc88ea0d657cf9",
+      "statement": "val MAX_RETRIES = 2",
+      "symbol": "gate_lifecycle.MAX_RETRIES"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/gate_lifecycle.qnt",
+      "sha256": "d512f0abbed51e0f89c415b9929cc94ed4ef09641b95c2ee449fccfcff1a46d7",
+      "statement": "val MAX_SAME_DIFF = 2",
+      "symbol": "gate_lifecycle.MAX_SAME_DIFF"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/gate_lifecycle.qnt",
+      "sha256": "c17b5d8bc38c06f3b64f4b6d046376cc4b6fc89885bf708092246ef8f178a1d5",
+      "statement": "val inv = all { cachedPassedOnly , sameSigCount > MAX_RETRIES implies escalated , sameDiffCount >= MAX_SAME_DIFF implies escalated , }",
+      "symbol": "gate_lifecycle.inv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "ef41ec3abb67e06c72f0fa31593aeba4e313595b76685d3a1fc1daa4594c5b5c",
+      "statement": "val changed = not ( vacant ) and before . holder != lease . holder",
+      "symbol": "lane_lease.changed"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "9988de156a80482e23f27f58ce58eed3824003f44e4afe74896420fc5087d0bc",
+      "statement": "pure val empty = { holder : \"\" , generation : 0 , holder_alive : false , silent : false , head : 0 , expected_head : 0 , state : \"done\" }",
+      "symbol": "lane_lease.empty"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "2f44d2bf4de2aac2fd58ebcee318e178e2ef74b4f1d78cd0790726be20b2755f",
+      "statement": "val inv = inv_no_stale_generation_write and inv_recovery and inv_refresh and inv_single_writer and inv_no_takeover_on_silence and inv_no_steal_on_head_mismatch",
+      "symbol": "lane_lease.inv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "0631ce2e8492b851a646808842b68a0ae05b427126277061b546776e0773d7d7",
+      "statement": "val inv_no_stale_generation_write = not ( stale_accepted )",
+      "symbol": "lane_lease.inv_no_stale_generation_write"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "48afca09f35ebec4244788dff04ddb0c378a31e193b7ba37e9a42aea0645b37f",
+      "statement": "val inv_no_steal_on_head_mismatch = ( event == \"steal_attempt\" and before . expected_head != before . head ) . implies ( not ( accepted ) and lease == before )",
+      "symbol": "lane_lease.inv_no_steal_on_head_mismatch"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "f5771649d604b3368f8d0fc1982121b4a2dc711fe9d4fbb1e145d95c1e247edc",
+      "statement": "val inv_no_takeover_on_silence = ( before . silent and before . holder_alive and event != \"release\" ) . implies ( before . holder == lease . holder and before . generation == lease . generation )",
+      "symbol": "lane_lease.inv_no_takeover_on_silence"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "10cdcb97682c1b084a0a4bdda6117faccdd5b7a71900b4c3d892ca25be7534fe",
+      "statement": "val inv_recovery = ( event == \"recover\" and accepted ) . implies ( not ( before . holder_alive ) and changed and lease . expected_head == lease . head )",
+      "symbol": "lane_lease.inv_recovery"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "3c8ca12c9e5df5adf8aa9b64d1ed62e6b23683d7a36cd6ff6e66b2d271e48f91",
+      "statement": "val inv_refresh = ( event == \"heartbeat\" ) . implies ( lease . expected_head == lease . head )",
+      "symbol": "lane_lease.inv_refresh"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "d2026e1d6d218db8bb84b7de1cf52a82afdc9cab26e1b88b1e247f554f1dc6f3",
+      "statement": "val inv_single_writer = all { writers . size ( ) <= 1 , writers == ( if ( vacant ) Set ( ) else Set ( lease . holder ) ) , lease . generation >= 0 , lease . generation == before . generation + ( if ( changed ) 1 else 0 ) , ( accepted and ( event == \"acquire\" or event == \"steal_attempt\" ) ) . implies ( changed ) }",
+      "symbol": "lane_lease.inv_single_writer"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "9732824d69721a3589268e54357feb64321fa71422f07a0f72708e58f6c7018d",
+      "statement": "val other = if ( lease . holder == \"lane_a\" ) \"lane_b\" else \"lane_a\"",
+      "symbol": "lane_lease.other"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/lane_lease.qnt",
+      "sha256": "5787a340411ccf86b85396aa0f6dfb64dab8978595a24d467ffd9744c48d7060",
+      "statement": "val vacant = lease . holder == \"\"",
+      "symbol": "lane_lease.vacant"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "c3758eb047f5923aeda6268fce1a54bb7a5e36678bde5d166a91b955d545ebdf",
+      "statement": "pure val ALL_FAMILIES = Set ( \"google\" , \"openai\" , \"anthropic\" )",
+      "symbol": "review_lifecycle.ALL_FAMILIES"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "f3f8d77fcfc56b664f667251621848041f42428a54a6e6d5848dd548aef68017",
+      "statement": "pure val ESCALATE_AFTER_ROUND = 2",
+      "symbol": "review_lifecycle.ESCALATE_AFTER_ROUND"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "d2a8f122c16bb7496eeec9af811d7333421bf5ecb595f0c05c61a61cf60791c5",
+      "statement": "pure val INITIAL_BUDGET = 18",
+      "symbol": "review_lifecycle.INITIAL_BUDGET"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "8894b4b78ee4bc18f179a4b470327d34fc39880f55535e18f351ea1c7b2f5725",
+      "statement": "pure val KINDS = Set ( \"product\" , \"tooling_or_test\" )",
+      "symbol": "review_lifecycle.KINDS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "38e0bf5cf3fc365b494ba16352f713bcf2c99ef92ea022730f32c074422ec8de",
+      "statement": "pure val MAX_REWRITES = 1",
+      "symbol": "review_lifecycle.MAX_REWRITES"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "ea91d0689e1b8c15626112128d4132b20977d8a0ad5ed0e3500c9bc7608ebb28",
+      "statement": "pure val MAX_ROUNDS = 4",
+      "symbol": "review_lifecycle.MAX_ROUNDS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "dc293d72f1d527c7378c05aff2a1dac12122cf47be3ff54c2d241cb872e950e5",
+      "statement": "pure val MODULES = Set ( \"a\" , \"b\" , \"c\" )",
+      "symbol": "review_lifecycle.MODULES"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "72ff173a3b587ad1b9c167ce1544ea6d8891315d796528600d114b38dba8078c",
+      "statement": "val canExpire = s . phase == \"PARKED_ON_HUMAN\" and not ( s . slaExpired )",
+      "symbol": "review_lifecycle.canExpire"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "585e53e407cf6bf397c3fd46542086cb44a7187af81510a8e2b5552e75b51c52",
+      "statement": "val inv = and { inv_safe_merge , inv_no_p2_doom_loop , inv_no_point_patch_on_attrition , inv_strict_progress , inv_parked_not_alerting , inv_no_stranded_head , }",
+      "symbol": "review_lifecycle.inv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "24a113ea699c49789e83707ae013a9f750822c4a6c686302e3971d64d1ba3535",
+      "statement": "val inv_no_p2_doom_loop = and { s . fixes <= p2Cap ( s . kind ) , ( s . phase == \"FIX_REQUIRED\" and s . p0 == 0 and s . p1 == 0 ) implies s . fixes < p2Cap ( s . kind ) , }",
+      "symbol": "review_lifecycle.inv_no_p2_doom_loop"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "fe82cb25c6fc97567d5634926b7d83c67201e2edfcf125dd909024c9d6258196",
+      "statement": "val inv_no_point_patch_on_attrition = and { s . event == \"SPAWN_FIX\" implies s . priorStreak < 2 , s . phase == \"FIX_REQUIRED\" implies s . streak < 2 , }",
+      "symbol": "review_lifecycle.inv_no_point_patch_on_attrition"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "16a5fc3435ed5cd31661bcdc4066783db59e47a33e19873c4808ecc88d4226ea",
+      "statement": "val inv_no_stranded_head = and { s . phase == \"PARKED_ON_HUMAN\" implies canExpire , ( s . phase == \"AWAITING_REVIEW\" and s . families . size ( ) == 0 ) implies s . rounds < MAX_ROUNDS , }",
+      "symbol": "review_lifecycle.inv_no_stranded_head"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "c6d91fa2e5d3e469f1d2e9ce9d551a926736853244bbdf9630ae034c6cc927b4",
+      "statement": "val inv_parked_not_alerting = and { s . phase == \"PARKED_ON_HUMAN\" implies not ( s . alert ) , s . phase == \"ESCALATED\" implies s . alert , }",
+      "symbol": "review_lifecycle.inv_parked_not_alerting"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "fc76c526ba0fbae079cf456f30d5fd45aef30f1ad127b1e7758f9b8a615f5380",
+      "statement": "val inv_safe_merge = s . phase == \"MERGED\" implies and { s . author != \"\" , s . families . size ( ) >= 2 , not ( s . families . contains ( s . author ) ) , s . ci , s . p0 == 0 , s . p1 == 0 , s . p2 == 0 or s . followup != \"\" , }",
+      "symbol": "review_lifecycle.inv_safe_merge"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/review_lifecycle.qnt",
+      "sha256": "62e5bfe5f85cd44ba1be830839d39aecd12e4f367979792700dbe5d074e136e4",
+      "statement": "val inv_strict_progress = and { s . budget >= 0 , s . event == \"SLA_EXPIRE\" implies s . budget == s . previous , ( s . event != \"init\" and s . event != \"NEW_PR\" and s . event != \"SLA_EXPIRE\" ) implies s . budget < s . previous , }",
+      "symbol": "review_lifecycle.inv_strict_progress"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "c9c5f1ea06234cf336e633e64f5b86a5ae3aed338f303ac4ad9a576c69b4c055",
+      "statement": "pure val ABSENT = \"ABSENT\"",
+      "symbol": "step_cache.ABSENT"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "de5d7fddeedbfea69e523d54f8ffcd09e63212499705a560170bd557ec04c123",
+      "statement": "pure val CONTENTS = Set ( \"v1\" , \"v2\" )",
+      "symbol": "step_cache.CONTENTS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "babcddcc39ba960ab0bdb0e8d6b9ef4674c60572f81542bdd8324e0ceacd105f",
+      "statement": "pure val GATE_NAMES = Set ( \"lint\" , \"test\" )",
+      "symbol": "step_cache.GATE_NAMES"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "e843269b685e27e082d883528dc7079807e15ddf3f3b62f2ef69ac7b488b8df4",
+      "statement": "pure val INPUT_PATHS = Set ( \"src/a.py\" , \"src/b.py\" )",
+      "symbol": "step_cache.INPUT_PATHS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "94b4ca960a854889970588be6c3835a5f23cfa8ea7d90fdaee60e69d8690afd0",
+      "statement": "pure val NO_RUN = - 1",
+      "symbol": "step_cache.NO_RUN"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "0e8b473844681a96e8884fec93ddfd6ce43639ffca58445ca134f9afbca5a70e",
+      "statement": "pure val PATHS = INPUT_PATHS . union ( UNWATCHED_PATHS )",
+      "symbol": "step_cache.PATHS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "cd9dec9f946d823e4011d370f154cb7ddfc93c230a2f7c5cfe07dae62f06e984",
+      "statement": "pure val UNWATCHED_PATHS = Set ( \"README.md\" )",
+      "symbol": "step_cache.UNWATCHED_PATHS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "9e775830ab29b735444a12afe80b87c1e74edd4eb5ea088cbc68e484633e816e",
+      "statement": "pure val VERDICTS = Set ( \"PASSED\" , \"FAILED\" , \"INFRA_FAIL\" )",
+      "symbol": "step_cache.VERDICTS"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "3d6e5ec55096042aff5ebfc4cb42eb775d81686b6863c036ef073711b2f0d009",
+      "statement": "val appendOnlyInv = and { isPrefix ( prevLedger , ledger ) , ledger . length ( ) <= prevLedger . length ( ) + 1 , ledger . indices ( ) . forall ( i => ledger [ i ] . seq == i + 1 ) , ledger . indices ( ) . forall ( i => ledger . indices ( ) . forall ( j => i < j implies ledger [ i ] . runId < ledger [ j ] . runId ) ) , prevKeys . subseteq ( headRows . keys ( ) ) , }",
+      "symbol": "step_cache.appendOnlyInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "9c8ad46c5e5073c3721485fa7858a897945fe6abc776febe4626bb9b942e2c2e",
+      "statement": "val headMatchesLedgerInv = and { headRows . keys ( ) == ledger . indices ( ) . map ( i => ledger [ i ] . key ) , headRows . keys ( ) . forall ( k => headRows . get ( k ) == latestRun ( ledger , k ) ) , headRows . keys ( ) == passedKeys , }",
+      "symbol": "step_cache.headMatchesLedgerInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "12470efdb8364332fab3801f2a1d9abd585f851de765f02dff9ff59ca00fe8a2",
+      "statement": "val inv = and { neverCachesBadInv , ledgerCountInv , appendOnlyInv , headMatchesLedgerInv , invalidationInv , keyFaithfulInv , }",
+      "symbol": "step_cache.inv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "0c3b4c368286257acc0d0aa409fa5956731780a50bbd57fb8200ea9c2452ee01",
+      "statement": "val invalidationInv = lastOp == \"get\" implies and { lastHit iff passedSnapshots . contains ( ( lastGate , inputView ( files ) , ctx ) ) , lastHit implies lastHitRun == latestRun ( ledger , keyOf ( lastGate , files , ctx ) ) , not ( lastHit ) implies lastHitRun == NO_RUN , }",
+      "symbol": "step_cache.invalidationInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "a4afa5fed9fb2721e342e831c5db7dc507ac175a0c31f11daf33c75eb71d2463",
+      "statement": "val keyFaithfulInv = and { headRows . keys ( ) . size ( ) == passedSnapshots . size ( ) , headRows . keys ( ) . forall ( k => GATE_NAMES . contains ( k . _1 ) ) , }",
+      "symbol": "step_cache.keyFaithfulInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "530f4ab996998eb92c193183f3ce468168ef0823a689895fcfbf171cd05ecd4a",
+      "statement": "val ledgerCountInv = and { ledger . length ( ) == acceptedPuts , acceptedPuts <= putCalls , ( lastOp == \"put\" and not ( lastAccepted ) ) implies and { ledger == prevLedger , headRows . keys ( ) == prevKeys , } , }",
+      "symbol": "step_cache.ledgerCountInv"
+    },
+    {
+      "kind": "val",
+      "language": "quint",
+      "path": "specs/step_cache.qnt",
+      "sha256": "23491d5885d62400fe0b50a920df47f21767a519d0591997b837ad4d75ce1058",
+      "statement": "val neverCachesBadInv = lastAccepted implies and { lastOp == \"put\" , lastVerdict == \"PASSED\" , not ( lastWaived ) , lastStatus == \"PASSED\" , lastOk , lastTreeClean , }",
+      "symbol": "step_cache.neverCachesBadInv"
+    }
+  ],
+  "policy": {
+    "globs": {
+      "quint": [
+        "specs/**/*.qnt"
+      ]
+    },
+    "languages": [
+      "quint"
+    ],
+    "require_postcondition": []
+  },
+  "version": 1
+}

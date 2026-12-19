@@ -231,3 +231,8 @@ def test_node_adapter() -> None:
     assert wrong.verdict == "FAILED"
     missing = _run_mutant(root, cfg, "1", "missing.json")
     assert missing.phase == "setup" and missing.status == "INFRA_FAIL"
+
+
+def test_legacy_reported_timeout(tmp_path: Path) -> None:
+    cfg = replace(adapter(tmp_path, json.dumps(dict(RECORD, timed_out=True))), strict_kills=False)
+    assert run_adapter(tmp_path, cfg).mutant_results[0].status == "INFRA_FAIL"

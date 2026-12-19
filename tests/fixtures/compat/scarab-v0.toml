@@ -1,0 +1,11 @@
+[project]
+name = "scarab"
+
+[gates.test]
+commands = [["cargo", "test", "--locked"]]
+
+[[replay.adapters]]
+name = "protocol"
+trace_glob = "specs/traces/*.json"
+command = ["python", "scripts/replay.py"]
+mutant_env_value = "1"

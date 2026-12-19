@@ -6,10 +6,15 @@ Operating router for every coding agent and human contributor working in `shadow
 
 ```bash
 uv run shadow-stack doctor
+uv run --locked shadow-stack plan --json --explain-cache
+uv run --locked shadow-stack wave validate
+uv run --locked shadow-stack lane status --json
 uv run shadow-stack gate all
 uv run shadow-stack gate <target>
 uv run shadow-stack loop status
 ```
+
+Respect waves.toml ownership and acquire a lane before edits. Run `contracts lock` only for reviewed statement changes and inspect the diff. Before review, run all v2 gates uncached and verify the receipt. Record attested builder and independent reviewer receipts with `review record`, then run `review verify`.
 
 Keep caches and run artifacts out of tracked source trees (`.runs/`, `.flows/`, `.build/`, `.venv/`). The gate runner hashes watched trees before and after every target and fails closed (`INFRA_FAIL`) if a command mutates source files or leaves bytecode behind.
 
