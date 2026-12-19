@@ -155,7 +155,7 @@ def _verdict(stdout: str, mutant: str, root: Path, rel: str) -> dict[str, Any]:
         ):
             try:
                 return record if (root / trace).resolve() == (root / rel).resolve() else {}
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 return {}
         return {}
     return {}
@@ -180,9 +180,11 @@ def _run_mutant(root: Path, adapter: ReplayAdapterConfig, mutant: str, rel: str)
         killer = allowed or "timeout"
     elif rc == 0:
         status = "SURVIVED"
+    elif rc < 0:
+        status = "INCONCLUSIVE"
     elif not typed:
         status = "KILLED"
-    elif not record or rc < 0:
+    elif not record:
         status = "INCONCLUSIVE"
     elif reported_timeout:
         status = "KILLED" if allowed else "INFRA_FAIL"
@@ -202,7 +204,7 @@ def _run_mutant(root: Path, adapter: ReplayAdapterConfig, mutant: str, rel: str)
         record.get("step"),
         hung or reported_timeout,
         rc,
-        record.get("trace", rel),
+        rel,
     )
 
 

@@ -58,6 +58,8 @@ function check<T>(actual: T, expected: T, invariant: string, message: string): v
   assertEqual(actual, expected, message);
 }
 
+// In typed mode, killed_by: "timeout" with timed_out: false is INCONCLUSIVE.
+// Timeout kills require timed_out: true and a nonzero exit, or a harness timeout.
 function emitVerdict(phase: "setup" | "verdict"): void {
   console.log(JSON.stringify({
     ss_verdict: 1, phase, killed_by: killedBy, mutant: process.env.REPLAY_MUTANT ?? "",

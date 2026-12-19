@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import sys
 from dataclasses import asdict, replace
@@ -66,6 +67,7 @@ def test_attribution(tmp_path: Path, changes: dict[str, object], status: str) ->
     result = run_adapter(tmp_path, replace(cfg, strict_kills=False, expected_kills={"m": (INV,)}))
     assert result.mutant_results[0].status == status
     assert result.verdict == {"KILLED": "PASSED", "INFRA_FAIL": "INFRA_FAIL"}.get(status, "FAILED")
+    assert result.mutant_results[0].trace == "a.json"
     assert status in result.message
     assert status in json.dumps(asdict(result))
 
@@ -81,6 +83,17 @@ def test_no_verdict(tmp_path: Path, code: int, status: str) -> None:
     assert result.mutant_results[0].status == status
     if code == 127:
         assert run_adapter(tmp_path, replace(cfg, strict_kills=False)).verdict == "INFRA_FAIL"
+
+
+def test_trace_symlink_loop(tmp_path: Path) -> None:
+    os.symlink("loop", tmp_path / "loop")
+    cfg = adapter(tmp_path, json.dumps({**RECORD, "trace": "loop"}))
+    assert run_adapter(tmp_path, cfg).mutant_results[0].status == "INCONCLUSIVE"
+
+
+def test_legacy_signal_crash(tmp_path: Path) -> None:
+    cfg = replace(adapter(tmp_path, code=-9), strict_kills=False)
+    assert run_adapter(tmp_path, cfg).mutant_results[0].status == "INCONCLUSIVE"
 
 
 def test_each_mutant_needs_its_own_verdict(tmp_path: Path) -> None:
@@ -209,6 +222,12 @@ def test_node_adapter() -> None:
         expected_kills={"1": ("active_set",)},
         declared_actions=("init", "acquire", "release"),
     )
-    assert run_adapter(root, cfg).verdict == "PASSED"
+    result = run_adapter(root, cfg)
+    assert result.verdict == "PASSED"
+    assert result.mutant_results[0].killed_by == "active_set"
+    assert type(result.mutant_results[0].step) is int
+    wrong = run_adapter(root, replace(cfg, expected_kills={"1": ("owner_map",)}))
+    assert wrong.mutant_results[0].status == "WRONG_KILL"
+    assert wrong.verdict == "FAILED"
     missing = _run_mutant(root, cfg, "1", "missing.json")
     assert missing.phase == "setup" and missing.status == "INFRA_FAIL"
