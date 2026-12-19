@@ -1,0 +1,36 @@
+name = "monotonic_conservation"
+version = "1"
+description = "Watermark and two-account ledger with one transfer key"
+template = "adapter_template.py"
+actions = ["advance", "older", "transfer", "overdraw"]
+witness_steps = 5
+
+[parameters.TOTAL]
+default = 2
+description = "Positive starting balance"
+
+[expected_kills]
+regress = "invFrontier"
+mint = "invSum"
+overdraft = "invBalance"
+replay_spend = "invOnce"
+
+[[invariants]]
+id = "invFrontier"
+val = "invFrontier"
+description = "Frontier never decreases"
+
+[[invariants]]
+id = "invSum"
+val = "invSum"
+description = "Transfers preserve total"
+
+[[invariants]]
+id = "invBalance"
+val = "invBalance"
+description = "No negative balance"
+
+[[invariants]]
+id = "invOnce"
+val = "invOnce"
+description = "A spent key cannot debit again"
