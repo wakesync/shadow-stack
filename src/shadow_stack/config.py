@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -10,6 +11,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from shadow_stack import registry
+
+TOP_LEVEL_KEYS = frozenset({"schema_version", "strict"})
 GateVerdict = Literal["PASSED", "FAILED", "INFRA_FAIL"]
 VALID_VERDICTS: tuple[GateVerdict, ...] = ("PASSED", "FAILED", "INFRA_FAIL")
 DEFAULT_CONFIG_FILENAME = "shadow-stack.toml"
@@ -56,6 +60,8 @@ class GateSpec:
     allow_cache: bool = True
     required: bool = True
     env: dict[str, str] = field(default_factory=_empty_str_dict)
+    # Declared tool names/paths for plan and Wave 2 toolchain preflight.
+    required_tools: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -208,6 +214,10 @@ class ShadowStackConfig:
     doom_loop: DoomLoopConfig = field(default_factory=DoomLoopConfig)
     replay: ReplayConfig = field(default_factory=ReplayConfig)
     patch_guard: PatchGuardConfig = field(default_factory=PatchGuardConfig)
+    schema_version: int = 1
+    strict: bool = False
+    sections: dict[str, Any] = field(default_factory=dict[str, Any])
+    warnings: tuple[str, ...] = ()
 
 
 def _as_table(raw: Any, field_name: str) -> dict[str, Any]:
@@ -304,6 +314,12 @@ def _validate_dag(gates: dict[str, GateSpec]) -> None:
         dfs(gate_name, [])
 
 
+def select_gate_targets(cfg: ShadowStackConfig, targets: list[str] | None) -> list[str]:
+    if not targets or targets == ["all"]:
+        return sorted(name for name, gate in cfg.gates.items() if gate.required)
+    return list(targets)
+
+
 def resolve_execution_order(gates: dict[str, GateSpec], targets: list[str]) -> list[str]:
     """Expand requested targets with transitive dependencies in topological order."""
     if not targets:
@@ -345,10 +361,18 @@ def compile_denylist(patterns: tuple[str, ...]) -> list[tuple[str, re.Pattern[st
     return compiled_denylist
 
 
+def _required_tools(raw: Any, field_name: str) -> tuple[str, ...]:
+    tools = tuple(tool.strip() for tool in _as_str_tuple(raw, field_name))
+    if any(not tool.strip("/") for tool in tools):
+        raise ConfigError(f"{field_name} requires non-empty tool names or paths")
+    return tools
+
+
 def load_config(
     root: Path, config_path: Path | None = None, *, require_patch_guard: bool = False
 ) -> ShadowStackConfig:
     """Load and strictly validate shadow-stack.toml from disk."""
+    registry.discover_extensions()
     resolved_root = root.resolve()
     cfg_file = (
         config_path.resolve()
@@ -362,6 +386,41 @@ def load_config(
         raw = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"Failed to parse {cfg_file}: {exc}") from exc
+
+    version = raw.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ConfigError("schema_version must be integer 1 or 2")
+    strict = _as_bool(raw.get("strict"), "strict", False)
+    if strict and version != 2:
+        raise ConfigError("strict = true requires schema_version = 2")
+    specs = registry.get_sections()
+    warnings: list[str] = []
+    for key in sorted(set(raw) - registry.CORE_TABLES - set(specs) - TOP_LEVEL_KEYS):
+        value = raw[key]
+        if isinstance(value, dict):
+            warnings.append(f"Unknown table [{key}]")
+        elif (
+            isinstance(value, list)
+            and value
+            and all(isinstance(item, dict) for item in cast(list[Any], value))
+        ):
+            warnings.append(f"Unknown table array [[{key}]]")
+        else:
+            warnings.append(f"Unknown key '{key}'")
+    if strict and warnings:
+        raise ConfigError("; ".join(warnings))
+    sections: dict[str, Any] = {}
+    for name, spec in sorted(specs.items()):
+        try:
+            if name in raw:
+                raw_section = _as_table(raw[name], f"[{name}]")
+                sections[name] = spec.parser(copy.deepcopy(raw_section), resolved_root)
+            else:
+                sections[name] = spec.default_factory()
+        except ConfigError:
+            raise
+        except Exception as exc:
+            raise ConfigError(f"[{name}] invalid configuration: {exc}") from exc
 
     project = _as_table(raw.get("project", {}), "[project]")
 
@@ -413,6 +472,11 @@ def load_config(
         gates[gate_name] = GateSpec(
             name=gate_name,
             commands=commands,
+            required_tools=_required_tools(
+                gate_body["required_tools"], f"gates.{gate_name}.required_tools"
+            )
+            if "required_tools" in gate_body
+            else None,
             inputs=inputs,
             depends_on=depends_on,
             timeout_seconds=timeout,
@@ -605,6 +669,10 @@ def load_config(
         )
 
     return ShadowStackConfig(
+        schema_version=version,
+        strict=strict,
+        sections=sections,
+        warnings=tuple(warnings),
         project_name=project_name,
         root=resolved_root,
         config_path=cfg_file,

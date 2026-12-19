@@ -6,12 +6,21 @@ import argparse
 import json
 import subprocess
 import sys
+from collections.abc import Mapping
+from dataclasses import fields, is_dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
-from shadow_stack import __version__
+from shadow_stack import __version__, registry
 from shadow_stack.cache import expand_input_globs
-from shadow_stack.config import ConfigError, load_config
+from shadow_stack.config import (
+    ConfigError,
+    ShadowStackConfig,
+    load_config,
+    resolve_execution_order,
+    select_gate_targets,
+)
 from shadow_stack.doom_loop import DoomLoopGuard, select_next_reviewer_family
 from shadow_stack.hygiene import run_hygiene_check
 from shadow_stack.patch_guard import run_patch_guard
@@ -68,15 +77,30 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _show_warnings(warnings: tuple[str, ...]) -> None:
+    for warning in warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+
+def _load_config(
+    root: Path, path: Path | None, *, require_patch_guard: bool = False
+) -> ShadowStackConfig:
+    cfg = load_config(root, path, require_patch_guard=require_patch_guard)
+    _show_warnings(cfg.warnings)
+    return cfg
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     cfg_path = Path(args.config).resolve() if args.config else None
     report = run_doctor(root, cfg_path, fix=bool(getattr(args, "fix", False)))
+    _show_warnings(report.warnings)
     if args.json:
         print(
             json.dumps(
                 {
                     "ok": report.ok,
+                    "warnings": list(report.warnings),
                     "config_ok": report.config_ok,
                     "config_message": report.config_message,
                     "tree_clean": report.tree_clean,
@@ -135,7 +159,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             print(f"  - {err}")
         return 1
 
-    cfg = load_config(root, Path(args.config) if args.config else None)
+    cfg = _load_config(root, Path(args.config) if args.config else None)
     summary = run_gates(cfg, args.targets, use_cache=not args.no_cache)
     for g in summary.gates:
         tag = "CACHED" if g.get("cache_hit") else g["verdict"]
@@ -161,7 +185,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
 
 def _cmd_hygiene(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    cfg = load_config(root, Path(args.config) if args.config else None)
+    cfg = _load_config(root, Path(args.config) if args.config else None)
     findings = run_hygiene_check(cfg.root, cfg.hygiene)
     if not findings:
         print("hygiene: PASSED (0 violations)")
@@ -174,7 +198,7 @@ def _cmd_hygiene(args: argparse.Namespace) -> int:
 
 def _cmd_vacuity(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    cfg = load_config(root, Path(args.config) if args.config else None)
+    cfg = _load_config(root, Path(args.config) if args.config else None)
     findings = run_vacuity_check(cfg.root, cfg.vacuity)
     if not findings:
         print("vacuity: PASSED (0 violations)")
@@ -187,7 +211,7 @@ def _cmd_vacuity(args: argparse.Namespace) -> int:
 
 def _cmd_drift(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    cfg = load_config(root, Path(args.config) if args.config else None)
+    cfg = _load_config(root, Path(args.config) if args.config else None)
     if args.print_digests:
         for spec_rel in expand_input_globs(cfg.root, cfg.spec_drift.spec_globs):
             text = (cfg.root / spec_rel).read_text(encoding="utf-8", errors="replace")
@@ -214,7 +238,7 @@ def _cmd_drift(args: argparse.Namespace) -> int:
 
 def _cmd_replay(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    cfg = load_config(root, Path(args.config) if args.config else None)
+    cfg = _load_config(root, Path(args.config) if args.config else None)
     outcomes = run_all_replays(cfg.root, cfg.replay, verify_mutant=not args.skip_mutant)
     if not outcomes:
         print("replay: PASSED (no adapters or log checkers configured)")
@@ -230,7 +254,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 def _cmd_patch_guard(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     policy = args.policy_config or args.config
-    cfg = load_config(
+    cfg = _load_config(
         root, Path(policy) if policy else None, require_patch_guard=bool(args.policy_config)
     )
     if args.diff_file is not None and args.base is not None:
@@ -294,7 +318,7 @@ def _cmd_patch_guard(args: argparse.Namespace) -> int:
 
 def _cmd_loop(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    cfg = load_config(root, Path(args.config) if args.config else None)
+    cfg = _load_config(root, Path(args.config) if args.config else None)
     guard = DoomLoopGuard(cfg.root / cfg.doom_loop.state_dir, cfg.doom_loop)
 
     if args.loop_cmd == "reset":
@@ -358,7 +382,77 @@ def _cmd_loop(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_plan(args: argparse.Namespace) -> int:
+    cfg = _load_config(Path(args.root), Path(args.config) if args.config else None)
+    targets = select_gate_targets(cfg, [args.target])
+    order = resolve_execution_order(cfg.gates, targets)
+    gates: list[dict[str, Any]] = []
+    for name in order:
+        gate = cfg.gates[name]
+        tools = gate.required_tools
+        if tools is None:
+            tools = tuple(Path(cmd[0]).name for cmd in gate.commands)
+        gates.append(
+            dict(
+                name=name,
+                depends_on=sorted(set(gate.depends_on)),
+                required=gate.required,
+                allow_cache=gate.allow_cache,
+                cache_eligible=gate.allow_cache and bool(gate.inputs),
+                required_tools=sorted(set(tools)),
+                matched_inputs=expand_input_globs(cfg.root, gate.inputs),
+                timeout_seconds=gate.timeout_seconds,
+            )
+        )
+    plan = dict(
+        plan_format=1,
+        schema_version=cfg.schema_version,
+        strict=cfg.strict,
+        warnings=cfg.warnings,
+        target=args.target,
+        execution_order=order,
+        gates=gates,
+        sections=cfg.sections,
+        property_packs=sorted(registry.get_property_packs()),
+    )
+
+    def encode(value: Any) -> Any:
+        if is_dataclass(value) and not isinstance(value, type):
+            return {f.name: getattr(value, f.name) for f in fields(value)}
+        if isinstance(value, Path):
+            if not value.is_absolute():
+                return value.as_posix()
+            try:
+                return value.relative_to(cfg.root.resolve()).as_posix()
+            except ValueError:
+                return value.as_posix()
+        if isinstance(value, Mapping):
+            return dict(cast(Mapping[Any, Any], value))
+        if isinstance(value, (set, frozenset)):
+            return sorted(
+                cast(set[Any] | frozenset[Any], value),
+                key=lambda item: json.dumps(item, sort_keys=True, default=encode),
+            )
+        if isinstance(value, Enum):
+            return value.value
+        raise TypeError(f"Unsupported section value: {type(value).__name__}")
+
+    if args.json:
+        try:
+            print(json.dumps(plan, sort_keys=True, default=encode, allow_nan=False))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"Cannot serialize plan: {exc}") from exc
+    else:
+        print(f"Plan for {args.target}: " + " -> ".join(order))
+        for item in gates:
+            print(
+                f"{item['name']}: tools={','.join(item['required_tools'])} inputs={len(item['matched_inputs'])} cache={item['cache_eligible']}"
+            )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
+    registry.discover_extensions()
     parser = argparse.ArgumentParser(
         prog="shadow-stack",
         description="Language-agnostic deterministic dev stack and anti-doom-loop toolkit.",
@@ -482,13 +576,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_rst.add_argument("--task", default="default")
     p_rst.set_defaults(func=_cmd_loop)
 
+    plan = sub.add_parser("plan", help="Preview gate execution without running commands.")
+    plan.add_argument("--target", default="all")
+    plan.add_argument("--json", action="store_true")
+    plan.set_defaults(func=_cmd_plan)
+    for name, spec in sorted(registry.get_commands().items()):
+        if name in sub.choices:
+            raise ValueError(f"Duplicate command: {name}")
+        before = dict(sub.choices)
+        handlers = {k: v.get_default("func") for k, v in before.items()}
+        spec.register(sub)
+        if any(
+            sub.choices.get(k) is not v or v.get_default("func") is not handlers[k]
+            for k, v in before.items()
+        ):
+            raise ValueError(f"Command {name} replaced an existing parser or handler")
+        added = set(sub.choices) - set(before)
+        if any(sub.choices[k] is old for k in added for old in before.values()):
+            raise ValueError(f"Command {name} aliased an existing parser")
+        if name not in added or any(sub.choices[k] is not sub.choices[name] for k in added):
+            raise ValueError(f"Expected only command {name} and its aliases")
+        if spec.handler is not None:
+            sub.choices[name].set_defaults(func=spec.handler, pass_root=True)
+        if not callable(sub.choices[name].get_default("func")):
+            raise ValueError(f"Command {name} has no callable handler")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
     try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        if getattr(args, "pass_root", False):
+            return int(args.func(args, Path(args.root).resolve()))
         return int(args.func(args))
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)

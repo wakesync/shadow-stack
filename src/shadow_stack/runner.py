@@ -31,6 +31,7 @@ from shadow_stack.config import (
     ShadowStackConfig,
     canonical_json,
     resolve_execution_order,
+    select_gate_targets,
 )
 from shadow_stack.vacuity import check_test_output_vacuity
 
@@ -430,12 +431,7 @@ def run_gates(
     receipt_dir = cfg.root / cfg.receipts_dir
     receipt_dir.mkdir(parents=True, exist_ok=True)
 
-    requested = (
-        [name for name, spec in cfg.gates.items() if spec.required]
-        if not targets or targets == ["all"]
-        else list(targets)
-    )
-
+    requested = select_gate_targets(cfg, targets)
     if not requested:
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         receipt_path = receipt_dir / f"receipt-{ts}-empty.json"
