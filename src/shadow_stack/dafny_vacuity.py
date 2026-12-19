@@ -1,4 +1,7 @@
-"""Dafny policy checks on tokens, independent of solver availability.
+"""Fast defense-in-depth static pre-check for Dafny, not a compiler front-end.
+
+Wave 3 should pair this lexer with ``dafny audit`` and
+``dafny verify --allow-axioms:false``.
 
 Missing bodies are found by parsing each declaration, loop and ``forall``
 statement header: every clause keyword is followed by one expression, read by
@@ -126,6 +129,8 @@ class Rule(StrEnum):
     VERIFY_FALSE = "dafny-verify-false"
     AXIOM = "dafny-axiom"
     EXTERN = "dafny-extern"
+    WITNESS_STAR = "dafny-witness-star"
+    REFINEMENT_ELISION = "dafny-refinement-elision"
     ONLY = "dafny-only"
     ASSUME = "dafny-assume"
     ASSUME_FALSE = "dafny-assume-false"
@@ -261,6 +266,7 @@ def _nest(tokens: list[Token], pairs: dict[int, int]) -> list[Token]:
 _ATTRIBUTES = {
     "axiom": Rule.AXIOM,
     "only": Rule.ONLY,
+    "verifyonly": Rule.ONLY,
     "assumecrossmodule": Rule.ASSUME,
     "assumecrossmoduletermination": Rule.TERMINATION_FALSE,
 }
@@ -985,17 +991,36 @@ def statement_block(text: str) -> bool:
 _SCANNED = _PROOFS | {"forall", "while", "for", "trait", "module"}
 
 
+def _trivial_ensures(parser: _expr.Parser, start: int) -> bool:
+    tokens = parser.tokens
+    if _at(tokens, start + 1) == ":" and _is_name(tokens, start):
+        start += 2
+    if _at(tokens, start) not in {"true", "("}:
+        return False
+    try:
+        end = parser.expression(start)
+    except _expr.ParseError:
+        return False
+    if _at(tokens, end) not in _CLAUSES | {"{"} and not _ends_body(tokens, end):
+        return False
+    return any(t.text == "true" for t in tokens[start:end]) and all(
+        t.text in {"true", "&&", "(", ")"} for t in tokens[start:end]
+    )
+
+
 def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tuple[Rule, int]]:
     """Report policy violations in line order. Exceptions apply only to missing bodies."""
     hits: list[tuple[int, Rule]] = []
     raw = list(tokenize(text))
     if raw and raw[-1].kind == "malformed":
         hits.append((raw.pop().line, Rule.MALFORMED))
-    tokens = _operators(_attributes(raw, hits))
+    tokens = _attributes(_operators(raw), hits)
     pairs = _pairs(tokens)
     tokens = _nest(tokens, pairs)
     parser = _expr.Parser(tokens, pairs)
     modules: list[tuple[int, str, bool]] = []
+    refinements: set[int] = set()
+    inherited_methods: set[int] = set()
     trait_bodies: set[int] = set()
     # Declaration body brace -> whether it holds statements rather than an expression.
     bodies: dict[int, bool] = {}
@@ -1022,12 +1047,15 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
             j = i + 2
             while _at(tokens, j) == "." and j + 1 < len(tokens):
                 j += 2
+            refines = _at(tokens, j) == "refines"
             local_name = "".join(token.text for token in tokens[i + 1 : j])
             while j < len(tokens) and tokens[j].text not in {"{", ";", "}"} | _DECLARATIONS:
                 j += 1
             if j in pairs and tokens[j].text == "{":
                 name = (modules[-1][1] + "." if modules else "") + local_name
                 allowed = _at(tokens, i - 1) == "abstract" and name in allowed_abstract_modules
+                if refines and _at(tokens, i - 1) != "abstract":
+                    refinements.add(j)
                 modules.append((pairs[j], name, allowed))
         elif word == "by" and following == "method" and _at(tokens, i + 2) == "{":
             bodies[i + 2] = True
@@ -1035,10 +1063,19 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
             hits.append((t.line, Rule.REPLACEABLE))
         elif word == "assume":
             hits.append((t.line, Rule.ASSUME_FALSE if following == "false" else Rule.ASSUME))
-        elif word == "ensures" and following == "true":
-            after = _at(tokens, i + 2)
-            if after in _CLAUSES | {"{"} or _ends_body(tokens, i + 2):
-                hits.append((t.line, Rule.ENSURES_TRUE))
+        elif word == "ensures" and _trivial_ensures(parser, i + 1):
+            hits.append((t.line, Rule.ENSURES_TRUE))
+        elif word == "witness" and following == "*":
+            hits.append((t.line, Rule.WITNESS_STAR))
+        elif word == "..." and _at(tokens, i - 1) == "{" and any(b in refinements for b in braces):
+            # An inherited method may replay base statements with `...;`.
+            if following == "}" or (
+                following == ";"
+                and _at(tokens, i + 2) == "}"
+                and braces[-1] not in inherited_methods
+                and (braces[-1] in bodies or braces[-1] in refinements)
+            ):
+                hits.append((t.line, Rule.REFINEMENT_ELISION))
         elif word == "decreases" and following == "*":
             hits.append((t.line, Rule.DECREASES_STAR))
         elif word in {"while", "for"}:
@@ -1054,6 +1091,8 @@ def scan(text: str, allowed_abstract_modules: tuple[str, ...] = ()) -> list[tupl
         elif word in _PROOFS and not (word in {"function", "predicate"} and following == "method"):
             missing, body = _body(parser, i)
             if body is not None:
+                if word == "method" and _at(tokens, i + 2) == "...":
+                    inherited_methods.add(body)
                 legacy = word == "method" and _at(tokens, i - 1) in {"function", "predicate"}
                 bodies[body] = word not in {"function", "predicate"} and not legacy
             # Only instance members of a trait are abstract. Static ones are concrete.

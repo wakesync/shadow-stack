@@ -1909,3 +1909,37 @@ def test_local_nesting_budget(depth: int) -> None:
         assert bodyless(head + "{ " + "assert true; " * depth + "}") == []
         assert bodyless(head + "{ " + "| " * depth + "1" + " |" * depth + " }") == missing
     assert sys.getrecursionlimit() == limit
+
+
+@pytest.mark.parametrize(
+    ("source", "rule"),
+    [
+        ("method M() { { :- F(); while false } }", "bodyless-loop"),
+        ("method M() { { :- F(); forall i: int ensures i == i } }", "bodyless-forall"),
+        ("method M() { { :- F(); while true decreases * {} } }", "decreases-star"),
+        ("lemma L() ensures (true) {}", "ensures-true"),
+        ("lemma L() ensures true && true {}", "ensures-true"),
+        ("lemma L() ensures Triv: true {}", "ensures-true"),
+        ("@VerifyOnly lemma L() {}", "only"),
+        ("type T = x: int | x > 0 witness *\nfunction F(): T", "witness-star"),
+        ("module M refines Base { ... }", "refinement-elision"),
+        ("module M refines Base { lemma L ... { ...; } }", "refinement-elision"),
+    ],
+)
+def test_checked_proof_policy(source: str, rule: str) -> None:
+    assert ("dafny-" + rule, 1) in findings(source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "lemma L(x: int) requires P(x) ensures true ==> P(x) {}",
+        "lemma L(x: bool) requires x ensures x == true {}",
+        "lemma L(x: bool) requires x ensures (true && x) {}",
+        "lemma L() ensures forall i: int {:trigger P(i)} :: P(i) ==> P(i) {}",
+        "type T = x: int | x >= 0 witness 0",
+        "module M refines Base { method M ... { ...; } }",
+    ],
+)
+def test_checked_proof_controls(source: str) -> None:
+    assert findings(source) == []

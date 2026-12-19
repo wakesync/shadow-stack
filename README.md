@@ -224,6 +224,8 @@ Globs are anchored at the repository root: `*` and `?` stay within one path segm
 
 ### Dafny policy
 
+The Python lexer is a fast defense-in-depth static pre-check, not a complete Dafny compiler front-end. Wave 3 should pair it with `dafny audit` and `dafny verify --allow-axioms:false`. It flags `@VerifyOnly`, unchecked `witness *`, trivial true postconditions and placeholder-only refinement proof bodies. Inherited method statement splices (`...;`) remain distinct from bare `...` placeholders.
+
 The vacuity gate checks Dafny tokens even without a local solver. It rejects `assume`, verification bypass attributes, replaceable modules and missing proof, loop and `forall` statement bodies. Direct non-static trait members may omit proof bodies. Where tokens alone are ambiguous the check reports a missing body, so parenthesize a type test or conversion such as `(x as T<A, B>)` that ends a comma-separated clause. Headers are parsed, not guessed: each clause expression is read by a recursive-descent expression parser, and a parse failure fails closed. A loop, a `forall` statement or a declaration of any kind (lemma, method, function, predicate, constructor, iterator) whose header does not parse is reported as missing its body even when a body follows.
 
 The scanner is a token-level approximation of the Dafny reference grammar, not an implementation of it. It follows the grammar in these points:

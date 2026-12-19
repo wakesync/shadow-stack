@@ -863,15 +863,15 @@ def test_dafny_spec_checks() -> None:
     assert check_dafny_spec("p.dfy", "method M() {}\n", False) == []
 
     bypasses = (
-        ("method {:verify false} M() {}", "dafny-verify-false"),
-        ("lemma {:axiom} L()", "dafny-axiom"),
-        ("  assume false;", "dafny-assume-false"),
-        ("  ensures true", "dafny-ensures-true"),
-        ("  decreases *", "dafny-decreases-star"),
+        ("method {:verify false} M() {}", [("dafny-verify-false", 3)]),
+        ("lemma {:axiom} L()", [("dafny-axiom", 3), ("dafny-bodyless-proof", 3)]),
+        ("  assume false;", [("dafny-assume-false", 3)]),
+        ("  ensures true", [("dafny-ensures-true", 3)]),
+        ("  decreases *", [("dafny-decreases-star", 3)]),
     )
-    for line, rule in bypasses:
+    for line, expected in bypasses:
         found = check_dafny_spec("p.dfy", _HEADER + line + "\n", True)
-        assert [(f.rule, f.line) for f in found] == [(rule, 3)], line
+        assert [(f.rule, f.line) for f in found] == expected, line
     # `assume {:axiom} false` is two bypasses on one line.
     double = check_dafny_spec("p.dfy", _HEADER + "assume {:axiom} false;\n", True)
     assert sorted(f.rule for f in double) == ["dafny-assume-false", "dafny-axiom"]
@@ -960,6 +960,7 @@ def test_run_vacuity_check_scans_specs_and_command_files(tmp_path: Path) -> None
         ("specs/m.qnt", "quint-no-actions"),
         ("specs/m.qnt", "quint-no-invariant"),
         ("specs/p.dfy", "dafny-axiom"),
+        ("specs/p.dfy", "dafny-bodyless-proof"),
     ]
     nothing = VacuityConfig(quint_globs=(), dafny_globs=(), command_files=())
     assert run_vacuity_check(tmp_path, nothing) == []
