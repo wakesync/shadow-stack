@@ -7,7 +7,7 @@ import pytest
 from shadow_stack.cache import UnsafeInput, expand_input_globs
 from shadow_stack.cli import main
 from shadow_stack.config import load_config
-from shadow_stack.runner import run_gates, verify_receipt
+from shadow_stack.runner import explain_cache, run_gates, verify_receipt
 
 
 def test_preflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -157,6 +157,34 @@ def test_explain(tmp_path: Path, capsys: pytest.CaptureFixture[str], field: str,
     assert not run_gates(load_config(tmp_path)).gates[0]["cache_hit"]
 
 
+@pytest.mark.parametrize(
+    ("settings", "unsafe_lock", "reason"),
+    [
+        ("", False, "undeclared"),
+        ("allow_cache=false", False, "cache_disabled"),
+        ("", True, "preflight_failed"),
+    ],
+)
+def test_explain_without_inputs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    settings: str,
+    unsafe_lock: bool,
+    reason: str,
+):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "shadow-stack.toml").write_text(
+        f'[gates.x]\ncommands=[["{sys.executable}","-c","pass"]]\n{settings}\n'
+    )
+    if unsafe_lock:
+        outside = tmp_path / "outside"
+        outside.write_text("lock")
+        (root / "uv.lock").symlink_to(outside)
+    assert main(["--root", str(root), "plan", "--explain-cache", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["gates"][0]["cache_reasons"] == [reason]
+
+
 def test_timeout_partial(tmp_path: Path):
     (tmp_path / "shadow-stack.toml").write_text(f'''[gates.x]
 timeout_seconds=1
@@ -184,8 +212,6 @@ commands=[["{sys.executable}","-c","import os;assert os.environ['CI']=='true' an
 
 def _reasons(root: Path) -> list[str]:
     from typing import Any
-
-    from shadow_stack.runner import explain_cache
 
     item: dict[str, Any] = dict(name="x", cache_eligible=True)
     explain_cache(load_config(root), dict(gates=[item]))
@@ -235,23 +261,35 @@ def test_cache_damage(tmp_path: Path):
     assert run.verdict == "INFRA_FAIL" and "database" in run.gates[0]["error"]
 
 
-@pytest.mark.parametrize("name", [".runs", ".flows", ".build", ".build/locks"])
-def test_unsafe_directories(tmp_path: Path, name: str):
+@pytest.mark.parametrize(
+    "name", [".runs", ".flows", ".build", ".build/locks", ".runs/waivers", ".runs/waivers/x.json"]
+)
+def test_unsafe_paths(tmp_path: Path, name: str):
     from shadow_stack.config import ConfigError
 
     root = tmp_path / "repo"
     root.mkdir()
     outside = tmp_path / "outside"
-    outside.mkdir()
     cfg = _project(root)
     link = root / name
-    link.parent.mkdir(exist_ok=True)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.suffix == ".json":
+        outside.write_text("untouched")
+    else:
+        outside.mkdir()
     link.symlink_to(outside)
+    if name == ".runs/waivers":
+        with pytest.raises(ConfigError):
+            explain_cache(cfg, {"gates": []})
     with pytest.raises(ConfigError):
         _reasons(root)
     with pytest.raises(ConfigError):
         run_gates(cfg)
-    assert not list(outside.iterdir())
+    assert not (root / cfg.receipts_dir).exists()
+    if link.suffix == ".json":
+        assert outside.read_text() == "untouched"
+    else:
+        assert not list(outside.iterdir())
 
 
 @pytest.mark.parametrize("name", ["input", "uv.lock"])

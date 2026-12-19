@@ -203,6 +203,7 @@ def _safe_path(root: Path, target: Path) -> Path:
 
 def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
     _safe_path(cfg.root, cfg.root / cfg.receipts_dir)
+    _safe_path(cfg.root, cfg.root / ".runs" / "waivers")
     _safe_path(cfg.root, cfg.root / ".build" / "locks")
     db = _safe_path(cfg.root, cfg.root / cfg.cache_dir / "step-cache.sqlite")
     cache = StepCache(db, readonly=True) if db.is_file() else None
@@ -221,7 +222,7 @@ def explain_cache(cfg: ShadowStackConfig, plan: dict[str, Any]) -> None:
                 reasons = ["dep_not_cached"]
             else:
                 check = lookup(cfg, spec, cache, deps, policy, planning=True)
-                if not item["cache_eligible"]:
+                if not spec.allow_cache:
                     reasons = ["cache_disabled"]
                 elif not check.components:
                     reasons = ["preflight_failed"]
@@ -534,9 +535,9 @@ def run_gates(
     """Execute requested gate targets in topological DAG order and write a receipt."""
     run_id = uuid.uuid4().hex[:12]
     receipt_dir = _safe_path(cfg.root, cfg.root / cfg.receipts_dir)
+    _safe_path(cfg.root, cfg.root / ".runs" / "waivers")
     db = _safe_path(cfg.root, cfg.root / cfg.cache_dir / "step-cache.sqlite")
     lock_dir = _safe_path(cfg.root, cfg.root / ".build" / "locks")
-    receipt_dir.mkdir(parents=True, exist_ok=True)
 
     requested = select_gate_targets(cfg, targets)
     subject = receipts.subject(cfg)
@@ -546,6 +547,9 @@ def run_gates(
     targeted = bool(targets and targets != ["all"])
 
     ordered_names = resolve_execution_order(cfg.gates, requested) if requested else []
+    for name in ordered_names:
+        receipts.waiver_path(cfg.root, name)
+    receipt_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     scope = (
         "all"
