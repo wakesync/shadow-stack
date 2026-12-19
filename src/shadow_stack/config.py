@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from shadow_stack import registry
+
 GateVerdict = Literal["PASSED", "FAILED", "INFRA_FAIL"]
 VALID_VERDICTS: tuple[GateVerdict, ...] = ("PASSED", "FAILED", "INFRA_FAIL")
 DEFAULT_CONFIG_FILENAME = "shadow-stack.toml"
@@ -56,6 +58,7 @@ class GateSpec:
     allow_cache: bool = True
     required: bool = True
     env: dict[str, str] = field(default_factory=_empty_str_dict)
+    required_tools: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -208,6 +211,10 @@ class ShadowStackConfig:
     doom_loop: DoomLoopConfig = field(default_factory=DoomLoopConfig)
     replay: ReplayConfig = field(default_factory=ReplayConfig)
     patch_guard: PatchGuardConfig = field(default_factory=PatchGuardConfig)
+    schema_version: int = 1
+    strict: bool = False
+    sections: dict[str, Any] = field(default_factory=dict[str, Any])
+    warnings: tuple[str, ...] = ()
 
 
 def _as_table(raw: Any, field_name: str) -> dict[str, Any]:
@@ -363,6 +370,26 @@ def load_config(
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"Failed to parse {cfg_file}: {exc}") from exc
 
+    version = raw.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ConfigError("schema_version must be integer 1 or 2")
+    strict = _as_bool(raw.get("strict"), "strict", False)
+    specs = registry.get_sections()
+    unknown = sorted(
+        name
+        for name, value in raw.items()
+        if isinstance(value, dict) and name not in registry.CORE_TABLES and name not in specs
+    )
+    warnings = tuple(f"Unknown table [{name}]" for name in unknown)
+    if version == 2 and strict and warnings:
+        raise ConfigError("; ".join(warnings))
+    sections = {
+        name: spec.parser(_as_table(raw[name], f"[{name}]"), resolved_root)
+        if name in raw
+        else spec.default_factory()
+        for name, spec in sorted(specs.items())
+    }
+
     project = _as_table(raw.get("project", {}), "[project]")
 
     project_name = project.get("name", resolved_root.name)
@@ -413,6 +440,11 @@ def load_config(
         gates[gate_name] = GateSpec(
             name=gate_name,
             commands=commands,
+            required_tools=_as_str_tuple(
+                gate_body["required_tools"], f"gates.{gate_name}.required_tools"
+            )
+            if "required_tools" in gate_body
+            else None,
             inputs=inputs,
             depends_on=depends_on,
             timeout_seconds=timeout,
@@ -605,6 +637,10 @@ def load_config(
         )
 
     return ShadowStackConfig(
+        schema_version=version,
+        strict=strict,
+        sections=sections,
+        warnings=warnings,
         project_name=project_name,
         root=resolved_root,
         config_path=cfg_file,

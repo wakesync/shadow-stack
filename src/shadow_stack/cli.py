@@ -6,12 +6,13 @@ import argparse
 import json
 import subprocess
 import sys
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from shadow_stack import __version__
+from shadow_stack import __version__, registry
 from shadow_stack.cache import expand_input_globs
-from shadow_stack.config import ConfigError, load_config
+from shadow_stack.config import ConfigError, load_config, resolve_execution_order
 from shadow_stack.doom_loop import DoomLoopGuard, select_next_reviewer_family
 from shadow_stack.hygiene import run_hygiene_check
 from shadow_stack.patch_guard import run_patch_guard
@@ -358,6 +359,66 @@ def _cmd_loop(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_plan(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.root), Path(args.config) if args.config else None)
+    targets = (
+        [name for name, g in cfg.gates.items() if g.required]
+        if args.target == "all"
+        else [args.target]
+    )
+    order = resolve_execution_order(cfg.gates, targets) if targets else []
+    gates: list[dict[str, Any]] = []
+    for name in order:
+        gate = cfg.gates[name]
+        tools = gate.required_tools
+        if tools is None:
+            tools = tuple(cmd[0] for cmd in gate.commands)
+        gates.append(
+            dict(
+                name=name,
+                depends_on=sorted(gate.depends_on),
+                required=gate.required,
+                allow_cache=gate.allow_cache,
+                cache_eligible=gate.allow_cache and bool(gate.inputs),
+                required_tools=sorted({Path(tool).name for tool in tools}),
+                matched_inputs=expand_input_globs(cfg.root, gate.inputs),
+                timeout_seconds=gate.timeout_seconds,
+            )
+        )
+    plan = dict(
+        schema_version=cfg.schema_version,
+        strict=cfg.strict,
+        warnings=cfg.warnings,
+        target=args.target,
+        execution_order=order,
+        gates=gates,
+        sections=cfg.sections,
+        property_packs=sorted(registry.get_property_packs()),
+    )
+
+    def encode(value: Any) -> Any:
+        if is_dataclass(value) and not isinstance(value, type):
+            return asdict(value)
+        if isinstance(value, Path):
+            return (value.relative_to(cfg.root) if value.is_absolute() else value).as_posix()
+        raise TypeError(f"Unsupported section value: {type(value).__name__}")
+
+    if args.json:
+        try:
+            print(json.dumps(plan, sort_keys=True, default=encode, allow_nan=False))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"Cannot serialize plan: {exc}") from exc
+    else:
+        print(f"Plan for {args.target}: " + " -> ".join(order))
+        for warning in cfg.warnings:
+            print(f"Warning: {warning}")
+        for item in gates:
+            print(
+                f"{item['name']}: tools={','.join(item['required_tools'])} inputs={len(item['matched_inputs'])} cache={item['cache_eligible']}"
+            )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shadow-stack",
@@ -482,6 +543,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rst.add_argument("--task", default="default")
     p_rst.set_defaults(func=_cmd_loop)
 
+    plan = sub.add_parser("plan", help="Preview gate execution without running commands.")
+    plan.add_argument("--target", default="all")
+    plan.add_argument("--json", action="store_true")
+    plan.set_defaults(func=_cmd_plan)
+    for name, spec in sorted(registry.get_commands().items()):
+        if name in sub.choices:
+            raise ValueError(f"Duplicate command: {name}")
+        spec.register(sub)
+        if spec.handler is not None:
+            sub.choices[name].set_defaults(extension_handler=spec.handler)
     return parser
 
 
@@ -489,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if hasattr(args, "extension_handler"):
+            return int(args.extension_handler(args, Path(args.root).resolve()))
         return int(args.func(args))
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
