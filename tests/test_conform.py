@@ -70,3 +70,116 @@ def test_invariant(repo: Path):
     (repo / "x.jsonl").write_text('{"op":"init","value":0}\n{"op":"tick","value":1}\n')
     result = c.check(repo, RULE)
     assert result["error"] == "invariant invBound failed" and result["step"] == 1
+
+
+@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
+def test_strings(repo: Path):
+    import json
+
+    (repo / "Counter.qnt").write_text(
+        'module Counter { var x: str action init = x\' = "café" val boundInv = x != "" } // end module }'
+    )
+    for text in [
+        "café",
+        '*/ // x" or true) run ssReplay1Test = init /*',
+        ') run ssReplay1Test = init //" or s != ',
+        "a\\b",
+        "a\nb",
+        "\x7f",
+        "\x00",
+    ]:
+        (repo / "a.jsonl").write_text(json.dumps(dict(op="init", value=text)))
+        result = c.check(repo, RULE)
+        if text == "café":
+            assert result["ok"], result
+        else:
+            assert "unsafe Quint string" in result["error"]
+
+
+@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
+def test_dispatch(repo: Path):
+    (repo / "Counter.qnt").write_text("""module Counter {
+    var x: int
+    action init = x' = 0
+    action inc = val invLocal = x + 1
+        x' = invLocal
+    action dec = nondet k = oneOf(Set(1))
+        x' = x - k
+    action step = any { inc, dec }
+    val involvedUsers = false
+    val boundInv = x >= 0
+    } // end module }""")
+    log = repo / "a.jsonl"
+    text = '{"op":"init","value":0}\n{"op":"inc","value":1}\n{"op":"dec","value":0}'
+    log.write_text(text)
+    result = c.check(repo, RULE)
+    assert result["ok"], result
+    for bad in ("step", "inc"):
+        log.write_text(text.replace("dec", bad))
+        assert not c.check(repo, RULE)["ok"]
+
+
+def test_validation(repo: Path):
+    import sys
+
+    for v in (" 1 ", "1_000", "\u0661"):
+        with pytest.raises(ValueError):
+            c.scalar({"x": v}, {"field": "x", "type": "int"})
+    with pytest.raises(ConfigError):
+        c.rules([1])  # pyright: ignore[reportArgumentType]
+    (repo / "a.jsonl").write_text('{"op":"init","value":0}')
+    (repo / "b.jsonl").touch()
+    result = c.check(repo, dict(**RULE, command=[sys.executable, "-c", "pass"]))
+    assert result["error"] == "empty log" and "step" not in result and "line" not in result
+
+
+@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
+def test_cli(repo: Path, capsys: pytest.CaptureFixture[str]):
+    from shadow_stack.cli import main
+
+    (repo / "shadow-stack.toml").write_text("""schema_version=2
+[quint]
+max_samples=30
+max_steps=2
+seeds=[1]
+[[conform]]
+name="counter"
+logs="*.jsonl"
+spec="Counter.qnt"
+projection="projection.toml"
+""")
+    (repo / "x.jsonl").write_text('{"op":"init","value":0}')
+    spec = repo / "Counter.qnt"
+    spec.write_text(
+        spec.read_text().replace("action unused = x' = 9", "").replace("x >= 0 or true", "x <= 10")
+    )
+    for cmd, flag, value in [
+        ("quint-pack", "--spec", "Counter.qnt"),
+        ("conform", "--name", "counter"),
+    ]:
+        args = ["--root", str(repo), cmd, "check", flag]
+        assert main([*args, value]) == 0, capsys.readouterr()
+        assert "sha256" in capsys.readouterr().out
+        assert main([*args, ""]) != 0
+
+
+def test_pin(repo: Path):
+    import hashlib
+    import json
+    import sys
+
+    lock = repo / "verify/contracts.lock"
+    lock.parent.mkdir()
+    lock.write_text("{}")
+    (repo / "x.jsonl").write_text('{"op":"init","value":0}')
+    rule = dict(**RULE, command=[sys.executable, "-c", "pass"])
+    assert not c.check(repo, rule)["ok"]
+    projection = repo / "projection.toml"
+    pins = {
+        "lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
+        "projections": {"projection.toml": hashlib.sha256(projection.read_bytes()).hexdigest()},
+    }
+    (lock.parent / "contracts.lock.projections.json").write_text(json.dumps(pins))
+    assert c.check(repo, rule)["ok"]
+    projection.write_text(projection.read_text() + "\n")
+    assert "lock mismatch" in c.check(repo, rule)["error"]

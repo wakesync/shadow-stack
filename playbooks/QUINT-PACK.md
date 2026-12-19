@@ -1,8 +1,8 @@
 # Quint honesty and trace replay
 
 Run `shadow-stack quint-pack check --json` or select one model with `--spec specs/Counter.qnt`.
-Use a single module per file, `init`, `step`, `val inv*` and executable runs ending in
-`ReachableTest` and `RejectTest`. Give both a state-dependent `.expect(...)`.
+Use a single module per file, `init`, `step`, invariants named `inv`, `invBound`, `inv_1` or `boundInv` and executable runs ending in
+`ReachableTest` and `RejectTest`. Give both a state-dependent `.expect(...)`; rejection runs may instead use `.fail()`.
 For example `run tickReachableTest = init.then(tick).expect(x == 1)`.
 Use named alternatives in `action step = any { tick, reset }` for MBT attribution.
 Every simulation needs `--invariant=inv` (including trace generation).
@@ -18,11 +18,14 @@ seeds = [1, 2, 3]
 spec_globs = ["specs/**/*.qnt"]
 ```
 
-The receipt records bounds, seeds and per-spec errors. Inspect `never-fired` actions
+The receipt records bounds, seeds, per-spec SHA-256 and errors. Inspect `never-fired` actions
 before increasing bounds: MBT only identifies actions it reports, not arbitrary nested
 helpers. `dead-conjunct` includes the zero-based index. Remove literal tautologies
-and duplicate clauses; otherwise the runner negates each clause in isolation and
-requires an invariant violation within bounds. This is not a proof of independence.
+and duplicate clauses; otherwise the runner samples fresh typed states outside `init`
+and looks for a violation of `others implies clause` at step zero. A witness proves
+independence; absence within bounds is a gate failure, not proof of redundancy.
+Domains cover literal neighborhoods and boundary integers, strings, booleans,
+small sets/lists/maps, tuples, records and local aliases. Unsupported types fail.
 Set `dual_check = true` for temporal declarations. Both Apalache and TLC must pass
 safety verification at the configured step bound; TLC also receives temporal names.
 Missing tools, timeouts and disagreements fail the gate.
@@ -57,8 +60,19 @@ Use `x = "value"` for direct mapping. Scalars are `int`, `str`, or `bool`;
 Run `shadow-stack conform check --name counter --json`. Compare `projection_sha256`
 to the frozen projection digest. Failures identify the file, zero-based step and
 one-based line. The built-in checker targets self-contained deterministic models:
-it replays the named action and dispatcher from the prior ITF state with seed 1,
-then checks each invariant on the projected state. Nondeterministic alternatives
-can reject a valid trace. For such models supply `command = ["my-checker"]`
+it requires a concrete action named directly by `step` or in its `any` list,
+never an event labeled `step`. It tests the action once from the prior ITF state
+with seed 1 and checks every invariant. Nondeterminism within an action can
+reject a valid trace. Strings use UTF-8 without quotes, backslashes or ASCII controls. For such models supply `command = ["my-checker"]`
 in the conform table. It receives the spec and temporary ITF path as appended
 arguments for each successive prefix. Exit zero only for a valid prefix.
+
+## Projection pins
+
+The v1 contracts lock is byte-compared by `shadow-stack contract check` and
+cannot contain extra fields. When `[contracts]` is configured or the default
+`verify/contracts.lock` exists, commit `<lock_file>.projections.json` alongside
+it. Use `{"lock_sha256":"...","projections":{"verify/projection.toml":"..."}}`
+with SHA-256 hex digests of the lock bytes and each projection's bytes keyed by
+its configured path. `conform check` rejects missing or stale pins. Run contract
+check separately to verify the locked statements against the current sources.

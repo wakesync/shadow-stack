@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,15 +12,28 @@ from pathlib import Path
 from typing import Any, cast
 
 from shadow_stack.config import ConfigError, load_config
-from shadow_stack.packs.quint import Table, declarations, execute, safe
+from shadow_stack.packs.quint import (
+    Table,
+    block,
+    declarations,
+    execute,
+    expand,
+    invariant,
+    module_end,
+    safe,
+    split,
+    unwrap,
+)
 
 
-def rules(raw: list[Table], root: Path) -> list[Table]:
+def rules(raw: list[Table], root: Path = Path(".")) -> list[Table]:
     names: set[str] = set()
     for r in raw:
         required = {"name", "logs", "spec", "projection"}
-        if r.keys() - required - {"command", "require_nonempty"} or any(
-            not isinstance(r.get(k), str) or not r[k].strip() for k in required
+        if (
+            not isinstance(cast(object, r), dict)
+            or r.keys() - required - {"command", "require_nonempty"}
+            or any(not isinstance(r.get(k), str) or not r[k].strip() for k in required)
         ):
             raise ConfigError("invalid conform fields")
         if r["name"] in names or type(r.get("require_nonempty", True)) is not bool:
@@ -43,6 +57,8 @@ def scalar(event: Table, mapping: Any) -> str | int | bool:
     value = event[field]
     kind = None if isinstance(mapping, str) else mapping.get("type")
     if kind == "int" and isinstance(value, str):
+        if not re.fullmatch(r"-?[0-9]+", value):
+            raise ValueError("invalid integer")
         value = int(value)
     if type(value) not in (str, int, bool) or (kind and type(value).__name__ != kind):
         raise ValueError(f"invalid field {field}")
@@ -55,7 +71,7 @@ def replay(spec: Path, source: str, states: list[Table]) -> None:
     action = states[-1]["mbt::actionTaken"]
     if (len(states) == 1) != (action == "init"):
         raise ValueError("invalid transition " + action)
-    invs = [k for k in ds["val"] if k.lower().startswith("inv")]
+    invs = [k for k in ds["val"] if invariant(k)]
     if not invs:
         raise ValueError("missing invariant")
 
@@ -63,22 +79,41 @@ def replay(spec: Path, source: str, states: list[Table]) -> None:
         terms: list[str] = []
         for k in ds["var"]:
             v = state[k]
-            literal = cast(Table, v)["#bigint"] if isinstance(v, dict) else json.dumps(v)
+            if isinstance(v, str):
+                if re.search(r'["\\\x00-\x1f\x7f]', v):
+                    raise ValueError("unsafe Quint string")
+                literal = f'"{v}"'
+            elif isinstance(v, dict):
+                literal = cast(Table, v)["#bigint"]
+                if not re.fullmatch(r"-?[0-9]+", literal):
+                    raise ValueError("invalid bigint")
+            elif isinstance(v, bool):
+                literal = json.dumps(v)
+            else:
+                raise ValueError("invalid scalar")
             terms.append(f"{k}' = {literal}" if assignment else f"{k} == {literal}")
         return "all { " + ", ".join(terms) + " }" if assignment else " and ".join(terms)
 
     tests: dict[str, str] = {}
     expected = state_expr(states[-1], False)
-    for edge in dict.fromkeys([action, "step"] if len(states) > 1 else [action]):
-        start = f"({state_expr(states[-2], True)}).then({edge})" if len(states) > 1 else edge
-        tests["transition " + edge] = f"{start}.expect({expected})"
+    if action not in ds["action"] or action == "step":
+        raise ValueError("invalid concrete action")
+    if len(states) > 1:
+        dispatcher = unwrap(ds["action"]["step"])
+        choices = split(dispatcher[2:-1], ",") if block(dispatcher, ("any",)) else [dispatcher]
+        if [action] not in [unwrap(p) for p in choices]:
+            raise ValueError("transition outside step: " + action)
+        start = f"({state_expr(states[-2], True)}).then({action})"
+    else:
+        start = action
+    tests["transition " + action] = f"{start}.expect({expected})"
     for inv in invs:
         tests["invariant " + inv] = f"({state_expr(states[-1], True)}).expect({inv})"
     runs = {f"ssReplay{i}Test": label for i, label in enumerate(tests)}
     body = "\n".join(f"run {name} = {tests[label]}" for name, label in runs.items())
     with tempfile.TemporaryDirectory() as tmp:
         model = Path(tmp) / spec.name
-        model.write_text(source[: source.rindex("}")] + "\n" + body + "\n}\n")
+        model.write_text(source[: module_end(source)] + "\n" + body + "\n}\n")
         proc = subprocess.run(
             [
                 "quint",
@@ -110,7 +145,9 @@ def unique_fields(pairs: list[tuple[str, Any]]) -> Table:
     return result
 
 
-def check(root: Path, r: Table) -> Table:
+def check(
+    root: Path, r: Table, lock_name: str = "verify/contracts.lock", require_lock: bool = False
+) -> Table:
     result: Table = {"name": r["name"], "ok": False, "records": 0}
     try:
         rules([r], root)
@@ -119,19 +156,35 @@ def check(root: Path, r: Table) -> Table:
         ds = declarations(source)
         data = safe(root, r["projection"]).read_bytes()
         result["projection_sha256"] = hashlib.sha256(data).hexdigest()
+        lock = safe(root, lock_name)
+        if require_lock or lock.exists() or lock_name != "verify/contracts.lock":
+            pins = json.loads(
+                safe(root, lock_name + ".projections.json").read_bytes(),
+                object_pairs_hook=unique_fields,
+            )
+            if (
+                pins["lock_sha256"] != hashlib.sha256(lock.read_bytes()).hexdigest()
+                or pins["projections"][r["projection"]] != result["projection_sha256"]
+            ):
+                raise ValueError("projection lock mismatch")
+            result["projection_locked"] = True
+        if "command" not in r:
+            result["replay"] = (
+                "direct step alias or any member; concrete action sampled once (seed 1)"
+            )
         proj = tomllib.loads(data.decode())
         state = cast(Table, proj.get("state", {}))
         if (
             set(proj) != {"action", "state"}
             or not isinstance(proj["action"], str)
-            or not proj["action"]
+            or not proj["action"].strip()
             or not isinstance(proj.get("state"), dict)
             or not state
             or set(state) != set(ds["var"])
         ):
             raise ValueError("invalid projection fields")
         for m in state.values():
-            if isinstance(m, str) and m:
+            if isinstance(m, str) and m.strip():
                 continue
             if (
                 not isinstance(m, dict)
@@ -141,7 +194,9 @@ def check(root: Path, r: Table) -> Table:
                 or cast(Table, m).get("type") not in ("int", "str", "bool")
             ):
                 raise ValueError("invalid projection mapping")
-        for path in sorted(root.glob(r["logs"])):
+        for path in expand(root, r["logs"]):
+            result.pop("line", None)
+            result.pop("step", None)
             rel = str(path.relative_to(root))
             result["log"] = rel
             states: list[Table] = []
@@ -154,7 +209,7 @@ def check(root: Path, r: Table) -> Table:
                     raise ValueError("expected JSON object")
                 event = cast(Table, raw_event)
                 action = event[proj["action"]]
-                if not isinstance(action, str) or action not in ds["action"]:
+                if not isinstance(action, str) or action == "step" or action not in ds["action"]:
                     raise ValueError("invalid action")
                 current = {k: scalar(event, v) for k, v in state.items()}
                 states.append(
@@ -203,8 +258,9 @@ def parser(sub: Any) -> None:
 
 def handle(args: argparse.Namespace, root: Path) -> int:
     cfg = load_config(root, Path(args.config).resolve() if args.config else None)
+    configured = "contracts" in tomllib.loads(cfg.config_path.read_text())
     rows = [
-        check(root, r)
+        check(root, r, cfg.sections["contracts"].lock_file, configured)
         for r in cfg.sections["conform"]
         if args.name is None or args.name == r["name"]
     ]
