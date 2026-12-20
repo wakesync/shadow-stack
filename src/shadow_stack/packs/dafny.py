@@ -64,6 +64,17 @@ def closure(root: Path, paths: set[Path]) -> None:
 
 
 def obligations(tokens: list[str]) -> tuple[int, Counter[tuple[str, str]]]:
+    # Remove entire attributes, including nested collection expressions.
+    plain: list[str] = []
+    depth = 0
+    for i, t in enumerate(tokens):
+        if depth or tokens[i : i + 2] == ["{", ":"]:
+            depth += int(t == "{") - int(t == "}")
+        else:
+            plain.append(t)
+    if depth:
+        raise ValueError("unbalanced attribute")
+    tokens = plain
     starts = [
         i
         for i, t in enumerate(tokens)
@@ -75,14 +86,35 @@ def obligations(tokens: list[str]) -> tuple[int, Counter[tuple[str, str]]]:
     stack: list[str] = []
     scopes: dict[int, str] = {}
     pending = ""
+    constrained = False
+    members = {
+        "lemma",
+        "method",
+        "function",
+        "predicate",
+        "constructor",
+        "ghost",
+        "static",
+        "const",
+        "var",
+        "least",
+        "greatest",
+        "opaque",
+    }
     for j, t in enumerate(tokens):
         if t in {"module", "class", "trait", "datatype", "codatatype", "newtype"}:
             k = j + 1
-            while tokens[k : k + 2] == ["{", ":"]:
-                k = tokens.index("}", k) + 1
             pending = tokens[k] if k < len(tokens) else ""
+            while t == "module" and k + 2 < len(tokens) and tokens[k + 1] == ".":
+                pending += "." + tokens[k + 2]
+                k += 2
+            constrained = t == "newtype"
+        elif constrained and t in members:
+            # A bodyless newtype must not capture the next declaration.
+            pending = ""
         elif t == "{":
-            if tokens[j : j + 2] == ["{", ":"]:
+            # A newtype predicate or witness can contain set literals before its members.
+            if pending and constrained and j + 1 < len(tokens) and tokens[j + 1] not in members:
                 stack.append("")
             else:
                 stack.append(pending)
@@ -92,8 +124,6 @@ def obligations(tokens: list[str]) -> tuple[int, Counter[tuple[str, str]]]:
         scopes[j] = "".join(x + "." for x in stack if x)
     for k, i in enumerate(starts):
         body = tokens[i + 1 : starts[k + 1] if k + 1 < len(starts) else None]
-        while body[:2] == ["{", ":"]:
-            body = body[body.index("}") + 1 :]
         name = body[0] if body else ""
         if tokens[i] == "constructor" and name == "(":
             name = "_ctor"
@@ -142,6 +172,15 @@ def inspect(root: Path, path: Path, c: Table) -> Table:
         errors.append("expect")
     if any(tokens[i : i + 3] == ["{", ":", "axiom"] for i in range(len(tokens))):
         errors.append("axiom-attribute")
+    for i in range(len(tokens)):
+        if (
+            tokens[i : i + 3] == ["{", ":", "extern"]
+            or tokens[i : i + 2] == ["@", "Extern"]
+            or tokens[i] == "@Extern"
+        ):
+            errors.append("extern")
+        if tokens[i : i + 2] == ["witness", "*"]:
+            errors.append("witness *")
     if not count:
         errors.append("no-declarations")
     if c["run_static_precheck"]:

@@ -145,3 +145,26 @@ def test_scoped(tmp_path: Path, source: str, issue: str):
     assert issue in str(result["findings"]) if issue else not result["findings"], result
     if "expected" in source:
         assert not dafny.check(root, dafny.defaults())["findings"]
+
+
+@pytest.mark.skipif(not LIVE, reason="LIVE_PROOFS")
+@pytest.mark.parametrize(
+    "source",
+    [
+        "module A.B { lemma L(x: int) ensures x == x {} }",
+        "lemma {:trigger {1}} L(x: int) ensures x == x {}",
+        "newtype Small = x: int | x in {1, 2} witness 1 { lemma L() ensures (this as int) > 0 {} }",
+        "type Empty = x: int | false witness *\nconst {:extern} c: Empty\nlemma L() ensures false { var x := c; }",
+    ],
+)
+def test_round4(tmp_path: Path, source: str):
+    (tmp_path / "specs").mkdir()
+    (tmp_path / "specs/a.dfy").write_text(source)
+    c = dafny.defaults()
+    if "extern" in source:
+        c["run_static_precheck"] = False
+    result = dafny.check(tmp_path, c)
+    if "extern" in source:
+        assert all(x in str(result["findings"]) for x in ("extern", "witness")), result
+    else:
+        assert not result["findings"], result

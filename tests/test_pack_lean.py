@@ -30,7 +30,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list
     def fake(root: Path, c: dict[str, Any], cmd: list[str]) -> tuple[str, str]:
         calls.append(cmd)
         return "", (Path(__file__).parent / "fixtures/lean_pack/output.txt").read_text().replace(
-            "NONCE", cmd[cmd.index("--run") + 4] if "--run" in cmd else ""
+            "NONCE", cmd[cmd.index("--run") + 5] if "--run" in cmd else ""
         )
 
     monkeypatch.setattr(lean, "run", fake)
@@ -51,9 +51,7 @@ def test_scope(project: tuple[Path, list[list[str]]], monkeypatch: pytest.Monkey
     c["mode"] = "fast"
     r = lean.check(root, c)
     assert (
-        not r["findings"]
-        and r["excluded"] == ["Proofs/Hidden.lean"]
-        and ["lake", "clean"] not in calls
+        not r["findings"] and r["excluded"] == ["Proofs/Hidden.lean"] and ["lake", "clean"] in calls
     )
     c.update(mode="full", require_kernel_replay=True)
     assert lean.check(root, c)["findings"]
@@ -171,7 +169,19 @@ def test_boundaries(
             root,
             {**lean.defaults(), "max_memory_mb": 12288, "pin": "leanprover/lean4:v4.30.0-rc2"},
             evidence,
-            {"Proofs.A": ["theorem", "t"]},
+            {"Proofs": [], "Proofs.A": ["theorem", "t"]},
+            {"module": "Proofs.A", "name": "t"},
+        )
+        # The driver independently rejects the macro's Lean import.
+        assert evidence["findings"] and not evidence["axioms"], evidence
+        source.write_text("theorem t : False := sorryAx False true")
+        subprocess.run(["lake", "build", "Proofs"], cwd=root, check=True)
+        evidence["findings"] = []
+        lean.audit(
+            root,
+            {**lean.defaults(), "pin": "leanprover/lean4:v4.30.0-rc2"},
+            evidence,
+            {"Proofs": [], "Proofs.A": ["theorem", "t"]},
             {"module": "Proofs.A", "name": "t"},
         )
         assert evidence["axioms"] == {"t": ["sorryAx"]}, evidence
@@ -181,7 +191,7 @@ def test_boundaries(
             root,
             {**lean.defaults(), "pin": "leanprover/lean4:v4.30.0-rc2"},
             receipt,
-            {"Proofs.A": ["theorem", "True", ".", "intro"]},
+            {"Proofs": [], "Proofs.A": ["theorem", "True", ".", "intro"]},
             {"module": "Proofs.A", "name": "True.intro"},
         )
         assert receipt["findings"]
@@ -289,7 +299,16 @@ def test_hardened(
             )
         )
         proc = subprocess.run(
-            ["lake", "env", "lean", "--run", str(driver), "Proofs.A", "t", "nonce", "Proofs.A"],
+            [
+                "lean",
+                "--run",
+                str(driver),
+                ".lake/build/lib/lean",
+                "Proofs.A",
+                "t",
+                "nonce",
+                "Proofs.A",
+            ],
             cwd=root,
             text=True,
             capture_output=True,
@@ -307,3 +326,87 @@ def test_lexical_boundaries():
     ) == {"A.B.t", "A.B.u", "v"}
     for word in ["elab", "run_cmd", "addDecl", "initialize", "macro_rules"]:
         assert word in lean.BANNED
+
+
+@pytest.mark.skipif(not LIVE, reason="LIVE_PROOFS")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "shadow",
+        "stale",
+        "quote",
+        "fake",
+        "sorry",
+        "good",
+        "«Lean».Elab",
+        "Lake",
+        "LeanChecker",
+        "LeanIR",
+        "simproc",
+    ],
+)
+def test_round4(project: tuple[Path, list[list[str]]], monkeypatch: pytest.MonkeyPatch, case: str):
+    root, _ = project
+    monkeypatch.undo()
+    (root / "lean-toolchain").write_text("leanprover/lean4:v4.30.0-rc2")
+    (root / "lake-manifest.json").unlink()
+    subprocess.run(["lake", "update"], cwd=root, check=True)
+    a = root / "Proofs/A.lean"
+    proof = "theorem t : True := trivial"
+    quote = 'def s1 := s!"{\'"\'}"'
+    snippets = {
+        "quote": quote + '\nset_option debug.skipKernelTC true\n-- "',
+        "fake": quote[:-1] + ' theorem t "',
+        "sorry": 'def bad : String := s!"{ (sorry : Nat) }"',
+        "good": 'def msg (n : Nat) : String := s!"val={n}"',
+        "simproc": "simproc",
+    }
+    c = lean.defaults()
+    c["mode"] = "fast"
+    if case in {"shadow", "stale"}:
+        a.write_text(proof)
+        lib = root / ".lake/build/lib/lean"
+        obj = lib / "Proofs/A.olean"
+        subprocess.run(["lake", "build", "+Proofs"], cwd=root, check=True)
+        old = obj.read_bytes()
+        if case == "shadow":
+            (lib / "Lean").mkdir()
+            (lib / "Lean/Replay.olean").write_bytes(old)
+
+            def unexpected(*_: object) -> None:
+                pytest.fail("unexpected subprocess")
+
+            monkeypatch.setattr(lean, "run", unexpected)
+            result = lean.check(root, c)
+            assert "unexpected artifact" in str(result["findings"]), result
+        else:
+            a.write_text("theorem t : 2 + 2 = 4 := rfl")
+            subprocess.run(["lake", "build", "+Proofs"], cwd=root, check=True)
+            obj.write_bytes(old)
+            result = lean.check(root, c)
+            assert not result["findings"] and obj.read_bytes() != old, result
+        return
+    text = snippets.get(case, "import " + case)
+    if case == "fake":
+        assert "t" not in lean.declared(lean.lex(text))
+    else:
+        text += "\n" + proof
+    a.write_text(text)
+    result = lean.check(root, c)
+    issue = {
+        "quote": "set_option",
+        "fake": "missing-theorem",
+        "sorry": "sorry",
+        "simproc": "simproc",
+    }.get(case, "import")
+    assert not result["findings"] if case == "good" else issue in str(result["findings"]), result
+
+
+def test_interpolation_boundaries():
+    assert lean.imported(lean.lex("import «Lean».«Elab»"), 1) == "Lean.Elab"
+    assert "sorry" not in lean.lex(r's!"{{sorry}} \" theorem t"')
+    assert "sorry" in lean.lex('s!"{m!"{/- } -/ { x := r#"}"#, y := sorry }}"}"')
+    assert "sorry" in lean.lex('f!"{ -- }\n sorry }"')
+    for text in ['s!"{n"', 's!"{n}', 's!"}"']:
+        with pytest.raises(ValueError):
+            lean.lex(text)

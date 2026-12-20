@@ -53,19 +53,28 @@ def dotted(tokens: list[str], i: int) -> str:
     if i >= len(tokens):
         return ""
     end = i + 1
-    while end + 1 < len(tokens) and tokens[end] == "." and re.fullmatch(NAME, tokens[end + 1]):
+    while (
+        end + 1 < len(tokens)
+        and tokens[end] == "."
+        and re.fullmatch(NAME + r"|«[^»]+»", tokens[end + 1])
+    ):
         end += 2
     return "".join(tokens[i:end])
 
+
+RESERVED = {"Init", "Std", "Lean", "Lake", "LakeMain", "Leanc", "LeanIR", "LeanChecker"}
 
 DRIVER = """import Lean
 import Lean.Replay
 open Lean
 def main (args : List String) : IO Unit := do
-  let mod :: decl :: nonce :: project := args | throw (IO.userError "args")
-  initSearchPath (← findSysroot)
-  let env ← importModules (project.toArray.map fun m => {module := m.toName}) {}
+  let dir :: mod :: decl :: nonce :: project := args | throw (IO.userError "args")
   let lib ← getLibDir (← findSysroot)
+  for m in project do
+    if ["Init", "Std", "Lean", "Lake", "LakeMain", "Leanc", "LeanIR", "LeanChecker"].contains m.toName.getRoot.toString then
+      throw (IO.userError "reserved module")
+  searchPathRef.set [dir, lib]
+  let env ← importModules (project.toArray.map fun m => {module := m.toName}) {}
   let mut trusted : Array Import := #[]
   let mut constants : Std.HashMap Name ConstantInfo := ∅
   for m in env.header.moduleNames, data in env.header.moduleData do
@@ -73,6 +82,7 @@ def main (args : List String) : IO Unit := do
       for ci in data.constants do
         constants := constants.insert ci.name ci
     else
+      unless [`Init, `Std].contains m.getRoot do throw (IO.userError "unsupported import")
       let path ← IO.FS.realPath (← findOLean m)
       unless path.toString.startsWith ((← IO.FS.realPath lib).toString ++ "/") do
         throw (IO.userError "unscanned import")
@@ -87,11 +97,28 @@ def main (args : List String) : IO Unit := do
   unless env.contains n && env.header.moduleNames[idx.toNat]! == mod.toName do
     throw (IO.userError "owner")
   unless (env.find? n).any (·.isTheorem) do throw (IO.userError "not theorem")
-  let (axs, _) ← (collectAxioms n : CoreM _).toIO {fileName := "", fileMap := default} {env}
+  let (axs, _) ← (collectAxioms n : CoreM _).toIO {fileName := "", fileMap := default} {env := checked}
   IO.println (toJson (nonce, axs.map toString)).compress
 """
 
 BANNED = {
+    "simproc",
+    "dsimproc",
+    "builtin_simproc",
+    "builtin_dsimproc",
+    "addDeclCore",
+    "addAndCompile",
+    "modifyEnv",
+    "setEnv",
+    "derive_handler",
+    "builtin_command_elab",
+    "builtin_term_elab",
+    "builtin_tactic_elab",
+    "app_unexpander",
+    "delab",
+    "linter",
+    "env_linter",
+    "run_meta",
     "sorry",
     "admit",
     "sorryAx",
@@ -186,39 +213,75 @@ def lex(source: str) -> list[str]:
         r"""--[^\n]*|"(?:\\.|[^"\\])*"|«[^»]*»|'(?:\\.|[^'\\\n])'|[\w'][\w'₀-₟]*|.""", re.S
     )
     raw = re.compile(r'r(#*)"')
-    while pos < len(source):
-        if source.startswith("/-", pos):
-            depth += 1
-            pos += 2
-            pieces.append(" ")
-        elif depth:
-            if source.startswith("-/", pos):
-                depth -= 1
+
+    def literal(level: int) -> None:
+        nonlocal pos
+        if level > 100:
+            raise ValueError("nested interpolation limit")
+        while pos < len(source):
+            if source.startswith(("{{", "}}", "\\"), pos):
                 pos += 2
+            elif source[pos] == "{":
+                pos += 1
+                pieces.append(" ")
+                scan(level)
+            elif source[pos] == "}":
+                raise ValueError("unbalanced interpolation")
+            elif source[pos] == '"':
+                pos += 1
+                return
             else:
                 pos += 1
-        elif m := raw.match(source, pos):
-            close = '"' + m[1]
-            end = source.find(close, m.end())
-            if end < 0:
-                raise ValueError("unterminated raw string")
-            pos = end + len(close)
-            pieces.append(' "" ')
-        else:
-            m = token.match(source, pos)
-            if not m or m[0] in {'"', "«"}:
-                raise ValueError("invalid literal")
-            pieces.append(m[0])
-            pos = m.end()
-    if depth:
-        raise ValueError("unterminated comment")
+        raise ValueError("unterminated interpolation")
+
+    def scan(level: int) -> None:
+        nonlocal pos, depth
+        braces = 0
+        while pos < len(source):
+            if source.startswith("/-", pos):
+                depth += 1
+                pos += 2
+                pieces.append(" ")
+            elif depth:
+                if source.startswith("-/", pos):
+                    depth -= 1
+                    pos += 2
+                else:
+                    pos += 1
+            elif m := raw.match(source, pos):
+                close = '"' + m[1]
+                end = source.find(close, m.end())
+                if end < 0:
+                    raise ValueError("unterminated raw string")
+                pos = end + len(close)
+                pieces.append(' "" ')
+            elif source.startswith('!"', pos):
+                pos += 2
+                pieces.append(' "" ')
+                literal(level + 1)
+            else:
+                m = token.match(source, pos)
+                if not m or m[0] in {'"', "«"}:
+                    raise ValueError("invalid literal")
+                if level:
+                    braces += int(m[0] == "{") - int(m[0] == "}")
+                    if braces < 0:
+                        pos = m.end()
+                        pieces.append(" ")
+                        return
+                pieces.append(m[0])
+                pos = m.end()
+        if depth or level:
+            raise ValueError("unterminated comment or interpolation")
+
+    scan(0)
     return [t.text for t in _lex_lean("".join(pieces))]
 
 
 def imported(tokens: list[str], i: int) -> str:
     while i < len(tokens) and tokens[i] in {"all", "public", "private", "meta"}:
         i += 1
-    return dotted(tokens, i).strip("«»")
+    return ".".join(x.strip("«»") for x in dotted(tokens, i).split("."))
 
 
 def declared(tokens: list[str]) -> set[str]:
@@ -273,17 +336,26 @@ def graph(root: Path, c: Table, r: Table) -> dict[str, list[str]]:
         tokens = lex(p.read_text(encoding="utf-8"))
         if p.is_relative_to(base):
             module = ".".join(p.relative_to(base).with_suffix("").parts)
+            if (
+                module.split(".")[0] in RESERVED
+                or not re.fullmatch(NAME, module)
+                or module in modules
+            ):
+                raise ValueError("invalid project module:" + module)
             modules[module] = tokens
             paths[module] = rel
             edges[module] = [imported(tokens, i + 1) for i, t in enumerate(tokens) if t == "import"]
         for i, t in enumerate(tokens):
             if (
-                (t == "import" and imported(tokens, i + 1).split(".")[0] == "Lean")
-                or tokens[i : i + 2] == ["#", "eval"]
+                tokens[i : i + 2] == ["#", "eval"]
                 or t.strip("«»") in BANNED
                 or (t == "set_option" and dotted(tokens, i + 1) not in SAFE_OPTIONS)
             ):
                 r["findings"].append(f"{rel}:{t}")
+    for owner, imports in edges.items():
+        for dep in imports:
+            if dep not in modules and dep.split(".")[0] not in {"Init", "Std"}:
+                r["findings"].append(f"{paths[owner]}:import:{dep}")
     pending = list(c["targets"])
     seen: set[str] = set()
     while pending:
@@ -299,6 +371,31 @@ def graph(root: Path, c: Table, r: Table) -> dict[str, list[str]]:
     r["excluded"] = sorted(paths[m] for m in modules.keys() - seen)
     r["reachable"] = sorted(seen)
     return {m: modules[m] for m in seen}
+
+
+def artifacts(root: Path, modules: dict[str, list[str]]) -> Path:
+    lib = root / ".lake/build/lib/lean"
+    for parent in (lib, *lib.parents):
+        if parent == root:
+            break
+        if parent.is_symlink():
+            raise ValueError("symlink in build path")
+    allowed = {m.replace(".", "/") for m in modules if m.split(".")[0] not in RESERVED}
+
+    def visit(folder: Path) -> None:
+        for path in folder.iterdir():
+            if path.is_symlink():
+                raise ValueError("symlink in build tree")
+            if path.is_dir():
+                visit(path)
+            elif (
+                path.parent.relative_to(lib) / path.name.split(".", 1)[0]
+            ).as_posix() not in allowed:
+                raise ValueError("unexpected artifact:" + str(path))
+
+    if lib.exists():
+        visit(lib)
+    return lib
 
 
 def audit(root: Path, c: Table, r: Table, modules: dict[str, list[str]], claim: Table) -> None:
@@ -330,13 +427,12 @@ def audit(root: Path, c: Table, r: Table, modules: dict[str, list[str]], claim: 
             root,
             c,
             [
-                "lake",
-                "env",
-                "lean",
+                shutil.which("lean") or "lean",
                 f"-j{c['max_jobs']}",
                 f"-M{c['max_memory_mb']}",
                 "--run",
                 str(driver),
+                str(artifacts(root, modules)),
                 module,
                 name,
                 nonce,
@@ -394,11 +490,11 @@ def check(root: Path, c: Table) -> Table:
             return r
         targets = c["targets"]
         full = c["mode"] == "full"
-        commands = (
-            [["lake", "clean"], ["lake", "build", *targets]]
-            if full
-            else [["lake", "build", *["+" + t for t in targets]]]
-        )
+        artifacts(root, modules)
+        # Lake traces do not authenticate existing outputs. Fast mode limits
+        # the targets, but must start from clean artifacts just like full mode.
+        build_targets = targets if full else ["+" + t for t in targets]
+        commands = [["lake", "clean"], ["lake", "build", *build_targets]]
         if full or c["require_kernel_replay"]:
             r["kernel_replay"] = "unavailable"
             if shutil.which("lean4checker"):
@@ -419,6 +515,7 @@ def check(root: Path, c: Table) -> Table:
                     f.write(f'{key}=["-j{c["max_jobs"]}","-M{c["max_memory_mb"]}"]\n' + raw)
                     f.flush()
                     err, out = run(root, c, ["lake", "-f", Path(f.name).name, *cmd[1:]])
+                artifacts(root, modules)
                 if re.search(
                     r"declaration uses .sorry.|warning:.*(?:sorry|axiom|unsafe|skipKernelTC)",
                     out,

@@ -59,6 +59,7 @@ def validate(raw: Table, base: Table) -> Table:
 def run(root: Path, c: Table, cmd: list[str], source: str = "") -> tuple[str, str]:
     env = os.environ.copy()
     if "max_jobs" in c:
+        env.pop("LEAN_PATH", None)
         env["ELAN_TOOLCHAIN"] = c["pin"]
         env["LEAN_NUM_THREADS"] = str(c["max_jobs"])
     try:
