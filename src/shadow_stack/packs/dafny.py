@@ -121,7 +121,12 @@ def obligations(tokens: list[str]) -> tuple[int, Counter[tuple[str, str]]]:
             pending = ""
         elif t == "{":
             # A newtype predicate or witness can contain set literals before its members.
-            if pending and constrained and j + 1 < len(tokens) and tokens[j + 1] not in members:
+            if (
+                pending
+                and constrained
+                and j + 1 < len(tokens)
+                and tokens[j + 1] not in (members - {"var"})
+            ):
                 stack.append("")
             else:
                 stack.append(pending)

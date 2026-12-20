@@ -161,6 +161,16 @@ BANNED = {
     "elab_rules",
     "macro",
     "macro_rules",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "mixfix",
+    "declare_syntax_cat",
+    "binder_predicate",
+    "bv_decide?",
     "syntax",
     "run_cmd",
     "initialize",
@@ -399,6 +409,7 @@ def graph(root: Path, c: Table, r: Table) -> dict[str, list[str]]:
                 (t == "#" and i + 1 < len(tokens) and tokens[i + 1] in HASH_COMMANDS)
                 or (attr_depth and t.strip("«»") in ATTRIBUTE_HOOKS)
                 or t.strip("«»") in BANNED
+                or (t == "bv_decide" and tokens[i + 1 : i + 2] == ["?"])
                 or (t == "set_option" and dotted(tokens, i + 1) not in SAFE_OPTIONS)
             ):
                 r["findings"].append(f"{rel}:{t}")
@@ -520,6 +531,7 @@ open Lean Parser
 
 def banned : List String := $BANNED
 def hooks : List String := $HOOKS
+def safeOptions : List String := $SAFE_OPTIONS
 
 partial def inspectTree (mods : List String) (s : Syntax) (attr := false) : IO Unit := do
   let checkWord := fun (word : String) => do
@@ -537,7 +549,11 @@ partial def inspectTree (mods : List String) (s : Syntax) (attr := false) : IO U
       let dep := s[4].getId
       unless dep.getRoot == `Init || dep.getRoot == `Std || mods.contains dep.toString do
         throw (IO.userError s!"invalid import: {dep}")
-    for child in children do
+    let isOption := [``Command.set_option, ``Term.set_option, ``Tactic.set_option].contains kind
+    if isOption then
+      unless s[1].isIdent && safeOptions.contains s[1].getId.toString do
+        throw (IO.userError "forbidden option")
+    for child in (if isOption then children.drop 1 else children) do
       inspectTree mods child (attr || kind == ``Term.attrInstance)
 
 unsafe def main (args : List String) : IO Unit := do
@@ -559,6 +575,7 @@ def syntax_audit(root: Path, c: Table, base: Path) -> None:
     script = SYNTAX_AUDIT.replace("$BANNED", json.dumps(sorted(banned))).replace(
         "$HOOKS", json.dumps(sorted(ATTRIBUTE_HOOKS))
     )
+    script = script.replace("$SAFE_OPTIONS", json.dumps(sorted(SAFE_OPTIONS)))
     with tempfile.NamedTemporaryFile(mode="w", suffix=".lean", encoding="utf-8") as f:
         f.write(script)
         f.flush()

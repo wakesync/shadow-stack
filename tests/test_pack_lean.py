@@ -45,6 +45,28 @@ def test_ban(project: tuple[Path, list[list[str]]], bad: str):
     assert lean.check(root, lean.defaults())["findings"]
 
 
+def test_token_policy(project: tuple[Path, list[list[str]]]):
+    root, calls = project
+    source = root / "Proofs/A.lean"
+    for keyword in [
+        "notation",
+        "infix",
+        "infixl",
+        "infixr",
+        "prefix",
+        "postfix",
+        "mixfix",
+        "declare_syntax_cat",
+        "binder_predicate",
+        "bv_decide?",
+    ]:
+        source.write_text(f"theorem t : True := by {keyword}")
+        assert lean.check(root, lean.defaults())["findings"], keyword
+        assert not calls
+    source.write_text("theorem t : True := by bv_decide")
+    assert not lean.check(root, lean.defaults())["findings"]
+
+
 def test_scope(project: tuple[Path, list[list[str]]], monkeypatch: pytest.MonkeyPatch):
     root, calls = project
     c = lean.defaults()
@@ -499,7 +521,17 @@ def test_round6(project: tuple[Path, list[list[str]]], monkeypatch: pytest.Monke
     a = root / "Proofs/A.lean"
     claim = "\ntheorem t : True := trivial"
     marker = '\n#eval IO.FS.writeFile "marker" "bad"\n'
-    cases = ["#guard true"]
+    cases = [
+        "#guard true",
+        'notation "zz--" => (1 : Nat)\ndef z := zz-- ' + marker.strip(),
+        'local infixl:65 " ++! " => Nat.add',
+        'prefix:70 "zz" => Nat.succ',
+        'postfix:70 "zz" => Nat.succ',
+        'binder_predicate x "zz" y => x = y',
+        "example : True := by bv_decide?",
+        "set_option debug.skipKernelTC true",
+        "set_option maxHeartbeats 400000 in " + marker.strip(),
+    ]
     for fn in ["panic!", "getX!", "m!", "X.s!", "f!"]:
         prefix = {
             "panic!": "",
@@ -539,6 +571,16 @@ def test_round6(project: tuple[Path, list[list[str]]], monkeypatch: pytest.Monke
                 lean.syntax_audit(root, {**lean.defaults(), "pin": pin}, root)
             assert not (root / "marker").exists()
     assert not builds, builds
+    for text in [
+        "set_option maxHeartbeats 400000" + claim,
+        "set_option autoImplicit false in" + claim,
+        "set_option warningAsError true" + claim,
+        "theorem t : True := by\n  set_option maxRecDepth 1000 in\n  trivial",
+        "theorem t : True := set_option maxRecDepth 1000 in trivial",
+    ]:
+        a.write_text(text)
+        result = lean.check(root, lean.defaults())
+        assert not result["findings"], (text, result)
     (root / "Proofs.lean").write_text("import Proofs.A\nimport Proofs.Hidden")
     (root / "Proofs/B.lean").write_text("module\npublic def b := 1")
     (root / "Proofs/Hidden.lean").write_text("module\nimport all Proofs.B")

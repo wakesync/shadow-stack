@@ -34,7 +34,13 @@ files and both pin hashes. Symlinks fail the project walk; `.lake`, `.git` and
 Use a dependency-free manifest and declarative library-only Lake project.
 Executable `lakefile.lean`, custom build paths, target source overrides,
 precompilation, `Lean` imports, syntax quotations and metaprogramming commands
-are rejected. Lean options are limited to `maxHeartbeats`,
+are rejected. The pre-build syntax audit parses against `Init` only, without
+elaborating project files. Plain imports such as `Std.Data.HashMap` work, but
+syntax requiring `Std` extensions fails closed. Files may not introduce tokens
+via `notation`, `infix` variants, `prefix`, `postfix`, `mixfix`,
+`declare_syntax_cat` or `binder_predicate`.
+
+Supported `set_option` names (`SAFE_OPTIONS`) are limited to `maxHeartbeats`,
 `maxRecDepth`, `autoImplicit` and `warningAsError`. Leave at least one package
 `weakLeanArgs` or `moreLeanArgs` unset: a temporary sibling Lake config injects
 `-j2 -M4096` (defaults `max_jobs`, `max_memory_mb`) into project compilation.
