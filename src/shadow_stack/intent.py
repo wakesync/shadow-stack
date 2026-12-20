@@ -51,11 +51,30 @@ def _identity(root: Path, cfg: PatchGuardConfig, head: str, source: str) -> str:
     elif source == "git-signer":
         # Include conditional includes and linked-worktree config, not just .git/config.
         fields = _git_ok(
-            root, ["config", "--includes", "--show-scope", "--name-only", "-z", "--list"]
+            root, ["config", "--includes", "--show-scope", "--show-origin", "-z", "--list"]
         ).split(b"\0")
-        for scope, key in zip(fields[::2], fields[1::2], strict=False):
-            if scope in (b"local", b"worktree") and key.lower().startswith(b"gpg."):
-                raise ValueError("Repository-local signing configuration is not trusted")
+        checkout = root.resolve()
+
+        def trusted_file(raw: bytes) -> bool:
+            path = Path(os.fsdecode(raw))
+            return path.is_absolute() and not path.resolve().is_relative_to(checkout)
+
+        for scope, origin, entry in zip(fields[:-1:3], fields[1::3], fields[2::3], strict=True):
+            key, _, value = entry.partition(b"\n")
+            key = key.lower()
+            if not key.startswith(b"gpg."):
+                continue
+            if (
+                scope not in (b"global", b"system")
+                or not origin.startswith(b"file:")
+                or not trusted_file(origin[5:])
+            ):
+                raise ValueError("Repository-local or untrusted signing configuration")
+            if key in (
+                b"gpg.ssh.allowedsignersfile",
+                b"gpg.ssh.revocationfile",
+            ) and not trusted_file(value):
+                raise ValueError("Untrusted SSH signing file path")
         signature = (
             _git_ok(root, ["log", "-1", "--no-show-signature", "--format=%G?%n%GS", head, "--"])
             .decode()

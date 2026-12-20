@@ -131,6 +131,30 @@ def test_git_signer_with_signature_display(tmp_path: Path, monkeypatch: pytest.M
     git(root, "config", "--global", "gpg.ssh.allowedSignersFile", str(allowed))
     intent.create(root, cfg, base, head, "review", None)
     assert intent.verify(root, cfg, base, head) == {"oracle"}
+    option = "gpg.ssh.allowedSignersFile"
+    for overrides in [
+        {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": option, "GIT_CONFIG_VALUE_0": str(allowed)},
+        {"GIT_CONFIG_PARAMETERS": f"'{option}={allowed}'"},
+    ]:
+        with monkeypatch.context() as env:
+            for name, value in overrides.items():
+                env.setenv(name, value)
+            with pytest.raises(ValueError, match="untrusted signing"):
+                intent.verify(root, cfg, base, head)
+    evil = root / "evil.cfg"
+    git(root, "config", "--file", str(evil), option, str(allowed))
+    git(root, "config", "--global", "include.path", str(evil))
+    with pytest.raises(ValueError, match="untrusted signing"):
+        intent.verify(root, cfg, base, head)
+    git(root, "config", "--global", "--unset", "include.path")
+    (root / "allowed_signers").write_bytes(allowed.read_bytes())
+    for setting in (option, "gpg.ssh.revocationFile"):
+        for value in ("allowed_signers", str(root / "allowed_signers")):
+            git(root, "config", "--global", setting, value)
+            with pytest.raises(ValueError, match="Untrusted SSH"):
+                intent.verify(root, cfg, base, head)
+        git(root, "config", "--global", "--unset", setting)
+        git(root, "config", "--global", option, str(allowed))
     git(root, "config", "gpg.ssh.program", "ssh-keygen")
     with pytest.raises(ValueError, match="Repository-local"):
         intent.verify(root, cfg, base, head)

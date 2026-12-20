@@ -10,7 +10,9 @@ import os
 import re
 import shutil
 import stat
+import unicodedata
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
@@ -901,26 +903,68 @@ def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str
             entry = parent
         return False
 
-    # Avoid following unrelated links outside the checkout. A wildcard before
-    # the next separator may still match an ancestor of a frozen entry.
-    def possible_ancestor(rel: str) -> bool:
-        for pattern in patterns:
-            prefix = pattern.lstrip("/")[: len(rel) + 1]
-            if prefix == rel + "/" or any(c in prefix for c in "*?["):
-                return True
-        return False
+    def segments(value: str) -> list[str]:
+        normalized = unicodedata.normalize("NFC", value.replace("\\", "/")).casefold()
+        return [part for part in normalized.split("/") if part not in ("", ".")]
 
-    # Track ancestors per logical path so aliases still get their own glob checks.
-    pending = [(root, frozenset[tuple[int, int]](), False)]
-    while pending:
-        path, ancestors, inherited = pending.pop()
-        rel = path.relative_to(root).as_posix()
-        frozen = inherited or (path != root and path_matches_any(rel, patterns))
-        try:
-            if not frozen and path.is_symlink() and not possible_ancestor(rel):
+    globs = [segments(p.strip()) for p in patterns]
+
+    def possible_ancestor(rel: str) -> tuple[bool, bool]:
+        """Return (possible, concrete), distinguishing recursive wildcard reach."""
+        parts = segments(rel)
+        recursive = False
+        for glob in globs:
+            for part, token in zip(parts, glob, strict=False):
+                if token == "**":
+                    recursive = True
+                    break
+                if not fnmatchcase(part, token):
+                    break
+            else:
+                if len(parts) < len(glob):
+                    return True, True
+        return recursive, False
+
+    def resolve_entry(path: Path) -> tuple[Path, bool]:
+        # Parent is already physical. Expand components before interpreting '..'.
+        current = path.parent
+        remaining = [path.name]
+        replaceable = False
+        hops = 0
+        while remaining:
+            part = remaining.pop()
+            if part == "..":
+                current = current.parent
                 continue
+            current /= part
+            if stat.S_ISLNK(current.lstat().st_mode):
+                hops += 1
+                if hops > 40:
+                    raise OSError("Too many symlink hops")
+                replaceable |= writable(current)
+                remaining.extend(reversed(current.readlink().parts))
+                current = current.parent
+        return current, replaceable
+
+    visited: set[tuple[int, int, bool, bool, str]] = set()
+    pending = [(root, "", frozenset[tuple[int, int]](), False, False)]
+    for _ in range(100_000):
+        if not pending:
+            break
+        path, rel, ancestors, inherited, replaceable = pending.pop()
+        frozen = inherited or bool(rel and path_matches_any(rel, patterns))
+        possible, concrete = possible_ancestor(rel) if rel else (True, True)
+        required = frozen or concrete
+        if not frozen and not possible:
+            continue
+        try:
+            if path.is_symlink():
+                path, unsafe = resolve_entry(path)
+                if not required and not path.is_relative_to(root):
+                    continue
+                replaceable |= unsafe
             info = path.stat()
-            if frozen and (writable(path) or writable(path.resolve(strict=True))):
+            if frozen and (replaceable or writable(path)):
                 warnings.append(
                     f"Frozen path {rel} is writable by lane_user {user} (ownership allows chmod)"
                 )
@@ -928,12 +972,22 @@ def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str
                 continue
             identity = (info.st_dev, info.st_ino)
             if identity in ancestors:
-                warnings.append(f"Cannot inspect frozen path {rel}: directory cycle")
+                if required:
+                    warnings.append(f"Cannot inspect frozen path {rel}: directory cycle")
                 continue
+            # Concrete aliases can have distinct remaining patterns.
+            state = (*identity, frozen, replaceable, rel if concrete and not frozen else "")
+            if state in visited:
+                continue
+            visited.add(state)
             seen = ancestors | {identity}
             for child in path.iterdir():
                 if frozen or child.name not in {".git", ".venv", "node_modules", "__pycache__"}:
-                    pending.append((child, seen, frozen))
+                    name = f"{rel}/{child.name}" if rel else child.name
+                    pending.append((child, name, seen, frozen, replaceable))
         except (OSError, RuntimeError):
-            warnings.append(f"Cannot inspect frozen path {rel}")
+            if required:
+                warnings.append(f"Cannot inspect frozen path {rel}")
+    if pending:
+        warnings.append("Frozen path inspection truncated at visit limit")
     return tuple(warnings)

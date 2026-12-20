@@ -260,3 +260,59 @@ def test_divergent_spec_range_uses_merge_base_only_for_three_dots(tmp_path: Path
 def test_registry_boundaries(tmp_path: Path, suffix: str) -> None:
     before = "schema_version = 1\n"
     check_edit(tmp_path, "verify/mutation_targets.toml", before, before + suffix)
+
+
+@pytest.mark.parametrize(
+    ("name", "pattern"), [("Verify", "verify/oracle"), ("verify", "./verify/oracle")]
+)
+def test_lane_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, pattern: str
+) -> None:
+    other_lane(monkeypatch)
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "oracle").touch()
+    target.chmod(0o707)
+    (root / name).symlink_to(target)
+    assert any("writable" in w for w in lane_warnings(root, "lane", (pattern,)))
+
+
+@pytest.mark.parametrize("pattern", ["verify/*", "verify/**", "**/oracle"])
+def test_lane_bounded_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pattern: str) -> None:
+    import time
+
+    other_lane(monkeypatch)
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "oracle").touch()
+    (outside / "oracle").chmod(0o606)
+    (root / "sys").symlink_to(outside)
+    (root / "docs").mkdir()
+    (root / "docs/dangling_link").symlink_to("missing")
+    (root / "scratch").mkdir()
+    (root / "scratch/loop").symlink_to(".")
+    for i in range(17):
+        node = root / str(i)
+        node.mkdir()
+        if i:
+            for name in ("a", "b"):
+                (node / name).symlink_to(root / str(i - 1))
+    start = time.monotonic()
+    assert not lane_warnings(root, "lane", (pattern,))
+    assert time.monotonic() - start < 1
+
+
+def test_lane_intermediate_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    other_lane(monkeypatch)
+    for name in ("verify", "mid", "safe"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "safe/target").touch()
+    (tmp_path / "verify/oracle").symlink_to("../mid/link2")
+    (tmp_path / "mid/link2").symlink_to("../safe/target")
+    assert not lane_warnings(tmp_path, "lane", ("verify/oracle",))
+    (tmp_path / "mid").chmod(0o707)
+    assert any("writable" in w for w in lane_warnings(tmp_path, "lane", ("verify/oracle",)))
