@@ -350,7 +350,7 @@ def definition_offsets(
                 result["dispatch"][str(start["index"])] = [str(end["index"] + 1)]
 
         def expand_ref(
-            node: Table, env: dict[int, str], seen: tuple[int, ...]
+            node: Table, env: dict[int, str], seen: tuple[int, ...], constants: bool = False
         ) -> tuple[Table, dict[int, str], tuple[int, ...]]:
             while True:
                 if node["kind"] == "let" and node["opdef"]["qualifier"] in (
@@ -362,7 +362,12 @@ def definition_offsets(
                     node = node["expr"]
                     continue
                 ref = target(node)
-                if ref.get("qualifier") not in ("val", "pureval", "def", "puredef"):
+                if ref.get("id") in env or ref.get("qualifier") not in (
+                    "val",
+                    "pureval",
+                    "def",
+                    "puredef",
+                ):
                     return node, env, seen
                 if ref["id"] in seen:
                     raise ValueError("cyclic Quint helper")
@@ -371,7 +376,7 @@ def definition_offsets(
                     if node["kind"] != "app":
                         return node, env, seen
                     env = env | {
-                        p["id"]: render(arg, env, seen)
+                        p["id"]: render(arg, env, seen, constants)
                         for p, arg in zip(body["params"], node["args"], strict=True)
                     }
                     body = body["expr"]
@@ -387,10 +392,10 @@ def definition_offsets(
             ref = target(node)
             if ref.get("id") in env:
                 return "(" + env[ref["id"]] + ")"
-            if constants and ref.get("qualifier") in ("val", "pureval"):
-                if ref["id"] in seen:
-                    raise ValueError("cyclic Quint constant")
-                return "(" + render(ref["expr"], env, (*seen, ref["id"]), True) + ")"
+            if constants and ref.get("qualifier") in ("val", "pureval", "def", "puredef"):
+                inner, bound, stack = expand_ref(node, env, seen, True)
+                if inner is not node:
+                    return "(" + render(inner, bound, stack, True) + ")"
             if ref and defs.get(ref.get("name", ""), {}).get("id") != ref.get("id"):
                 inner, bound, stack = expand_ref(node, env, seen)
                 if inner is not node:
@@ -399,7 +404,7 @@ def definition_offsets(
                     raise ValueError("inaccessible Quint reference: " + ref["name"])
             # Eliminate local helpers before splicing arguments into their scope.
             if node["kind"] == "let":
-                inner, bound, stack = expand_ref(node, env, seen)
+                inner, bound, stack = expand_ref(node, env, seen, constants)
                 if inner is node:
                     raise ValueError("unsupported binding in Quint helper")
                 return "(" + render(inner, bound, stack, constants) + ")"
@@ -460,7 +465,7 @@ def definition_offsets(
                 return [p for a in args for p in flatten(a, seen, env, neg)]
 
             def truth(arg: Table) -> bool | None:
-                inner, bound, stack = expand_ref(arg, env, seen)
+                inner, bound, stack = expand_ref(arg, env, seen, True)
                 raw = render(inner, bound, stack, constants=True)
                 return constant([t.text for t in _lex_quint(raw)])
 

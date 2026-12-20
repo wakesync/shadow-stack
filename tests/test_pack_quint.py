@@ -413,6 +413,9 @@ def case_round4_wrappers(tmp_path: Path):
         "h(x)",
         "g(x)",
         "(x >= 0 and x >= -100) iff not(F)",
+        "(x >= 0 and x >= -100) iff neg(F)",
+        "(x >= 0 and x >= -100) iff not(idb(F))",
+        "(x >= 0 and x >= -100) iff not(neg(T))",
         "not(F) implies (x >= 0 and x >= -100)",
         "(x >= 0 and x >= -100) or (F and T)",
         "not(if (x >= 0) not(x >= -100) else true)",
@@ -440,7 +443,8 @@ def case_round4_wrappers(tmp_path: Path):
     ]
     src = CLEAN.replace(
         "val inv = x >= 0",
-        "val T = true val F = false\n def h(v) = v >= 0 and true\n def g(v) = v >= 0 and v >= -100\n val y = 1\n"
+        "pure val T = true pure val F = false\n pure def neg(b) = not(b) pure def idb(b) = b\n"
+        "def h(v) = v >= 0 and true\n def g(v) = v >= 0 and v >= -100\n val y = 1\n"
         + "\n".join(f"val inv{i} = {e}" for i, e in enumerate(cases)),
     )
     path.write_text(src)
@@ -597,6 +601,13 @@ def case_local_capture(tmp_path: Path, dead: bool):
         val invB = w >= 0 and h(w)
         val invC = w >= 0 and Set(x).forall(y => { val a = y; Set(1).forall(y => a == y) })
         val invPair = x >= 0 and pair(x)
+        def localPair(v) = Set((5, 6)).forall(((a, b)) => { val c = a; v < c and v < b })
+        val invHelper = x >= 0 and localPair(x)
+        val invVal = x >= 0 and Set((5, 6)).forall(((a, b)) => { val c = a; x < c and x < b })
+        val invDef = x >= 0 and Set((5, 6)).forall(((a, b)) => { def f(k) = a; x < f(0) and x < b })
+        val invShadow = w >= 0 and {
+          val a = x; Set((1, 2)).forall(((x, y)) => { val z = y; a == x and z == 2 })
+        }
         """
     path.write_text(src.replace("val inv = x >= 0", model))
     errors = q.audit(path, BOUNDS | {"max_steps": 0, "max_samples": 1000})
