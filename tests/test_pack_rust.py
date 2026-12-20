@@ -543,6 +543,12 @@ _HIDDEN = "mod hidden { fn unused() {} " + _BAD + " }"
         "#[allow(warnings, clippy::all)] " + _HIDDEN,
         "#[cfg_attr(all(), allow(warnings, clippy::all))] " + _HIDDEN,
         "#[expect(clippy::eq_op)] " + _BAD,
+        '#[clippy::msrv = "1.31"] pub mod m { '
+        "pub fn in_range(x: i32) -> bool { x >= 0 && x <= 10 } }",
+        '#[cfg_attr(all(), clippy::msrv = "1.31")] pub mod m {}',
+        "#[cfg(not(clippy))] pub mod real;",
+        "#[cfg(clippy)] pub mod fake {}",
+        "#[cfg_attr(clippy, cfg(any()))] " + _BAD,
     ],
 )
 def test_outer_suppression(crate: Path, source: str):
@@ -569,6 +575,17 @@ def test_outer_suppression(crate: Path, source: str):
         "macro_rules! m { ($($t:tt)*) => { #[cfg_attr(all(), $($t)*)] fn f() {} }; } "
         "m!(allow(warnings));",
         "macro_rules! m { ($a:meta) => { mod inner { #![$a] fn f() {} } }; } m!(allow(warnings));",
+        'macro_rules! m { ($b:tt) => { #$b pub mod evil; }; } m!([path = "../target/evil.rs"]);',
+        "macro_rules! m { ($b:tt) => { #$b pub fn bad() { let x = 1; } }; } "
+        "m!([allow(warnings, clippy::all)]);",
+        "macro_rules! m { ($b:tt) => { pub mod inner { #!$b fn unused() {} } }; } "
+        "m!([allow(warnings, clippy::all)]);",
+        "macro_rules! m { ($h:tt, $b:tt) => { $h $b fn unused() {} }; } "
+        "m!(#, [allow(warnings, clippy::all)]);",
+        "macro_rules! m { ($h:tt, $a:ident) => { $h [$a(warnings)] fn unused() {} }; } m!(#, allow);",
+        "macro_rules! m { ($h:tt) => { $h [allow(warnings)] fn unused() {} }; } m!(#);",
+        "macro_rules! m { ($h:tt) => { mod x { $h ! [allow(warnings)] fn unused() {} } }; } m!(#);",
+        'macro_rules! m { ($h:tt) => { $h [path = "../target/evil.rs"] mod inner; }; } m!(#);',
         'include!("../target/evil.rs");',
         'pub const TEXT: &str = include_str!("inner.txt");',
         'pub const DATA: &[u8] = include_bytes!("inner.txt");',
@@ -602,6 +619,20 @@ def test_clippy_msrv(crate: Path, table: str):
     manifest.write_text(text + 'rust-version = "1.31"\n')
     with pytest.raises(ValueError, match="manifest rust-version"):
         rust.check(crate, rust.Policy(), "clippy")
+
+
+@pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
+def test_clippy_hash_literals(crate: Path):
+    source = """#[deny(clippy::all)]
+pub fn f() {
+    let r#type = (r#"#"#, br#"#"#, cr#"#"#, '#', b'#');
+    let _ = r#type;
+}"""
+    for tool in ("clippy", "verus", "kani"):
+        rust.scan(tool, "fn main() {}")
+        rust.scan(tool, source)
+    (crate / "src/lib.rs").write_text(source)
+    assert rust.check(crate, rust.Policy(), "clippy") == [1]
 
 
 @pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")

@@ -80,6 +80,10 @@ def scan(tool: str, source: str) -> None:
         # Include macros may be imported by alias or forwarded as macro arguments.
         if token in {"include", "include_str", "include_bytes"}:
             raise ValueError("unscanned Rust input: " + token)
+        # A standalone hash can be spliced into an attribute by a macro.
+        following = tokens[i + 1 : i + 2]
+        if token == "#" and following != ["["] and tokens[i + 1 : i + 3] != ["!", "["]:
+            raise ValueError("unscanned Rust input: #")
         if token == "[" and (
             depth or tokens[i - 1 : i] == ["#"] or tokens[i - 2 : i] == ["#", "!"]
         ):
@@ -88,10 +92,13 @@ def scan(tool: str, source: str) -> None:
             continue
         if token == "]":
             depth -= 1
-        following = tokens[i + 1 : i + 2]
         if token == "$" or (token == "path" and following == ["="]):
             raise ValueError("unscanned Rust input: " + token)
-        if tool == "clippy" and token in {"allow", "expect"} and following == ["("]:
+        if tool == "clippy" and (
+            (token in {"allow", "expect"} and following == ["("])
+            or (token == "msrv" and following == ["="])
+            or (token == "clippy" and following != ["::"])
+        ):
             raise ValueError("Rust lint suppression")
     if tool == "clippy":
         return
