@@ -378,7 +378,10 @@ def audit_tables(root: Path, base: Path, data: dict[str, Any]) -> None:
                     isinstance(lint, dict) and cast(dict[str, Any], lint).get("level") == "allow"
                 ):
                     raise ValueError("manifest lint suppression")
-    groups = [data.get("replace", {}), *data.get("patch", {}).values()]
+    patches = data.get("patch", {})
+    if any(name != "crates-io" for name in patches):
+        raise ValueError("unscanned Cargo dependency: patch registry")
+    groups = [data.get("replace", {}), *patches.values()]
     for table in (data, workspace, *data.get("target", {}).values()):
         for name in (
             "dependencies",
@@ -390,9 +393,12 @@ def audit_tables(root: Path, base: Path, data: dict[str, Any]) -> None:
             groups.append(table.get(name, {}))
     for group in groups:
         for dep in group.values():
-            if isinstance(dep, dict) and "git" in dep:
-                raise ValueError("unscanned Cargo dependency: git")
-            if isinstance(dep, dict) and "path" in dep:
+            if not isinstance(dep, dict):
+                continue
+            for key in ("git", "registry-index", "registry_index", "registry"):
+                if key in dep:
+                    raise ValueError("unscanned Cargo dependency: " + key)
+            if "path" in dep:
                 path = (base / cast(dict[str, str], dep)["path"]).resolve()
                 if not path.is_relative_to(root) or SKIP.intersection(path.relative_to(root).parts):
                     raise ValueError("unscanned Cargo dependency")
@@ -461,6 +467,12 @@ def invoke(cmd: list[str], root: Path, env: dict[str, str], timeout: float) -> t
     return p.stdout, p.stderr
 
 
+TRUSTED_SOURCES = {
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+}
+
+
 def metadata(root: Path, env: dict[str, str], timeout: float, manifests: set[Path]) -> bool:
     cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
     primary = root / "Cargo.toml"
@@ -478,7 +490,7 @@ def metadata(root: Path, env: dict[str, str], timeout: float, manifests: set[Pat
         for package in info["packages"]:
             source = package.get("source")
             if source is not None:
-                if not isinstance(source, str) or not source.startswith(("registry+", "sparse+")):
+                if not isinstance(source, str) or source not in TRUSTED_SOURCES:
                     raise ValueError("unscanned Cargo source")
                 continue
             path = Path(package["manifest_path"])

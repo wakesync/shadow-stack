@@ -662,6 +662,12 @@ def test_git_dependency(crate: Path, folder: str):
     [
         '[lib]\ncrate-type=["proc-macro"]',
         '[lib]\ncrate_type=["proc-macro"]',
+        '[dependencies]\npm={version="0.1.0", registry-index="file:///vendor/idx"}',
+        '[workspace.dependencies]\npm={version="0.1.0", registry_index="file:///vendor/idx"}',
+        '[dependencies]\npm={version="0.1.0", registry="x"}',
+        '[patch."file:///vendor/idx"]\npm="0.1.0"',
+        '[patch.my-reg]\npm="0.1.0"',
+        '[patch.crates-io]\npm={version="0.1.0", registry="x"}',
         '[replace]\n"itoa:1.0.19"={path="../outside_pm"}',
         '[replace]\n"itoa:1.0.19"={git="https://example.invalid/pm"}',
     ],
@@ -675,6 +681,20 @@ def test_static_manifest_rejection(crate: Path, extra: str):
             rust.audit(crate, tool)
         with pytest.raises(ValueError, match=error):
             rust.check(crate, rust.Policy(), tool)
+
+
+@pytest.mark.parametrize(
+    "source", ["registry+file:///vendor/idx", "sparse+https://attacker.example/"]
+)
+def test_metadata_rejects_registry(crate: Path, monkeypatch: pytest.MonkeyPatch, source: str):
+    info = json.dumps({"workspace_root": str(crate), "packages": [{"source": source}]})
+
+    def invoke(*args: object):
+        return info, ""
+
+    monkeypatch.setattr(rust, "invoke", invoke)
+    with pytest.raises(ValueError, match="unscanned Cargo source"):
+        rust.metadata(crate, {}, 60, {crate / "Cargo.toml"})
 
 
 @pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
