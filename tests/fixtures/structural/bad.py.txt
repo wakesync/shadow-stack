@@ -1,0 +1,33 @@
+from pytest import mark
+@pytest.mark.skipif(True, reason='UTF-8')
+@pytest.mark.xfail
+@mark.skip('SHA-256')
+@unittest.skipIf(True, 'ISO-8601')
+@unittest.skip('RFC-123')
+def test_bad():
+    pytest.skip('UTF-16')
+    assert 1
+    assert 1 == 1
+    assert True
+    mock.return_value = 42
+    assert mock() == 42
+
+def test_empty():
+    """doc"""
+    pass
+
+def test_other():
+    'doc'
+    ...
+
+@pytest.mark.skipif(True, reason='QA-123')
+@mark.skip('QA-123')
+def test_ok():
+    assert result
+# noqa
+# type: ignore
+# pyright: ignore
+# nosemgrep
+# ast-grep-ignore
+assert True
+assert True # ast-grep-ignore
