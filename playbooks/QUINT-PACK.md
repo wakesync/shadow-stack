@@ -19,14 +19,15 @@ spec_globs = ["specs/**/*.qnt"]
 ```
 
 The receipt records bounds, seeds, per-spec SHA-256 and errors. Inspect `never-fired` actions
-before increasing bounds: MBT only identifies actions it reports, not arbitrary nested
-helpers. `dead-conjunct` includes the zero-based index. Remove literal tautologies
+before increasing bounds. The runner wraps direct conditional `step` branches in
+singleton choices so MBT reports the selected action. A transition credits its
+mandatory calls (aliases and `all` members), not unselected `any` alternatives.
+`dead-conjunct` includes the zero-based index. Remove literal tautologies
 and duplicate clauses; otherwise the runner samples fresh typed states outside `init`
 and looks for a violation of `others implies clause` at step zero. A witness proves
 independence; absence within bounds is a gate failure, not proof of redundancy.
-Exception: for `d != 0 implies ... / d ...`, the probe omits a sibling `d == 0`
-so the guarded branch can execute. This tests that branch, not independence
-under the zero-only constraint.
+When testing a short-circuit domain guard, a later division, map lookup or list
+index that needs that guard is not evaluated outside its domain.
 Domains cover literal neighborhoods and boundary integers, strings, booleans,
 small sets/lists/maps, tuples, records and local aliases. Unsupported types fail.
 Set `dual_check = true` for temporal declarations. Both Apalache and TLC must pass

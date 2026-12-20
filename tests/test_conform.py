@@ -1,4 +1,7 @@
 import shutil
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -16,6 +19,10 @@ RULE = {
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
+    return prepare(tmp_path)
+
+
+def prepare(tmp_path: Path) -> Path:
     shutil.copy(Path(__file__).parent / "fixtures/quint_pack/Counter.qnt", tmp_path)
     (tmp_path / "projection.toml").write_text('action="op"\n[state]\nx="value"\n')
     return tmp_path
@@ -65,8 +72,7 @@ assert trace['states']==[{'#meta':{'index':0},'mbt::actionTaken':'init','x':{'#b
     )
 
 
-@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
-def test_invariant(repo: Path):
+def check_invariant(repo: Path):
     spec = repo / "Counter.qnt"
     spec.write_text(spec.read_text().replace("val inv =", "val invBound = x < 1\n val inv ="))
     (repo / "x.jsonl").write_text('{"op":"init","value":0}\n{"op":"tick","value":1}\n')
@@ -74,8 +80,7 @@ def test_invariant(repo: Path):
     assert result["error"] == "invariant invBound failed" and result["step"] == 1
 
 
-@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
-def test_strings(repo: Path):
+def check_strings(repo: Path):
     import json
 
     (repo / "Counter.qnt").write_text(
@@ -98,8 +103,7 @@ def test_strings(repo: Path):
             assert "unsafe Quint string" in result["error"]
 
 
-@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
-def test_dispatch(repo: Path):
+def check_dispatch(repo: Path):
     (repo / "Counter.qnt").write_text("""module Counter {
     var x: int
     action init = x' = 0
@@ -187,17 +191,15 @@ def test_pin(repo: Path):
     assert "lock mismatch" in c.check(repo, rule)["error"]
 
 
-@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
-@pytest.mark.parametrize(
-    "binding",
-    [
-        "val helper = val y = 1\n not(x == y)",
-        "val helper = val y = 1\n (x > y)",
-        "val helper = val y = 1;\n -y < x",
-        "action tick = nondet k = oneOf(Set(1))\n (all { x < 2, x' = x + k })",
-    ],
-)
-def test_local_boundary(repo: Path, binding: str):
+BINDINGS = [
+    "val helper = val y = 1\n not(x == y)",
+    "val helper = val y = 1\n (x > y)",
+    "val helper = val y = 1;\n -y < x",
+    "action tick = nondet k = oneOf(Set(1))\n (all { x < 2, x' = x + k })",
+]
+
+
+def check_local_boundary(repo: Path, binding: str):
     from shadow_stack.packs import quint as q
 
     path = repo / "Counter.qnt"
@@ -235,3 +237,41 @@ def test_pin_schema(repo: Path, pins: str):
         c.check(repo, dict(**RULE, command=["unused"]), "lock")["error"]
         == "invalid projection lock schema"
     )
+
+
+def check_def_invariants(repo: Path):
+    spec = repo / "Counter.qnt"
+    source = spec.read_text().split("val inv =")[0]
+    (repo / "x.jsonl").write_text('{"op":"init","value":0}\n{"op":"tick","value":1}\n')
+    spec.write_text(source + "def inv = x >= 0 }")
+    assert c.check(repo, RULE)["ok"]
+    spec.write_text(source + "val inv = x >= 0 def invBad = x == 0 }")
+    assert c.check(repo, RULE)["error"] == "invariant invBad failed"
+
+
+# Independent replay models share no files, logs or process-global fixtures.
+MODELS: dict[str, Callable[[Path], None]] = {
+    "dispatch": check_dispatch,
+    "strings": check_strings,
+    "invariant": check_invariant,
+    "def_invariants": check_def_invariants,
+    **{
+        "local_boundary:" + binding: partial(check_local_boundary, binding=binding)
+        for binding in BINDINGS
+    },
+}
+
+
+@pytest.fixture(scope="module")
+def replays(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, Future[None]]]:
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        yield {
+            name: pool.submit(fn, prepare(tmp_path_factory.mktemp("replay")))
+            for name, fn in MODELS.items()
+        }
+
+
+@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
+@pytest.mark.parametrize("name", MODELS)
+def test_replay_models(name: str, replays: dict[str, Future[None]]):
+    replays[name].result()

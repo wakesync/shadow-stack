@@ -74,7 +74,7 @@ def replay(
     action = states[-1]["mbt::actionTaken"]
     if (len(states) == 1) != (action == "init"):
         raise ValueError("invalid transition " + action)
-    invs = [k for k in ds["val"] if invariant(k)]
+    invs = [k for k in (ds["val"] | ds["def"]) if invariant(k)]
     if not invs:
         raise ValueError("missing invariant")
 

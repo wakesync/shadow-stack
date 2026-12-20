@@ -1,5 +1,8 @@
 import shutil
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -53,7 +56,23 @@ def test_live():
     assert errors == ["never-fired: unused", "dead-conjunct inv[1]: x >= 0 or true"]
 
 
-def test_balanced_and_temporal(tmp_path: Path):
+# Quint starts a Node VM per CLI invocation. Run independent models in
+# separate directories with bounded concurrency and one pytest result per case.
+Case = Callable[..., None]
+CASES: list[tuple[Case, tuple[Any, ...]]] = []
+
+
+def cases(variants: list[Any] | None = None) -> Callable[[Case], Case]:
+    def register(fn: Case) -> Case:
+        for args in variants or [()]:
+            CASES.append((fn, cast(tuple[Any, ...], args) if isinstance(args, tuple) else (args,)))
+        return fn
+
+    return register
+
+
+@cases()
+def case_balanced_and_temporal(tmp_path: Path):
     path = tmp_path / "Counter.qnt"
     path.write_text(
         FIX.read_text().replace("val inv =", "temporal live = eventually(x > 0)\n val inv =")
@@ -70,8 +89,8 @@ def test_balanced_and_temporal(tmp_path: Path):
         assert len(q.conjuncts(body)) == 3
 
 
-@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
-def test_live_passing(tmp_path: Path):
+@cases()
+def case_live_passing(tmp_path: Path):
     path = tmp_path / "Counter.qnt"
     path.write_text(
         FIX.read_text().replace("action unused = x' = 9", "").replace("x >= 0 or true", "x < 10")
@@ -103,8 +122,8 @@ def test_boolean(expr: str):
     assert q.trivial(q.declarations("module M { val inv = " + expr + " }")["val"]["inv"])
 
 
-@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
-def test_live_expect(tmp_path: Path):
+@cases()
+def case_live_expect(tmp_path: Path):
     model = tmp_path / "Counter.qnt"
     runs = "\n".join(f"run r{i}Test = init.expect({expr})" for i, expr in enumerate(TRIVIAL))
     model.write_text(FIX.read_text().rstrip()[:-1] + runs + "\n}")
@@ -112,8 +131,8 @@ def test_live_expect(tmp_path: Path):
     assert len(q.witnesses(q.declarations(model.read_text()))) == len(TRIVIAL)
 
 
-@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
-def test_live_probe(tmp_path: Path):
+@cases()
+def case_live_probe(tmp_path: Path):
     model = tmp_path / "Counter.qnt"
     dead = [
         "x + 0 == x",
@@ -176,19 +195,16 @@ LIVE = pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
 BOUNDS = q.defaults() | dict(seeds=[1], max_steps=2, max_samples=100, witness_per_action=False)
 
 
-@LIVE
-@pytest.mark.parametrize(
-    "expr", ["(false).fail()", "(1 == 2).fail()", "init.then(all { x - x == 1, x' = x }).fail()"]
-)
-def test_fail_receiver(tmp_path: Path, expr: str):
+@cases(["(false).fail()", "(1 == 2).fail()", "init.then(all { x - x == 1, x' = x }).fail()"])
+def case_fail_receiver(tmp_path: Path, expr: str):
     path = tmp_path / "Counter.qnt"
     path.write_text(FIX.read_text().replace("init.then(tick).then(tick).then(tick).fail()", expr))
     q.execute(["quint", "test", str(path), "--backend=typescript"])
     assert "invalid fail" in str(q.audit(path, BOUNDS))
 
 
-@LIVE
-def test_expect_semantics(tmp_path: Path):
+@cases()
+def case_expect_semantics(tmp_path: Path):
     path = tmp_path / "Counter.qnt"
     exprs = [
         "if (x > 0) true else true",
@@ -212,9 +228,7 @@ def test_expect_semantics(tmp_path: Path):
     assert len(errors) == 5 and all("trivial expect" in e for e in errors)
 
 
-@LIVE
-@pytest.mark.parametrize(
-    ("decl", "expr", "independent"),
+@cases(
     [
         ("var x: int", "not(x < 0 or not(x >= 0))", True),
         ("var x: int", "not(x == 1 and x != 1)", False),
@@ -230,9 +244,9 @@ def test_expect_semantics(tmp_path: Path):
         ("var x: int", "x * 0 == 0", False),
         ("var x: int", "100 / x == 100 / x", False),
         ("var s: Set[int]", "s.size() >= 1 and s.size() >= 2", False),
-    ],
+    ]
 )
-def test_probe_bounds(tmp_path: Path, decl: str, expr: str, independent: bool):
+def case_probe_bounds(tmp_path: Path, decl: str, expr: str, independent: bool):
     path = tmp_path / "M.qnt"
     src = f"module M {{ {decl} val inv = {expr} }}"
     path.write_text(src)
@@ -243,8 +257,8 @@ def test_probe_bounds(tmp_path: Path, decl: str, expr: str, independent: bool):
         assert not q.trivial(parts[0])
 
 
-@LIVE
-def test_import_and_debug(tmp_path: Path):
+@cases()
+def case_import_and_debug(tmp_path: Path):
     path = tmp_path / "M.qnt"
     (tmp_path / "Lib.qnt").write_text("module Lib { pure val K = 3 }\n")
     src = 'module M { import Lib.* from "./Lib" var x: int val inv = x < K }'
@@ -260,8 +274,8 @@ def test_import_and_debug(tmp_path: Path):
         q.independent(path, src, q.sampler(src, ds), [["boom"]], 0, BOUNDS)
 
 
-@LIVE
-def test_pure_and_action_fail(tmp_path: Path):
+@cases()
+def case_pure_and_action_fail(tmp_path: Path):
     path = tmp_path / "Counter.qnt"
     src = (
         FIX.read_text()
@@ -284,8 +298,8 @@ CLEAN = (
 TRACK = BOUNDS | {"witness_per_action": True, "max_samples": 30}
 
 
-@LIVE
-def test_round3_chains(tmp_path: Path):
+@cases()
+def case_round3_chains(tmp_path: Path):
     path = tmp_path / "Counter.qnt"
     runs = """run aReachableTest = if (false) init.expect(x == 999) else init
     run bRejectTest = if (true) init else init.then(tick).fail()
@@ -297,9 +311,8 @@ def test_round3_chains(tmp_path: Path):
     assert len(q.audit(path, TRACK)) == 5
 
 
-@LIVE
-@pytest.mark.parametrize("guard", ["false", "n > 1000", "n > 0"])
-def test_round3_actions(tmp_path: Path, guard: str):
+@cases(["false", "n > 1000", "n > 0"])
+def case_round3_actions(tmp_path: Path, guard: str):
     path = tmp_path / "Counter.qnt"
     src = CLEAN.replace(
         "action step", f"action bump(n:int):bool = all {{ {guard}, x' = x+n }}\n action step"
@@ -314,8 +327,8 @@ def test_round3_actions(tmp_path: Path, guard: str):
     assert q.audit(path, TRACK) == ([] if guard == "n > 0" else ["never-fired: bump"])
 
 
-@LIVE
-def test_round3_nested(tmp_path: Path):
+@cases()
+def case_round3_nested(tmp_path: Path):
     path = tmp_path / "Counter.qnt"
     expressions = [
         "(x >= 0) and (x <= 10 and true)",
@@ -338,16 +351,14 @@ def test_round3_nested(tmp_path: Path):
         assert any(e.startswith(f"dead-conjunct inv{suffix}[") for e in errors), errors
 
 
-@LIVE
-@pytest.mark.parametrize(
-    ("decl", "expected"),
+@cases(
     [
         ("temporal hiddenLive = eventually(true)", "temporal requires TLC"),
         ("val invImported = true", "dead-conjunct invImported[0]: true"),
         ("var y:int action deadLibAction = y' = 1", "never-fired: deadLibAction"),
-    ],
+    ]
 )
-def test_round3_import(tmp_path: Path, decl: str, expected: str):
+def case_round3_import(tmp_path: Path, decl: str, expected: str):
     path = tmp_path / "Counter.qnt"
     (tmp_path / "Lib.qnt").write_text("module Lib { " + decl + " }")
     src = CLEAN.replace("var x", 'import Lib.* from "./Lib"\n var x')
@@ -359,19 +370,17 @@ def test_round3_import(tmp_path: Path, decl: str, expected: str):
     assert expected in q.audit(path, TRACK)
 
 
-@LIVE
-@pytest.mark.parametrize(
-    "expr",
+@cases(
     [
         "Set(1, 2).forall(d => x / d >= 0)",
         'ms.forall(m => m.get("a") >= 0)',
         "ls.forall(l => l[0] >= 0)",
-        "(x == 0) and (x != 0 implies (y / x > 0))",
+        "(x >= 0) and (x != 0 implies (y / x >= 0))",
         "and(x >= 0, x <= 5)",
         "val limit = 5\n x >= 0 and x <= limit",
-    ],
+    ]
 )
-def test_round3_valid(tmp_path: Path, expr: str):
+def case_round3_valid(tmp_path: Path, expr: str):
     path = tmp_path / "Counter.qnt"
     src = CLEAN.replace(
         "val inv = x >= 0",
@@ -379,12 +388,9 @@ def test_round3_valid(tmp_path: Path, expr: str):
     )
     if "implies" in expr:
         src = (
-            src.replace("x' = x + 1", "x' = x")
-            .replace("x == 1", "x == 0")
-            .replace(
-                "run zeroRejectTest", "action blocked = all { x > 1, x' = x }\n run zeroRejectTest"
-            )
-            .replace("init.then(tick).then(tick).then(tick).fail()", "init.then(blocked).fail()")
+            src.replace("val y = 1", "var y: int")
+            .replace("x' = 0", "all { x' = 0, y' = 1 }")
+            .replace("x' = x + 1", "x' = x + 1, y' = y")
         )
     path.write_text(src)
     assert q.audit(path, BOUNDS) == []
@@ -398,3 +404,139 @@ def test_round3_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("NODE_OPTIONS", "--invalid-node-option")
     monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-invalid")
     assert q.audit(path, TRACK) == []
+
+
+@cases()
+def case_round4_wrappers(tmp_path: Path):
+    path = tmp_path / "Counter.qnt"
+    cases = [
+        "h(x)",
+        "g(x)",
+        "{ def a = x >= 0 and true; a }",
+        "{ val a = x >= 0 and true; a }",
+        "not(not(x >= 0 and true))",
+        "true implies (x >= 0 and true)",
+        "if (true) (x >= 0 and true) else false",
+        "not(x < 0 or false)",
+        "false or (x >= 0 and true)",
+        "if (false) false else (x >= 0 and true)",
+        "(x == 0) and (x != 0 implies (10 / x >= 5 and y < 1))",
+        "(x == 0) and (x != 0 implies (y / x == 1))",
+    ]
+    src = CLEAN.replace(
+        "val inv = x >= 0",
+        "def h(v) = v >= 0 and true\n def g(v) = v >= 0 and v >= -100\n val y = 1\n"
+        + "\n".join(f"val inv{i} = {e}" for i, e in enumerate(cases)),
+    )
+    path.write_text(src)
+    errors = q.audit(path, BOUNDS | {"max_steps": 0})
+    assert [
+        i
+        for i in range(len(cases))
+        if not any(e.startswith(f"dead-conjunct inv{i}[1]") for e in errors)
+    ] == []
+
+
+@cases(
+    [
+        ("val helper = true val invImported = helper", "invImported", "val helper = x == 0"),
+        ('import Lib2.* from "./Lib2" val invImported = secret', "*", "val secret = x == 0"),
+        (
+            "pure val LIMIT = 5 pure def ok(n) = n <= LIMIT val helper = LIMIT > 0 val invImported = ok(3) and helper",
+            "invImported",
+            "",
+        ),
+    ]
+)
+def case_private(tmp_path: Path, lib: str, kind: str, extra: str):
+    (tmp_path / "Lib2.qnt").write_text("module Lib2 { val secret = true }")
+    (tmp_path / "Lib.qnt").write_text("module Lib { " + lib + " }")
+    path = tmp_path / "Counter.qnt"
+    path.write_text(
+        CLEAN.replace("var x: int", f'import Lib.{kind} from "./Lib" var x: int {extra}')
+    )
+    assert any(e.startswith("dead-conjunct invImported") for e in q.audit(path, BOUNDS))
+
+
+@cases(
+    [
+        ("int", "1", "z != 0 and x / z >= 0"),
+        ("str -> int", 'Map("a" -> 1)', 'z.keys().contains("a") and z.get("a") >= 0'),
+        ("List[int]", "List(1)", "z.length() > 0 and z[0] >= 0"),
+        ("str -> int", 'Map("a" -> 1)', 'z.get("a") >= 0 and z.get("a") <= 100000'),
+    ]
+)
+def case_domains(tmp_path: Path, decl: str, init: str, expr: str):
+    path = tmp_path / "Counter.qnt"
+    (tmp_path / "Lib.qnt").write_text("module Lib { var z: " + decl + " }")
+    path.write_text(
+        CLEAN.replace("var x", 'import Lib.* from "./Lib" var x')
+        .replace("x' = 0", f"all {{ x' = 0, z' = {init} }}")
+        .replace("x' = x + 1", "x' = x + 1, z' = z")
+        .replace("val inv = x >= 0", "val inv = " + expr)
+    )
+    assert q.audit(path, BOUNDS | {"max_samples": 500}) == []
+
+
+@cases()
+def case_direct(tmp_path: Path):
+    path = tmp_path / "Counter.qnt"
+    path.write_text(
+        CLEAN.replace(
+            "action step = any { tick, tick }",
+            "action bump(n:int):bool = all { n > 0, tick } action step = bump(1)",
+        )
+    )
+    assert q.audit(path, TRACK) == []
+
+
+@cases(["any { tick, nondet n = oneOf(Set(1,2)) bump(n) }", "if (x >= 0) tick else bump(1)"])
+def case_dead_branch(tmp_path: Path, step: str):
+    path = tmp_path / "Counter.qnt"
+    path.write_text(
+        CLEAN.replace(
+            "action step = any { tick, tick }",
+            "action bump(n:int):bool = all { false, x' = x + n } action step = " + step,
+        )
+    )
+    assert q.audit(path, TRACK) == ["never-fired: bump"]
+
+
+@cases()
+def case_internal_call_not_choice(tmp_path: Path):
+    path = tmp_path / "Counter.qnt"
+    path.write_text(
+        CLEAN.replace(
+            "action tick = all { x < 2, x' = x + 1 }",
+            "action bump(n:int):bool = all { n > 0, x < 2, x' = x+n } action tick = bump(1)",
+        ).replace("tick, tick", "tick, bump(0)")
+    )
+    assert q.audit(path, TRACK) == ["never-fired: bump"]
+
+
+@cases()
+def case_suffix(tmp_path: Path):
+    (tmp_path / "Lib.qnt").write_text("module Lib { pure val K = 5 }")
+    path = tmp_path / "Counter.qnt"
+    path.write_text(CLEAN.replace("var x", 'import Lib.* from "./Lib.qnt" var x'))
+    assert q.audit(path, TRACK) == []
+
+
+# Start the multi-invariant models first so they do not serialize the tail.
+CASES.sort(
+    key=lambda case: case[0] not in (case_round3_nested, case_round4_wrappers, case_live_probe)
+)
+
+
+@pytest.fixture(scope="module")
+def live_results(tmp_path_factory: pytest.TempPathFactory) -> Iterator[list[Future[None]]]:
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        yield [pool.submit(fn, tmp_path_factory.mktemp(fn.__name__), *args) for fn, args in CASES]
+
+
+@LIVE
+@pytest.mark.parametrize(
+    "index", range(len(CASES)), ids=[fn.__name__ + str(args) for fn, args in CASES]
+)
+def test_models(index: int, live_results: list[Future[None]]):
+    live_results[index].result()

@@ -302,39 +302,133 @@ def definition_offsets(
         defs = visible(module)
         local = {d["id"] for d in modules[module]["declarations"]}
 
-        def flatten(node: Table, seen: tuple[str, ...], prefix: str = "") -> list[list[str]]:
-            # Use Quint's precedence and binding boundaries, not lexical separators.
-            if node["kind"] == "let" and node["opdef"]["qualifier"] in ("val", "pureval"):
-                binding = node["opdef"]
-                return flatten(
-                    node["expr"],
-                    seen,
-                    prefix + f"val {binding['name']} = ({text(binding['expr'])})\n",
-                )
-            if node.get("opcode") in ("and", "actionAll"):
-                return [part for child in node["args"] for part in flatten(child, seen, prefix)]
-            if node["kind"] == "name" and node["name"] in defs:
-                name = node["name"]
-                helper = defs[name]
-                if (
-                    ir["table"][str(node["id"])]["id"] == helper["id"]
-                    and helper.get("qualifier") in ("val", "pureval", "def", "puredef")
-                    and helper["expr"]["kind"] != "lambda"
+        # Resolve private imports and local lets by ID, never by spelling.
+        by_id = {d["id"]: d for m in modules.values() for d in m["declarations"]}
+        table: dict[str, Table] = ir["table"]
+
+        def target(node: Table) -> Table:
+            ref = table.get(str(node["id"]), {})
+            return by_id.get(ref.get("id"), ref)
+
+        def children(node: Table) -> list[Table]:
+            if node["kind"] == "let":
+                return [node["opdef"]["expr"], node["expr"]]
+            if node["kind"] == "lambda":
+                return [node["expr"]]
+            return node.get("args", [])
+
+        def mandatory(node: Table) -> list[str]:
+            if node["kind"] in ("let", "lambda"):
+                return mandatory(node["expr"])
+            if node.get("opcode") == "actionAll":
+                return [name for child in children(node) for name in mandatory(child)]
+            ref = target(node)
+            return [ref["name"]] if ref.get("qualifier") == "action" else []
+
+        # Singleton choices make MBT log the selected branch instead of step.
+        def dispatch(node: Table, choice: bool = False) -> None:
+            if node["kind"] == "let":
+                dispatch(node["expr"], choice)
+            elif node.get("opcode") == "actionAny":
+                for branch in children(node):
+                    dispatch(branch, True)
+            elif node.get("opcode") == "ite":
+                for branch in children(node)[1:]:
+                    dispatch(branch)
+            elif target(node).get("qualifier") == "action":
+                # A mandatory internal call cannot witness an independent branch.
+                result["alternatives"][target(node)["name"]] = []
+                if choice:
+                    return
+                _, start, end = spans[str(node["id"])]
+                result["dispatch"][str(start["index"])] = [str(end["index"] + 1)]
+
+        def expand_ref(
+            node: Table, env: dict[int, str], seen: tuple[int, ...]
+        ) -> tuple[Table, dict[int, str], tuple[int, ...]]:
+            while True:
+                if node["kind"] == "let" and node["opdef"]["qualifier"] in (
+                    "val",
+                    "pureval",
+                    "def",
+                    "puredef",
                 ):
-                    if name in seen:
-                        raise ValueError("cyclic Quint helper")
-                    return flatten(helper["expr"], (*seen, name), prefix)
-            return [[t.text for t in _lex_quint(prefix + text(node))]]
+                    node = node["expr"]
+                    continue
+                ref = target(node)
+                if ref.get("qualifier") not in ("val", "pureval", "def", "puredef"):
+                    return node, env, seen
+                if ref["id"] in seen:
+                    raise ValueError("cyclic Quint helper")
+                body = ref["expr"]
+                if body["kind"] == "lambda":
+                    if node["kind"] != "app":
+                        return node, env, seen
+                    env = env | {
+                        p["id"]: render(arg, env, seen)
+                        for p, arg in zip(body["params"], node["args"], strict=True)
+                    }
+                    body = body["expr"]
+                node, seen = body, (*seen, ref["id"])
+
+        def render(node: Table, env: dict[int, str], seen: tuple[int, ...]) -> str:
+            ref = target(node)
+            if ref.get("id") in env:
+                return "(" + env[ref["id"]] + ")"
+            if ref and defs.get(ref.get("name", ""), {}).get("id") != ref.get("id"):
+                inner, bound, stack = expand_ref(node, env, seen)
+                if inner is not node:
+                    return "(" + render(inner, bound, stack) + ")"
+                if ref.get("kind") in ("var", "const", "def"):
+                    raise ValueError("inaccessible Quint reference: " + ref["name"])
+            # Preserve native syntax and precedence; replace only child spans.
+            raw = text(node)
+            base = spans[str(node["id"])][1]["index"]
+            for child in reversed(children(node)):
+                _, start, end = spans[str(child["id"])]
+                raw = (
+                    raw[: start["index"] - base]
+                    + render(child, env, seen)
+                    + raw[end["index"] + 1 - base :]
+                )
+            return raw
+
+        def flatten(
+            node: Table, seen: tuple[int, ...], env: dict[int, str], neg: bool = False
+        ) -> list[list[str]]:
+            node, env, seen = expand_ref(node, env, seen)
+            op = node.get("opcode")
+            args = children(node)
+            if op == "not":
+                return flatten(args[0], seen, env, not neg)
+            if (not neg and op in ("and", "actionAll")) or (neg and op == "or"):
+                return [p for a in args for p in flatten(a, seen, env, neg)]
+            if op == "ite" and args[0]["kind"] == "bool":
+                return flatten(args[1 if args[0]["value"] else 2], seen, env, neg)
+            if op == "implies" and args[0].get("value") is True:
+                return flatten(args[1], seen, env, neg)
+            if op == "or":
+                rest = [a for a in args if a.get("value") is not False]
+                if len(rest) == 1:
+                    return flatten(rest[0], seen, env, neg)
+            raw = render(node, env, seen)
+            if neg:
+                raw = f"not({raw})"
+            return [[t.text for t in _lex_quint(raw)]]
 
         for name, d in defs.items():
             kind = d.get("qualifier", d["kind"])
             key = kind.removeprefix("pure")
             expr = d.get("expr", {})
+            if key == "action":
+                result["mandatory"][name] = mandatory(expr)
+                if name == "step" and d["id"] in local:
+                    dispatch(expr)
             if invariant(name):
                 if key not in ("def", "val") or expr["kind"] == "lambda":
                     raise ValueError("unsupported invariant: " + name)
                 if leaves is not None:
-                    leaves[name] = flatten(expr, (name,))
+                    leaves[name] = flatten(expr, (d["id"],), {})
             if d["id"] not in local and key in (
                 "def",
                 "val",
@@ -372,7 +466,7 @@ def declarations(source: str, path: Path | None = None, leaves: Leaves | None = 
         raise ValueError("expected one Quint module")
     # Pathless callers inspect fragments that need not resolve or typecheck.
     result: Decls = {k: {} for k in _QUINT_DECL_START}
-    result["parameterized"] = {}
+    result.update(parameterized={}, mandatory={}, dispatch={}, alternatives={})
     offsets = definition_offsets(path, tokens[1], source, result, leaves) if path else {}
     depth = 0
     starts: list[int] = []
@@ -788,40 +882,40 @@ def temporary_model(path: Path, tmp: Path, source: str) -> Path:
             tokens = _lex_quint(text)
             for i, t in enumerate(tokens):
                 if t.text == "from" and tokens[i + 1].kind == "literal":
-                    dep = file.parent / (json.loads(tokens[i + 1].text) + ".qnt")
+                    dep = file.parent / (
+                        json.loads(tokens[i + 1].text).removesuffix(".qnt") + ".qnt"
+                    )
                     if not dep.resolve().is_relative_to(root) or (
                         dep.absolute() != dep.resolve()
                         and any(d.is_symlink() for d in (dep, *dep.parents))
                     ):
                         raise ValueError("unsafe Quint import")
-                    mirror(dep.resolve(), dep.read_text())
+                    mirrored = mirror(dep.resolve(), dep.read_text())
+                    # Quint 0.33 appends the extension even when explicitly supplied.
+                    if json.loads(tokens[i + 1].text).endswith(".qnt"):
+                        mirrored.with_suffix(".qnt.qnt").write_bytes(mirrored.read_bytes())
         return target
 
     return mirror(path, source)
 
 
 def independent(
-    path: Path, source: str, probe: str, parts: list[list[str]], index: int, cfg: Table
+    path: Path,
+    source: str,
+    probe: str,
+    parts: list[list[str]],
+    index: int,
+    cfg: Table,
+    state: set[str] | None = None,
 ) -> bool:
     peers = [p for i, p in enumerate(parts) if i != index]
-    # A zero-denominator peer disables the entire guarded division. Test the
-    # conditional on its defined domain, retaining all unrelated constraints.
-    implication = split(unwrap(parts[index]), "implies")
-    if len(implication) == 2:
-        guard = unwrap(implication[0])
-        rhs = implication[1]
-        if (
-            len(guard) == 3
-            and guard[1:] == ["!=", "0"]
-            and any(rhs[i : i + 2] == ["/", guard[0]] for i in range(len(rhs)))
-        ):
-            peers = [p for p in peers if unwrap(p) != [guard[0], "==", "0"]]
-    others = " and ".join("(" + " ".join(p) + ")" for p in peers) or "true"
     # Only evaluate direct literal lookups on states where they are defined.
     # Indirect or computed partial operations still fail closed at runtime.
     guards: set[str] = set()
-    state = set(declarations(source)["var"])
-    for part in parts:
+    if state is None:
+        state = set(declarations(source)["var"])
+    for pos, part in enumerate(parts):
+        required: set[str] = set()
         if set(part) & {"if", "implies", "=>", "val", "def", "or"}:
             continue
         for i, t in enumerate(part):
@@ -833,7 +927,7 @@ def independent(
                 and re.fullmatch(r"[A-Za-z_]\w*", t)
                 and (i + 1 == len(part) or part[i + 1] in FLIP)
             ):
-                guards.add(f"{t} != 0")
+                required.add(f"{t} != 0")
             if not re.fullmatch(r"[A-Za-z_]\w*", t) or (i and part[i - 1] == "."):
                 continue
             if (
@@ -841,13 +935,22 @@ def independent(
                 and part[i + 5 : i + 6] == [")"]
                 and (part[i + 4].startswith('"') or part[i + 4].isdigit())
             ):
-                guards.add(f"{t}.keys().contains({part[i + 4]})")
+                required.add(f"{t}.keys().contains({part[i + 4]})")
             if (
                 part[i + 1 : i + 2] == ["["]
                 and part[i + 3 : i + 4] == ["]"]
                 and part[i + 2].isdigit()
             ):
-                guards.add(f"{t}.length() > {part[i + 2]}")
+                required.add(f"{t}.length() > {part[i + 2]}")
+        # Falsifying a domain guard short-circuits later dependent operands.
+        # Keep unrelated peers, including peers that disable an implication.
+        if pos > index and any(
+            unwrap(parts[index]) == [token.text for token in _lex_quint(g)] for g in required
+        ):
+            peers.remove(part)
+        else:
+            guards.update(required)
+    others = " and ".join("(" + " ".join(p) + ")" for p in peers) or "true"
     condition = " and ".join([*sorted(guards), f"({others})"])
     predicate = f"val ssConjunctImplies = if ({condition}) ({' '.join(parts[index])}) else true"
     with tempfile.TemporaryDirectory() as tmp:
@@ -911,19 +1014,57 @@ def audit(path: Path, cfg: Table) -> list[str]:
     if not invs:
         return [*errors, "missing invariant"]
     inv = " and ".join(invs)
-    errors.extend(verify(path, ",".join(invs), list(ds["temporal"]), cfg))
-    if errors:
-        return errors
-    output = execute(
-        ["quint", "test", str(path), "--backend=typescript", f"--seed={cfg['seeds'][0]}"]
-    )
-    for name in ds["run"]:
-        if name.endswith(("ReachableTest", "RejectTest")) and f"{name} passed" not in output:
-            errors.append("unverified: " + name)
+    with tempfile.TemporaryDirectory() as tmp:
+        model = temporary_model(path, Path(tmp), source)
+        errors.extend(verify(model, ",".join(invs), list(ds["temporal"]), cfg))
+        if errors:
+            return errors
+        output = execute(
+            ["quint", "test", str(model), "--backend=typescript", f"--seed={cfg['seeds'][0]}"]
+        )
+        for name in ds["run"]:
+            if name.endswith(("ReachableTest", "RejectTest")) and f"{name} passed" not in output:
+                errors.append("unverified: " + name)
+        errors.extend(action_coverage(path, source, ds, inv, cfg, model))
+    probe = sampler(source, ds)
+    for name, pred in predicates:
+        if not independent(
+            path,
+            source,
+            probe,
+            [pred],
+            0,
+            cfg | {"max_samples": max(200, cfg["max_samples"])},
+            set(ds["var"]),
+        ):
+            errors.append("trivial expect: " + name)
+    if cfg["conjunct_mutation"]:
+        # Named invariants can expand to identical probe obligations.
+        outcomes: dict[tuple[tuple[tuple[str, ...], ...], int], bool] = {}
+        for name, parts in leaves.items():
+            clauses = tuple(map(tuple, parts))
+            for index, part in enumerate(parts):
+                expr = " ".join(part)
+                dead = trivial(part) or parts.count(part) > 1
+                if not dead:
+                    key = (clauses, index)
+                    if key not in outcomes:
+                        outcomes[key] = independent(
+                            path, source, probe, parts, index, cfg, set(ds["var"])
+                        )
+                    dead = not outcomes[key]
+                if dead:
+                    errors.append(f"dead-conjunct {name}[{index}]: {expr}")
+    return errors
+
+
+def action_coverage(
+    path: Path, source: str, ds: Decls, inv: str, cfg: Table, model: Path | None = None
+) -> list[str]:
     base = [
         "quint",
         "run",
-        str(path),
+        str(model or path),
         "--backend=typescript",
         f"--max-steps={cfg['max_steps']}",
         f"--max-samples={cfg['max_samples']}",
@@ -940,6 +1081,18 @@ def audit(path: Path, cfg: Table) -> list[str]:
                         f"--n-traces={cfg['max_samples']}",
                     ]
                 )
+            if unseen and ds["dispatch"]:
+                instrumented = source
+                for start in sorted(map(int, ds["dispatch"]), reverse=True):
+                    end = int(ds["dispatch"][str(start)][0])
+                    instrumented = (
+                        instrumented[:start]
+                        + "any { "
+                        + instrumented[start:end]
+                        + " }"
+                        + instrumented[end:]
+                    )
+                args[2] = str(temporary_model(path, Path(tmp) / "model", instrumented))
             execute(args)
             for trace in Path(tmp).glob("*.json"):
                 states = json.loads(trace.read_text())["states"]
@@ -947,28 +1100,17 @@ def audit(path: Path, cfg: Table) -> list[str]:
                     unseen.discard("step")
                 for state in states:
                     taken = state["mbt::actionTaken"]
-                    unseen.discard(taken)
-                    # MBT reports the dispatcher for a direct alias, not its target.
-                    alias = ds["action"].get(taken, [])
-                    if len(alias) == 1:
-                        unseen.discard(alias[0])
-    errors.extend("never-fired: " + name for name in sorted(unseen))
-    probe = sampler(source, ds)
-    for name, pred in predicates:
-        if not independent(
-            path, source, probe, [pred], 0, cfg | {"max_samples": max(200, cfg["max_samples"])}
-        ):
-            errors.append("trivial expect: " + name)
-    if cfg["conjunct_mutation"]:
-        for name, parts in leaves.items():
-            for index, part in enumerate(parts):
-                expr = " ".join(part)
-                dead = trivial(part) or parts.count(part) > 1
-                if not dead:
-                    dead = not independent(path, source, probe, parts, index, cfg)
-                if dead:
-                    errors.append(f"dead-conjunct {name}[{index}]: {expr}")
-    return errors
+                    pending = [taken]
+                    while pending:
+                        fired = pending.pop()
+                        if fired in unseen:
+                            unseen.remove(fired)
+                            pending.extend(
+                                child
+                                for child in ds["mandatory"].get(fired, [])
+                                if child not in ds["alternatives"]
+                            )
+    return ["never-fired: " + name for name in sorted(unseen)]
 
 
 def parser(sub: Any) -> None:
