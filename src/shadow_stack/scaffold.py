@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import stat
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, cast
@@ -857,6 +858,168 @@ def run_doctor(
         artifact_violations=tuple(violations),
         tools=tools,
         gate_count=len(cfg.gates),
-        warnings=cfg.warnings,
+        warnings=cfg.warnings
+        + lane_warnings(resolved, cfg.sections.get("sandbox", ""), cfg.patch_guard.frozen_paths),
         cleaned_artifacts=cleaned,
     )
+
+
+type _GlobPositions = frozenset[tuple[int, int]]
+
+
+def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str, ...]:
+    if not user:
+        return ()
+    from shadow_stack.patch_guard import _normalize_for_match, path_matches_any  # pyright: ignore[reportPrivateUsage]
+
+    try:
+        import pwd
+
+        account = pwd.getpwnam(user)
+        groups = os.getgrouplist(user, account.pw_gid)
+    except (ImportError, KeyError, OSError, ValueError):
+        return (f"Cannot resolve sandbox lane_user {user}",)
+    warnings: list[str] = []
+    uid = account.pw_uid
+
+    def permissions(info: os.stat_result) -> int:
+        shift = 6 if uid == info.st_uid else 3 if info.st_gid in groups else 0
+        return (info.st_mode >> shift) & 7
+
+    root = root.resolve()
+
+    def writable(path: Path) -> bool:
+        entry = path.lstat()
+        if uid == 0 or (
+            not stat.S_ISLNK(entry.st_mode) and (uid == entry.st_uid or permissions(entry) & 2)
+        ):
+            return True
+        while path != root and path != path.parent:
+            path = path.parent
+            parent = path.stat()
+            if uid == parent.st_uid or (
+                permissions(parent) & 3 == 3
+                and (not parent.st_mode & stat.S_ISVTX or uid == entry.st_uid)
+            ):
+                return True
+            entry = parent
+        return False
+
+    def tokens(pattern: str) -> list[str]:
+        # Mirror glob_to_regex. A **/ can skip the entire group only at
+        # entry, not halfway through a directory name.
+        pat = unicodedata.normalize("NFC", pattern.strip().replace(chr(92), "/")).casefold()
+        while pat.startswith("./"):
+            pat = pat[2:]
+        pat = pat.lstrip("/")
+        if pat.endswith("/"):
+            pat += "**"
+        result: list[str] = []
+        for token in re.findall(r"\*\*/|\*\*|.", pat, re.DOTALL):
+            if token == "**/":
+                result.extend(("skip_dirs", "**", "/"))
+            else:
+                result.append(token)
+        return result
+
+    globs = [tokens(p) for p in patterns if p.strip()]
+
+    def prefix_states(rel: str) -> _GlobPositions:
+        # Consume the separator too: only states that can still match a
+        # descendant matter. Full matches (including optional /**) are
+        # handled separately by path_matches_any.
+        active = {(i, 0) for i in range(len(globs))}
+        for char in _normalize_for_match(rel) + "/" if rel else "":
+            following: set[tuple[int, int]] = set()
+            for i, offset in active:
+                glob = globs[i]
+                while offset < len(glob):
+                    token = glob[offset]
+                    if token == "skip_dirs":
+                        following.add((i, offset + 1))
+                        if char == "/":
+                            following.add((i, offset + 3))
+                        offset += 3
+                    elif token in ("*", "**"):
+                        if token == "**" or char != "/":
+                            following.add((i, offset))
+                        offset += 1
+                    else:
+                        if token == char or (token == "?" and char != "/"):
+                            following.add((i, offset + 1))
+                        break
+            active = following
+            if not active:
+                break
+        return frozenset((i, j) for i, j in active if j < len(globs[i]))
+
+    def resolve_entry(path: Path) -> tuple[Path, bool]:
+        # Parent is already physical. Expand components before interpreting '..'.
+        current = path.parent
+        remaining = [path.name]
+        replaceable = False
+        hops = 0
+        while remaining:
+            part = remaining.pop()
+            if part == "..":
+                replaceable |= writable(current)
+                current = current.parent
+                continue
+            current /= part
+            if stat.S_ISLNK(current.lstat().st_mode):
+                hops += 1
+                if hops > 40:
+                    raise OSError("Too many symlink hops")
+                replaceable |= writable(current)
+                remaining.extend(reversed(current.readlink().parts))
+                current = current.parent
+        return current, replaceable
+
+    visited: set[tuple[int, int, bool, bool, _GlobPositions]] = set()
+    pending = [(root, "", frozenset[tuple[int, int]](), False, False)]
+    for _ in range(100_000):
+        if not pending:
+            break
+        path, rel, ancestors, inherited, replaceable = pending.pop()
+        frozen = inherited or bool(rel and path_matches_any(rel, patterns))
+        positions = frozenset[tuple[int, int]]() if frozen else prefix_states(rel)
+        concrete = any(
+            "**" not in globs[i][:j] and "skip_dirs" not in globs[i][:j] for i, j in positions
+        )
+        required = frozen or concrete
+        if not frozen and not positions:
+            continue
+        try:
+            if path.is_symlink():
+                path, unsafe = resolve_entry(path)
+                if not required and not path.is_relative_to(root):
+                    continue
+                replaceable |= unsafe
+            info = path.stat()
+            if frozen and (replaceable or writable(path)):
+                warnings.append(
+                    f"Frozen path {rel} is writable by lane_user {user} (ownership allows chmod)"
+                )
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            identity = (info.st_dev, info.st_ino)
+            if identity in ancestors:
+                if required:
+                    warnings.append(f"Cannot inspect frozen path {rel}: directory cycle")
+                continue
+            # Aliases are equivalent only with the same remaining glob states.
+            state = (*identity, frozen, replaceable, positions)
+            if state in visited:
+                continue
+            visited.add(state)
+            seen = ancestors | {identity}
+            for child in path.iterdir():
+                if frozen or child.name not in {".git", ".venv", "node_modules", "__pycache__"}:
+                    name = f"{rel}/{child.name}" if rel else child.name
+                    pending.append((child, name, seen, frozen, replaceable))
+        except (OSError, RuntimeError):
+            if required:
+                warnings.append(f"Cannot inspect frozen path {rel}")
+    if pending:
+        warnings.append("Frozen path inspection truncated at visit limit")
+    return tuple(warnings)
