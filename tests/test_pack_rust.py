@@ -123,14 +123,23 @@ def test_empty_home_rust_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
 def test_adapter(tmp_path: Path):
     shutil.copytree(T, tmp_path, dirs_exist_ok=True)
-    env = rust.tool_env(tmp_path / "home")
+    shutil.copy(T.parents[1] / "specs/traces/step_cache.itf.json", tmp_path / "real.json")
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "tests/trace.rs").write_text(
+        '#[test] fn real(){rust_itf_adapter::Trace::load(&std::fs::read("real.json").unwrap()).unwrap();}'
+    )
+    env = rust.tool_env(tmp_path / "target/adapter-home")
     p = subprocess.run(
         ["cargo", "test", "--offline"], env=env, cwd=tmp_path, capture_output=True, text=True
     )
     if p.returncode and "offline" in p.stderr:
         pytest.skip("uncached dependencies")
     p.check_returncode()
-    (tmp_path / "t").write_text('{"states":[{"count":1}]}')
+    assert rust.check(tmp_path, rust.Policy(), "test") == [2]
+    assert rust.check(tmp_path, rust.Policy(), "clippy") == [1]
+    (tmp_path / "t").write_text(
+        '{"vars":["count"],"params":[],"loop":0,"#meta":{},"states":[{"count":1}]}'
+    )
 
     for name, rc in [("baseline", 0), ("increment", 1), ("bad", 127)]:
         p = subprocess.run(
@@ -157,6 +166,7 @@ def test_adapter(tmp_path: Path):
     for raw in [
         '{"states":[{"count":{"#bigint":"1","extra":2}}]}',
         '{"states":[{"count":1,"count":999}]}',
+        '{"states":[{"count":{"#bigint":"1","#bigint":"999"}}]}',
         '{"states":[{"count":1}],"extra":0}',
         None,
     ]:
@@ -381,7 +391,16 @@ def test_gate_rejects(crate: Path, case: str):
             rust.check(crate, rust.Policy(), tool, "." if tool == "kani" else None)
 
 
-@pytest.mark.parametrize("line", ["(1 undetermined)", "0 of 0 failed", "error: bad"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "(1 undetermined)",
+        "0 of 0 failed",
+        "verification failed",
+        "0 of 0 cover properties satisfied",
+        "error: bad",
+    ],
+)
 def test_negative_diagnostics(line: str):
     tool = "verus" if line.startswith("error") else "kani"
     with pytest.raises(ValueError):
@@ -406,3 +425,90 @@ def test_live_inventory(crate: Path):
     dst.write_text("#[test] fn exit(){std::process::exit(0)}")
     with pytest.raises(ValueError):
         rust.check(crate, rust.Policy(), "dst")
+
+
+def test_binary(crate: Path):
+    (crate / "src/lib.rs").unlink()
+    (crate / "src/main.rs").write_text("fn main() {}")
+    assert rust.check(crate, rust.Policy(), "clippy") == [1]
+
+
+def test_suffixes(crate: Path):
+    (crate / "src/lib.rs").write_text("""/// ```no_run
+/// panic!();
+/// ```
+/// ```compile_fail
+/// missing();
+/// ```
+pub fn docs() {}
+#[test] #[should_panic] fn sp(){panic!()}""")
+    assert rust.check(crate, rust.Policy(), "test") == [3]
+
+
+@pytest.mark.parametrize(
+    "attr",
+    [
+        "allow(warnings)",
+        "allow(clippy::all)",
+        "allow(forbidden_lint_groups)",
+        "allow(clippy::all, warnings)",
+        "cfg_attr(clippy, allow(clippy::all))",
+        "expect(unused)",
+        "cfg_attr(clippy, expect(dead_code))",
+    ],
+)
+def test_inner(crate: Path, attr: str):
+    (crate / "src/lib.rs").write_text(f"#![{attr}]\n")
+    with pytest.raises(ValueError, match="suppression"):
+        rust.check(crate, rust.Policy(), "clippy")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        '[lints.rust]\nwarnings="allow"\nunused="allow"',
+        '[lints.clippy]\nall={level="allow"}',
+        '[workspace.lints.rust]\nunused="allow"\n[lints]\nworkspace=true',
+        "[lib]\ndoctest=false",
+        "autotests=false",
+        '[[test]]\nname="extra"\nrequired-features=["extra"]',
+        '[dependencies]\nh={path="target/hidden_dep"}',
+        '[dependencies]\nh={path="../outside_dep"}',
+    ],
+)
+def test_manifest_policy(crate: Path, extra: str):
+    m = crate / "Cargo.toml"
+    m.write_text(m.read_text() + extra)
+    with pytest.raises(ValueError, match=r"suppression|disabled Cargo|dependency"):
+        rust.check(crate, rust.Policy(), "clippy" if "lints" in extra else "test")
+
+
+def test_parent_flags(crate: Path):
+    root = crate / "nested"
+    root.mkdir()
+    for name in ("src", "Cargo.toml"):
+        (crate / name).rename(root / name)
+    (crate / ".cargo").mkdir()
+    (crate / ".cargo/config.toml").write_text(
+        '[build]\nrustflags=["--cap-lints=allow"]\nrustc-wrapper="missing-wrapper"\nrustc-workspace-wrapper="missing-wrapper"'
+    )
+    assert rust.check(root, rust.Policy(), "clippy") == [1]
+    (root / "src/lib.rs").write_text("fn unused(){}")
+    with pytest.raises(ValueError):
+        rust.check(root, rust.Policy(), "clippy")
+
+
+@pytest.mark.parametrize(
+    "tool,target", [("test", "src/lib.rs"), ("test", "tests/dst.rs"), ("dst", "tests/dst.rs")]
+)
+def test_isolated(crate: Path, tool: str, target: str):
+    (crate / "tests").mkdir()
+    (crate / target).write_text(
+        r'''#[test] fn a(){use std::io::Write;
+    writeln!(std::io::stdout(),"ok\ntest z ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\nSS_DST {}",r#"'''
+        + (F / "dst.json").read_text().strip()
+        + r""""#).unwrap();std::process::exit(0)}
+    #[test] fn z(){panic!()}"""
+    )
+    with pytest.raises(ValueError, match="exit 101"):
+        rust.check(crate, rust.Policy(), tool)

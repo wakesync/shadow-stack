@@ -9,6 +9,55 @@ impl std::ops::Deref for State {
         &self.0
     }
 }
+pub struct UniqueValue(pub Value);
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Json;
+        impl<'de> serde::de::Visitor<'de> for Json {
+            type Value = UniqueValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON with unique keys")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                input: A,
+            ) -> Result<UniqueValue, A::Error> {
+                let state =
+                    State::deserialize(serde::de::value::MapAccessDeserializer::new(input))?;
+                Ok(UniqueValue(Value::Object(state.0)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut input: A,
+            ) -> Result<UniqueValue, A::Error> {
+                let mut items = Vec::new();
+                while let Some(UniqueValue(item)) = input.next_element()? {
+                    items.push(item);
+                }
+                Ok(UniqueValue(Value::Array(items)))
+            }
+            fn visit_unit<E>(self) -> Result<UniqueValue, E> {
+                Ok(UniqueValue(Value::Null))
+            }
+            fn visit_str<E>(self, x: &str) -> Result<UniqueValue, E> {
+                Ok(UniqueValue(x.into()))
+            }
+            fn visit_i64<E>(self, x: i64) -> Result<UniqueValue, E> {
+                Ok(UniqueValue(x.into()))
+            }
+            fn visit_u64<E>(self, x: u64) -> Result<UniqueValue, E> {
+                Ok(UniqueValue(x.into()))
+            }
+            fn visit_f64<E>(self, x: f64) -> Result<UniqueValue, E> {
+                Ok(UniqueValue(x.into()))
+            }
+            fn visit_bool<E>(self, x: bool) -> Result<UniqueValue, E> {
+                Ok(UniqueValue(x.into()))
+            }
+        }
+        d.deserialize_any(Json)
+    }
+}
 impl<'de> Deserialize<'de> for State {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Unique;
@@ -22,7 +71,7 @@ impl<'de> Deserialize<'de> for State {
                 mut input: A,
             ) -> Result<State, A::Error> {
                 let mut fields = Map::new();
-                while let Some((key, value)) = input.next_entry()? {
+                while let Some((key, UniqueValue(value))) = input.next_entry()? {
                     if fields.insert(key, value).is_some() {
                         return Err(serde::de::Error::custom("duplicate state key"));
                     }
@@ -38,6 +87,12 @@ impl<'de> Deserialize<'de> for State {
 pub struct Trace {
     #[serde(default, rename = "#meta")]
     pub meta: State,
+    #[serde(default)]
+    pub vars: Vec<String>,
+    #[serde(default)]
+    pub params: Option<UniqueValue>,
+    #[serde(default, rename = "loop")]
+    pub loop_index: Option<usize>,
     pub states: Vec<State>,
 }
 impl Trace {

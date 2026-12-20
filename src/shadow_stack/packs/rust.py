@@ -75,6 +75,18 @@ def scan(tool: str, source: str) -> None:
     tokens = [
         t.text.removeprefix("r#") if t.kind != "literal" else "LITERAL" for t in _lex_verus(source)
     ]
+    if tool == "clippy":
+        # Inner attributes also cover conditional and nested cfg_attr forms.
+        for i, token in enumerate(tokens):
+            if token == "#" and tokens[i + 1 : i + 3] == ["!", "["]:
+                depth = 1
+                for j in range(i + 3, len(tokens)):
+                    depth += int(tokens[j] == "[") - int(tokens[j] == "]")
+                    if not depth:
+                        break
+                    if tokens[j] in {"allow", "expect"} and tokens[j + 1 : j + 2] == ["("]:
+                        raise ValueError("inner lint suppression")
+        return
     forbidden = {"admit", "assume"}
     if tool == "verus":
         forbidden.update(
@@ -192,7 +204,9 @@ def dst(text: str) -> int:
     return len(rows)
 
 
-def validate(tool: str, text: str, rc: int = 0, expected: list[str] | None = None) -> int:
+def validate(
+    tool: str, text: str, rc: int = 0, expected: list[str] | None = None, *, exact: bool = False
+) -> int:
     text = re.sub(r"\x1b\[[0-9;]*m", "", text) if tool != "dst" else text
     if rc or not text.strip():
         raise ValueError(f"{tool}: empty output or exit {rc}")
@@ -210,14 +224,14 @@ def validate(tool: str, text: str, rc: int = 0, expected: list[str] | None = Non
             elif result := re.fullmatch(r"test (.+) \.\.\. ok", line):
                 if pending is None:
                     raise ValueError("unexpected test result")
-                seen.append(result[1])
+                seen.append(re.sub(r" - (?:should panic|compile(?: fail)?)$", "", result[1]))
                 passed += 1
             elif line.startswith("test result:"):
                 m = re.fullmatch(
-                    r"test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out(?:; finished in [\d.]+s)?",
+                    r"test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; (\d+) filtered out(?:; finished in [\d.]+s)?",
                     line,
                 )
-                if not m or pending != int(m[1]) or passed != pending:
+                if not m or (not exact and int(m[2])) or pending != int(m[1]) or passed != pending:
                     raise ValueError("failed or malformed cargo summary")
                 count += int(m[1])
                 pending = None
@@ -251,7 +265,7 @@ def validate(tool: str, text: str, rc: int = 0, expected: list[str] | None = Non
         if (
             not re.search(r"\b(?:FAILED|UNDETERMINED|UNREACHABLE|UNSATISFIED|FAILURE)\b", text)
             and not re.search(
-                r"(?i)\b[1-9]\d*\s+(?:unreachable|undetermined|failed|unsatisfied|skipped)\b|\b0 of 0 failed\b|warning.*stub",
+                r"(?i)\b[1-9]\d*\s+(?:unreachable|undetermined|failed|unsatisfied|skipped)\b|\b0 of 0 failed\b|\b0 of 0 cover properties satisfied\b|\bverification failed\b|warning.*stub",
                 text,
             )
             and all(
@@ -306,7 +320,14 @@ def tool_env(home: Path) -> dict[str, str]:
             source = proxy / name
         if source.is_dir():
             (cargo / name).symlink_to(source.resolve(), target_is_directory=True)
-    env.update(HOME=str(home), CARGO_HOME=str(cargo), CARGO_TERM_COLOR="never")
+    env.update(
+        CARGO_ENCODED_RUSTFLAGS="",
+        RUSTC_WRAPPER="",
+        RUSTC_WORKSPACE_WRAPPER="",
+        HOME=str(home),
+        CARGO_HOME=str(cargo),
+        CARGO_TERM_COLOR="never",
+    )
     return env
 
 
@@ -318,6 +339,39 @@ def source_path(root: Path, path: Path) -> Path:
     if SKIP.intersection(rel.parts) or path.suffix != ".rs":
         raise ValueError("unscanned Cargo source")
     return local(root, str(rel))
+
+
+def audit_tables(root: Path, base: Path, data: dict[str, Any]) -> None:
+    workspace = data.get("workspace", {})
+    for table in (data, workspace):
+        for group in ("rust", "clippy"):
+            for lint in table.get("lints", {}).get(group, {}).values():
+                if lint == "allow" or (
+                    isinstance(lint, dict) and cast(dict[str, Any], lint).get("level") == "allow"
+                ):
+                    raise ValueError("manifest lint suppression")
+    groups = list(data.get("patch", {}).values())
+    for table in (data, workspace, *data.get("target", {}).values()):
+        for name in (
+            "dependencies",
+            "dev-dependencies",
+            "build-dependencies",
+            "dev_dependencies",
+            "build_dependencies",
+        ):
+            groups.append(table.get(name, {}))
+    for group in groups:
+        for dep in group.values():
+            if isinstance(dep, dict) and "path" in dep:
+                path = (base / cast(dict[str, str], dep)["path"]).resolve()
+                if not path.is_relative_to(root) or SKIP.intersection(path.relative_to(root).parts):
+                    raise ValueError("unscanned Cargo dependency")
+    if (
+        data.get("package", {}).get("autotests") is False
+        or data.get("lib", {}).get("doctest") is False
+        or any(item.get("required-features") for item in data.get("test", []))
+    ):
+        raise ValueError("disabled Cargo tests")
 
 
 def audit(root: Path, tool: str) -> set[Path]:
@@ -337,6 +391,7 @@ def audit(root: Path, tool: str) -> set[Path]:
         manifests.add(manifest)
         data = tomllib.loads(manifest.read_text())
         try:
+            audit_tables(root, base, data)
             for section in ("workspace", "package", "project"):
                 table = data.get(section, {})
                 if tool == "kani" and "kani" in table.get("metadata", {}):
@@ -368,23 +423,66 @@ def invoke(cmd: list[str], root: Path, env: dict[str, str], timeout: float) -> t
     return p.stdout, p.stderr
 
 
-def metadata(root: Path, env: dict[str, str], timeout: float, manifests: set[Path]) -> None:
+def metadata(root: Path, env: dict[str, str], timeout: float, manifests: set[Path]) -> bool:
     stdout, _ = invoke(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"], root, env, timeout
     )
     info = json.loads(stdout)
     if Path(info["workspace_root"]) != root:
         raise ValueError("external workspace")
+    docs = False
     for package in info["packages"]:
         if Path(package["manifest_path"]) not in manifests:
             raise ValueError("unaudited member")
         for target in package["targets"]:
+            docs |= target["doctest"]
             source_path(root, Path(target["src_path"]))
-            if target.get("harness") is False or (
-                not target["test"]
-                and not set(target["kind"]).intersection({"example", "bench", "custom-build"})
+            if not target["test"] and not set(target["kind"]).intersection(
+                {"example", "bench", "custom-build"}
             ):
                 raise ValueError("disabled target")
+    return docs
+
+
+def live_tests(
+    cmd: list[str], root: Path, env: dict[str, str], timeout: float, is_dst: bool, docs: bool
+) -> tuple[int, str]:
+    def run(args: list[str]) -> str:
+        return invoke(args, root, env, timeout)[0]
+
+    def inventory(args: list[str]) -> list[str]:
+        listing = run([*args, "--", "--list", "--format", "terse"])
+        return re.findall(r"(?m)^(.+): test$", listing)
+
+    tests = cmd if is_dst else [*cmd, "--tests"]
+    run([*tests, "--no-run"])
+    count = 0
+    receipts: list[str] = []
+    mismatch = None
+    # Cargo invokes each matching target separately, even for shared test names.
+    for name, multiplicity in Counter(inventory(tests)).items():
+        args = [*tests, "--", "--exact", name, "--test-threads=1"]
+        if is_dst:
+            args.append("--show-output")
+        result = run(args)
+        try:
+            count += validate("test", result, expected=[name] * multiplicity, exact=True)
+        except ValueError as exc:
+            # Still execute the remaining names after a premature zero exit.
+            mismatch = exc
+        if is_dst:
+            receipts.extend(
+                s.removeprefix("SS_DST ") for s in result.splitlines() if s.startswith("SS_DST ")
+            )
+    if mismatch:
+        raise mismatch
+    if docs and not is_dst:
+        doc = [*cmd, "--doc"]
+        if names := inventory(doc):
+            count += validate("test", run([*doc, "--", "--test-threads=1"]), expected=names)
+    if not count:
+        raise ValueError("empty test inventory")
+    return count, "\n".join(receipts)
 
 
 def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list[int]:
@@ -396,7 +494,7 @@ def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list
     ):
         raise ValueError("require Cargo.toml and worktree-local target")
     manifests = audit(root, tool)
-    if tool in ("verus", "kani"):
+    if tool in ("verus", "kani", "clippy"):
         if tool == "verus" and not local(root, cfg.entry).is_file():
             raise ValueError("missing Rust entry")
         scanned = 0
@@ -427,9 +525,7 @@ def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list
         jobs.extend([*base, "--features", f] for f in cfg.features)
         if tool == "clippy":
             for job in jobs:
-                job.extend(
-                    ["--", "-F", "warnings", "-F", "clippy::all", "-F", "forbidden_lint_groups"]
-                )
+                job.extend(["--", "-D", "warnings", "-D", "clippy::all"])
     counts: list[int] = []
     for i, cmd in enumerate(jobs):
         if output is not None:
@@ -439,30 +535,15 @@ def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list
             with tempfile.TemporaryDirectory() as home:
                 env = tool_env(Path(home))
                 env["CARGO_TARGET_DIR"] = str(target)
-                if tool != "verus":
-                    metadata(root, env, cfg.timeout, manifests)
-                expected: list[str] = []
+                docs = tool != "verus" and metadata(root, env, cfg.timeout, manifests)
                 if tool in ("test", "dst"):
-                    listing, _ = invoke(
-                        [*cmd, "--", "--list", "--format", "terse"], root, env, cfg.timeout
-                    )
-                    expected = re.findall(r"(?m)^(.+): test$", listing)
-                    cmd = [*cmd, "--", "--test-threads=1"]
-                    if tool == "dst":
-                        cmd.append("--show-output")
-                stdout, stderr = invoke(cmd, root, env, cfg.timeout)
-            if tool in ("test", "dst"):
-                n = validate("test", stdout, expected=expected)
-                if tool == "test":
-                    counts.append(n)
-                    continue
-                text = "\n".join(
-                    s.removeprefix("SS_DST ")
-                    for s in stdout.splitlines()
-                    if s.startswith("SS_DST ")
-                )
-            else:
-                text = stdout + "\n" + stderr
+                    count, text = live_tests(cmd, root, env, cfg.timeout, tool == "dst", docs)
+                    if tool == "test":
+                        counts.append(count)
+                        continue
+                else:
+                    stdout, stderr = invoke(cmd, root, env, cfg.timeout)
+                    text = stdout + "\n" + stderr
         counts.append(validate(tool, text))
     return counts
 
