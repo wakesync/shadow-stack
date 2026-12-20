@@ -5,6 +5,9 @@ import math
 import os
 import re
 import shutil
+import tempfile
+import tomllib
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -189,27 +192,37 @@ def dst(text: str) -> int:
     return len(rows)
 
 
-def validate(tool: str, text: str, rc: int = 0) -> int:
+def validate(tool: str, text: str, rc: int = 0, expected: list[str] | None = None) -> int:
     text = re.sub(r"\x1b\[[0-9;]*m", "", text) if tool != "dst" else text
     if rc or not text.strip():
         raise ValueError(f"{tool}: empty output or exit {rc}")
     count = 0
     if tool == "test":
+        seen: list[str] = []
+        passed = 0
         pending = None
         for line in map(str.strip, text.splitlines()):
             if header := re.fullmatch(r"running (\d+) tests?", line):
                 if pending is not None:
                     raise ValueError("missing cargo summary")
                 pending = int(header[1])
-            elif line.startswith("test result"):
+                passed = 0
+            elif result := re.fullmatch(r"test (.+) \.\.\. ok", line):
+                if pending is None:
+                    raise ValueError("unexpected test result")
+                seen.append(result[1])
+                passed += 1
+            elif line.startswith("test result:"):
                 m = re.fullmatch(
-                    r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; \d+ measured; 0 filtered out(?:; finished in [\d.]+s)?",
+                    r"test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out(?:; finished in [\d.]+s)?",
                     line,
                 )
-                if not m or pending != int(m[1]) + int(m[2]):
+                if not m or pending != int(m[1]) or passed != pending:
                     raise ValueError("failed or malformed cargo summary")
                 count += int(m[1])
                 pending = None
+        if expected is not None and Counter(seen) != Counter(expected):
+            raise ValueError("cargo test list mismatch")
         if pending is not None:
             raise ValueError("missing cargo summary")
     elif tool == "clippy":
@@ -218,6 +231,8 @@ def validate(tool: str, text: str, rc: int = 0) -> int:
         ) and re.search(r"(?m)^\s*Finished\b", text):
             count = 1
     elif tool == "verus":
+        if re.search(r"(?im)^\s*error(?:\[|:)", text):
+            raise ValueError("Verus error")
         lines = [
             s.strip() for s in text.splitlines() if s.strip().startswith("verification results")
         ]
@@ -235,7 +250,10 @@ def validate(tool: str, text: str, rc: int = 0) -> int:
         )
         if (
             not re.search(r"\b(?:FAILED|UNDETERMINED|UNREACHABLE|UNSATISFIED|FAILURE)\b", text)
-            and not re.search(r"(?i)\b[1-9]\d* unreachable\b|warning.*stub", text)
+            and not re.search(
+                r"(?i)\b[1-9]\d*\s+(?:unreachable|undetermined|failed|unsatisfied|skipped)\b|\b0 of 0 failed\b|warning.*stub",
+                text,
+            )
             and all(
                 int(a) == int(b)
                 for a, b in re.findall(r"(\d+) of (\d+) cover propert(?:y|ies) satisfied", text)
@@ -269,35 +287,104 @@ def rustup_proxy_home() -> Path | None:
     return None
 
 
-def tool_env() -> dict[str, str]:
+def tool_env(home: Path) -> dict[str, str]:
     env = {
-        k: os.environ[k]
-        for k in [
-            "HOME",
-            "PATH",
-            "RUSTUP_HOME",
-            "CARGO_HOME",
-            "RUSTUP_TOOLCHAIN",
-            "RUSTC",
-            "CC",
-            "CXX",
-            "TMPDIR",
-            "LD_LIBRARY_PATH",
-            "PKG_CONFIG_PATH",
-            "SSL_CERT_FILE",
-            "LANG",
-            "LC_ALL",
-        ]
-        if k in os.environ
+        k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "RUSTUP_TOOLCHAIN") if k in os.environ
     }
-    # Gate HOME is isolated. Recover only rustup metadata, not Cargo credentials/config.
-    if "RUSTUP_HOME" not in env and not (Path.home() / ".rustup").exists():
-        proxy_home = rustup_proxy_home()
-        if proxy_home is not None:
-            rustup = proxy_home.parent / ".rustup"
-            if (rustup / "settings.toml").is_file():
-                env["RUSTUP_HOME"] = str(rustup)
+    proxy = rustup_proxy_home()
+    rustup = Path(os.environ.get("RUSTUP_HOME", Path.home() / ".rustup"))
+    if not (rustup / "settings.toml").is_file() and proxy:
+        rustup = proxy.parent / ".rustup"
+    if (rustup / "settings.toml").is_file():
+        env["RUSTUP_HOME"] = str(rustup)
+    cargo = home / ".cargo"
+    cargo.mkdir(parents=True)
+    cache = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    for name in ("registry", "git"):
+        source = cache / name
+        if not source.is_dir() and proxy:
+            source = proxy / name
+        if source.is_dir():
+            (cargo / name).symlink_to(source.resolve(), target_is_directory=True)
+    env.update(HOME=str(home), CARGO_HOME=str(cargo), CARGO_TERM_COLOR="never")
     return env
+
+
+SKIP = {".git", ".venv", "target"}
+
+
+def source_path(root: Path, path: Path) -> Path:
+    rel = path.relative_to(root)
+    if SKIP.intersection(rel.parts) or path.suffix != ".rs":
+        raise ValueError("unscanned Cargo source")
+    return local(root, str(rel))
+
+
+def audit(root: Path, tool: str) -> set[Path]:
+    manifests: set[Path] = set()
+    for folder, dirs, files in os.walk(root, onerror=_raise):
+        base = Path(folder)
+        names = set(dirs + files)
+        if (
+            names.intersection({"rust-toolchain", "rust-toolchain.toml"})
+            or (base.name == ".cargo" and names.intersection({"config", "config.toml"}))
+            or (".cargo" in names and (base / ".cargo").is_symlink())
+        ):
+            raise ValueError("local Rust configuration")
+        if "Cargo.toml" not in files or SKIP.intersection(base.relative_to(root).parts[:1]):
+            continue
+        manifest = local(root, str((base / "Cargo.toml").relative_to(root)))
+        manifests.add(manifest)
+        data = tomllib.loads(manifest.read_text())
+        try:
+            for section in ("workspace", "package", "project"):
+                table = data.get(section, {})
+                if tool == "kani" and "kani" in table.get("metadata", {}):
+                    raise ValueError("Kani metadata")
+                if isinstance(build := table.get("build"), str):
+                    source_path(root, base / build)
+            for kind in ("lib", "bin", "test", "example", "bench"):
+                for item in [data.get("lib", {})] if kind == "lib" else data.get(kind, []):
+                    if kind in ("lib", "bin", "test") and (
+                        item.get("test") is False or item.get("harness") is False
+                    ):
+                        raise ValueError("disabled Cargo tests")
+                    if "path" in item:
+                        source_path(root, base / item["path"])
+        except (AttributeError, TypeError, KeyError) as exc:
+            raise ValueError("invalid Cargo manifest") from exc
+    return manifests
+
+
+def invoke(cmd: list[str], root: Path, env: dict[str, str], timeout: float) -> tuple[str, str]:
+    try:
+        p = capture(tuple(cmd), root, env, timeout)
+    except FileNotFoundError as exc:
+        raise MissingTool(cmd[0]) from exc
+    if p.returncode == 127 or "no such command:" in p.stderr:
+        raise MissingTool(" ".join(cmd))
+    if p.returncode or "[truncated]" in p.stdout + p.stderr:
+        raise ValueError(f"{cmd[1]}: exit {p.returncode} or truncated evidence")
+    return p.stdout, p.stderr
+
+
+def metadata(root: Path, env: dict[str, str], timeout: float, manifests: set[Path]) -> None:
+    stdout, _ = invoke(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"], root, env, timeout
+    )
+    info = json.loads(stdout)
+    if Path(info["workspace_root"]) != root:
+        raise ValueError("external workspace")
+    for package in info["packages"]:
+        if Path(package["manifest_path"]) not in manifests:
+            raise ValueError("unaudited member")
+        for target in package["targets"]:
+            source_path(root, Path(target["src_path"]))
+            if target.get("harness") is False or (
+                not target["test"]
+                and not set(target["kind"]).intersection({"example", "bench", "custom-build"})
+            ):
+                raise ValueError("disabled target")
 
 
 def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list[int]:
@@ -308,6 +395,7 @@ def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list
         or (root / os.environ.get("CARGO_TARGET_DIR", "target")).resolve() != target
     ):
         raise ValueError("require Cargo.toml and worktree-local target")
+    manifests = audit(root, tool)
     if tool in ("verus", "kani"):
         if tool == "verus" and not local(root, cfg.entry).is_file():
             raise ValueError("missing Rust entry")
@@ -326,11 +414,11 @@ def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list
         if not scanned:
             raise ValueError("no Rust source")
     jobs = {
-        "test": [["cargo", "test"]],
-        "clippy": [["cargo", "clippy", "--all-targets"]],
+        "test": [["cargo", "test", "--workspace"]],
+        "clippy": [["cargo", "clippy", "--workspace", "--all-targets"]],
         "verus": [["verus", "--no-cheating", cfg.entry]],
         "kani": [["cargo", "kani"]],
-        "dst": [["cargo", "test", "--test", "dst", "--", "--nocapture"]],
+        "dst": [["cargo", "test", "--workspace", "--test", "dst"]],
     }[tool]
     if tool in ("test", "clippy"):
         base = jobs[0]
@@ -339,34 +427,43 @@ def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list
         jobs.extend([*base, "--features", f] for f in cfg.features)
         if tool == "clippy":
             for job in jobs:
-                job.extend(["--", "-F", "warnings", "-F", "clippy::all"])
+                job.extend(
+                    ["--", "-F", "warnings", "-F", "clippy::all", "-F", "forbidden_lint_groups"]
+                )
     counts: list[int] = []
     for i, cmd in enumerate(jobs):
         if output is not None:
             path = local(root, output) / f"{tool}-{i}.txt"
             text = local(root, str(path.relative_to(root))).read_text()
-            rc = 0
         else:
-            env = tool_env()
-            env.update(CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never")
-            try:
-                p = capture(tuple(cmd), root, env, cfg.timeout)
-            except FileNotFoundError as exc:
-                raise MissingTool(cmd[0]) from exc
-            if p.returncode == 127 or "no such command:" in p.stderr:
-                raise MissingTool(" ".join(cmd))
-            if "[truncated]" in p.stdout + p.stderr:
-                raise ValueError("truncated Rust evidence")
-            text = p.stdout + "\n" + p.stderr
-            rc = p.returncode
-            if tool == "dst":
-                validate("test", text, rc)
+            with tempfile.TemporaryDirectory() as home:
+                env = tool_env(Path(home))
+                env["CARGO_TARGET_DIR"] = str(target)
+                if tool != "verus":
+                    metadata(root, env, cfg.timeout, manifests)
+                expected: list[str] = []
+                if tool in ("test", "dst"):
+                    listing, _ = invoke(
+                        [*cmd, "--", "--list", "--format", "terse"], root, env, cfg.timeout
+                    )
+                    expected = re.findall(r"(?m)^(.+): test$", listing)
+                    cmd = [*cmd, "--", "--test-threads=1"]
+                    if tool == "dst":
+                        cmd.append("--show-output")
+                stdout, stderr = invoke(cmd, root, env, cfg.timeout)
+            if tool in ("test", "dst"):
+                n = validate("test", stdout, expected=expected)
+                if tool == "test":
+                    counts.append(n)
+                    continue
                 text = "\n".join(
                     s.removeprefix("SS_DST ")
-                    for s in p.stdout.splitlines()
+                    for s in stdout.splitlines()
                     if s.startswith("SS_DST ")
                 )
-        counts.append(validate(tool, text, rc))
+            else:
+                text = stdout + "\n" + stderr
+        counts.append(validate(tool, text))
     return counts
 
 

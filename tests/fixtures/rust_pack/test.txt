@@ -1,4 +1,4 @@
-running 1 test
-test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
 running 2 tests
+test a ... ok
+test b ... ok
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out

@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -100,7 +101,13 @@ def test_template():
 @pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
 def test_empty_home_rust_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     home = tmp_path / "empty"
+    tmp_path = tmp_path / "repo"
+    tmp_path.mkdir()
     home.mkdir()
+    (home / ".rustup").mkdir()
+    (home / ".cargo").mkdir()
+    (home / ".cargo/config.toml").write_text("invalid")
+    monkeypatch.setenv("RUSTC", "missing")
     monkeypatch.setenv("HOME", str(home))
     for key in ("CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"):
         monkeypatch.delenv(key, raising=False)
@@ -116,14 +123,7 @@ def test_empty_home_rust_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
 def test_adapter(tmp_path: Path):
     shutil.copytree(T, tmp_path, dirs_exist_ok=True)
-    env = rust.tool_env()
-    # Reuse only cached registry packages for offline builds under an isolated HOME.
-    proxy_home = rust.rustup_proxy_home()
-    if "CARGO_HOME" not in env and proxy_home and (proxy_home / "registry").is_dir():
-        cache = tmp_path / "cargo-cache"
-        cache.mkdir()
-        (cache / "registry").symlink_to(proxy_home / "registry", target_is_directory=True)
-        env["CARGO_HOME"] = str(cache)
+    env = rust.tool_env(tmp_path / "home")
     p = subprocess.run(
         ["cargo", "test", "--offline"], env=env, cwd=tmp_path, capture_output=True, text=True
     )
@@ -144,6 +144,31 @@ def test_adapter(tmp_path: Path):
         assert _verdict(p.stdout, name, tmp_path, "t")["phase"] == (
             "setup" if rc == 127 else "verdict"
         )
+
+    (tmp_path / "t").write_text('{"states":[{"count":9223372036854775807}]}')
+    killed = subprocess.run(
+        [str(tmp_path / "target/debug/rust-itf-adapter"), "t"],
+        cwd=tmp_path,
+        env=dict(env, REPLAY_MUTANT="increment"),
+        capture_output=True,
+        text=True,
+    )
+    assert killed.returncode == 1 and json.loads(killed.stdout)["killed_by"] == "CountMatches"
+    for raw in [
+        '{"states":[{"count":{"#bigint":"1","extra":2}}]}',
+        '{"states":[{"count":1,"count":999}]}',
+        '{"states":[{"count":1}],"extra":0}',
+        None,
+    ]:
+        if raw:
+            (tmp_path / "t").write_text(raw)
+        result = subprocess.run(
+            [str(tmp_path / "target/debug/rust-itf-adapter"), "t" if raw else "\udcff"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 127 and json.loads(result.stdout)["phase"] == "setup"
 
 
 def test_incomplete_evidence():
@@ -264,3 +289,120 @@ def test_nested(tmp_path: Path, folder: str, monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(ValueError):
         rust.local(tmp_path, "target")
     rust.parse({}, Path("."))
+
+
+@pytest.fixture
+def crate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n'
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text("#[test] fn good() {}")
+    return tmp_path
+
+
+@pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "harness",
+        "exit",
+        "ignored",
+        "disabled",
+        "member",
+        "lint",
+        "runner",
+        "flags",
+        "wrapper",
+        "toolchain",
+        "hidden",
+        "kani",
+    ],
+)
+def test_gate_rejects(crate: Path, case: str):
+    manifest = crate / "Cargo.toml"
+    src = crate / "src/lib.rs"
+    tools = ["test"]
+    summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+    if case == "harness":
+        manifest.write_text(
+            manifest.read_text() + '[[test]]\nname="fake"\npath="fake.rs"\nharness=false\n'
+        )
+        (crate / "fake.rs").write_text('fn main(){println!("running 2 tests\\n' + summary + '");}')
+    elif case == "exit":
+        src.write_text(
+            '#[test] fn a(){use std::io::Write; writeln!(std::io::stdout(),"\\n'
+            + summary
+            + '").unwrap(); std::process::exit(0)} #[test] fn z(){panic!()}'
+        )
+    elif case == "ignored":
+        src.write_text(src.read_text() + " #[test] #[ignore] fn bad(){panic!()}")
+    elif case == "disabled":
+        manifest.write_text(manifest.read_text() + "[lib]\ntest=false\n")
+        (crate / "tests").mkdir()
+        (crate / "tests/good.rs").write_text(src.read_text())
+    elif case == "member":
+        manifest.write_text(manifest.read_text() + '[workspace]\nmembers=["other"]\n')
+        (crate / "other/src").mkdir(parents=True)
+        (crate / "other/Cargo.toml").write_text(
+            '[package]\nname="other"\nversion="0.1.0"\nedition="2021"'
+        )
+        (crate / "other/src/lib.rs").write_text("#[test] fn bad(){let unused=2; panic!()}")
+        tools.append("clippy")
+    elif case == "lint":
+        tools = ["clippy"]
+        src.write_text(
+            "#![allow(forbidden_lint_groups)]\n#![allow(dead_code, unused_variables, clippy::all)]\nfn unused(){let x=1;}"
+        )
+    elif case == "toolchain":
+        (crate / "rust-toolchain.toml").write_text('[toolchain]\nchannel="stable"')
+    elif case == "hidden":
+        (crate / "target").mkdir()
+        src.rename(crate / "target/hidden.rs")
+        manifest.write_text(manifest.read_text() + '[lib]\npath="target/hidden.rs"')
+    elif case == "kani":
+        manifest.write_text(
+            manifest.read_text() + "[package.metadata.kani.flags]\ndefault-unwind=0"
+        )
+        tools = ["kani"]
+        shutil.copy(F / "kani.txt", crate / "kani-0.txt")
+    else:
+        (crate / ".cargo").mkdir()
+        (crate / ".cargo/config.toml").write_text(
+            {
+                "runner": "[target.'cfg(all())']\nrunner='env'",
+                "flags": '[build]\nrustflags=["--cap-lints=allow"]',
+                "wrapper": '[build]\nrustc-wrapper="env"',
+            }[case]
+        )
+    for tool in tools:
+        with pytest.raises(ValueError):
+            rust.check(crate, rust.Policy(), tool, "." if tool == "kani" else None)
+
+
+@pytest.mark.parametrize("line", ["(1 undetermined)", "0 of 0 failed", "error: bad"])
+def test_negative_diagnostics(line: str):
+    tool = "verus" if line.startswith("error") else "kani"
+    with pytest.raises(ValueError):
+        rust.validate(tool, line + "\n" + (F / f"{tool}.txt").read_text())
+
+
+@pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
+def test_live_inventory(crate: Path):
+    (crate / "src/lib.rs").write_text(
+        "/// ```\n/// assert_eq!(2, 2);\n/// ```\npub fn documented(){} #[test] fn good(){}"
+    )
+    (crate / "tests").mkdir()
+    dst = crate / "tests/dst.rs"
+    dst.write_text(
+        '#[test] fn good(){let receipt=r#"'
+        + (F / "dst.json").read_text().strip()
+        + '"#;println!("SS_DST {receipt}");}'
+    )
+    assert rust.check(crate, rust.Policy(), "test") == [3]
+    assert rust.check(crate, rust.Policy(), "dst") == [1]
+    assert rust.check(crate, rust.Policy(), "clippy") == [1]
+    dst.write_text("#[test] fn exit(){std::process::exit(0)}")
+    with pytest.raises(ValueError):
+        rust.check(crate, rust.Policy(), "dst")
