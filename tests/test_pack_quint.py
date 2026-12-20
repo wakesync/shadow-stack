@@ -412,6 +412,12 @@ def case_round4_wrappers(tmp_path: Path):
     cases = [
         "h(x)",
         "g(x)",
+        "(x >= 0 and x >= -100) iff not(F)",
+        "not(F) implies (x >= 0 and x >= -100)",
+        "(x >= 0 and x >= -100) or (F and T)",
+        "not(if (x >= 0) not(x >= -100) else true)",
+        "(x >= 0 and x >= -100) != false",
+        "(x < 0 or x < -100) implies false",
         "T implies (x >= 0 and true)",
         "if (T) (x >= 0 and true) else false",
         "(x >= 0 and true) or F",
@@ -566,6 +572,63 @@ def case_all(tmp_path: Path, conditional: bool):
     assert q.audit(path, TRACK) == []
 
 
+@cases([True, False])
+def case_local_capture(tmp_path: Path, dead: bool):
+    path = tmp_path / "Counter.qnt"
+    src = (
+        CLEAN.replace("var x", "var w:int var x")
+        .replace("x' = 0", "all { x' = 0, w' = 0 }")
+        .replace("x' = x + 1", "x' = x + 1, w' = w")
+    )
+    if dead:
+        model = """
+        def h(v) = { val a = x; Set(-1).forall(x => a > x or v > 5) }
+        val inv = x >= 0 and { val a = x; Set(-1).forall(x => a > x or w > 5) }
+        val invB = x >= 0 and h(w)
+        val invC = x >= 0 and { def f(k) = x > k or w > 5; Set(-1).forall(x => f(x)) }
+        """
+    else:
+        src = src.replace("x' = 0", "x' = 1").replace("expect(x == 1)", "expect(x == 2)")
+        src = src.replace("x < 2", "x < 3")
+        model = """
+        def h(v) = { val a = x; Set(1).forall(x => a == x and v >= 0) }
+        def pair(v) = Set((5,5)).forall(((a, b)) => v < a and v < b)
+        val inv = w >= 0 and { val a = x; Set(1).forall(x => a == x) }
+        val invB = w >= 0 and h(w)
+        val invC = w >= 0 and Set(x).forall(y => { val a = y; Set(1).forall(y => a == y) })
+        val invPair = x >= 0 and pair(x)
+        """
+    path.write_text(src.replace("val inv = x >= 0", model))
+    errors = q.audit(path, BOUNDS | {"max_steps": 0, "max_samples": 1000})
+    # h(w) itself requires w >= 0, so only its left peer is redundant.
+    expected = ["dead-conjunct invB[0]"]
+    if dead:
+        expected = [f"dead-conjunct {n}[1]" for n in ("inv", "invB", "invC")]
+    assert sorted(e.split(":")[0] for e in errors) == sorted(expected)
+
+
+@cases(["tock", "keepW", "let", "dead"])
+def case_all_dispatch(tmp_path: Path, mode: str):
+    path = tmp_path / "Counter.qnt"
+    src = CLEAN
+    branch = "if (x == 0) tick else bump(1)"
+    helper = "action bump(n:int):bool = all { x < 2, x' = x+n } "
+    if mode in ("tock", "keepW"):
+        src = src.replace("var x", "var w:int var x").replace("x' = 0", "all { x' = 0, w' = 0 }")
+        src = src.replace("then(tick)", "then(step)")
+        helper += f"action {mode} = w' = w "
+        body = f"tock, {branch}" if mode == "tock" else f"{branch}, keepW"
+    else:
+        body = "x >= 0, { val b = (x == 0); if (b) tick else bump(1) }"
+        if mode == "dead":
+            helper = helper.replace("bump", "deadHelper")
+            body = "x >= 0, { val b = false; if (b) deadHelper(1) else tick }"
+    path.write_text(
+        src.replace("action step = any { tick, tick }", helper + f"action step = all {{ {body} }}")
+    )
+    assert q.audit(path, TRACK) == (["never-fired: deadHelper"] if mode == "dead" else [])
+
+
 @cases()
 def case_redundant_guard(tmp_path: Path):
     path = tmp_path / "Counter.qnt"
@@ -579,9 +642,8 @@ def case_redundant_guard(tmp_path: Path):
 
 
 # Start the multi-invariant models first so they do not serialize the tail.
-CASES.sort(
-    key=lambda case: case[0] not in (case_round3_nested, case_round4_wrappers, case_live_probe)
-)
+HEAVY = (case_round3_nested, case_round4_wrappers, case_live_probe, case_local_capture)
+CASES.sort(key=lambda case: case[0] not in HEAVY)
 
 
 @pytest.fixture(scope="module")

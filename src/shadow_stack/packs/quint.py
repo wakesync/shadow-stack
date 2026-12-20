@@ -331,6 +331,8 @@ def definition_offsets(
                 dispatch(node["expr"], choice)
             elif node.get("opcode") == "actionAll":
                 for child in children(node):
+                    while child["kind"] == "let":
+                        child = child["expr"]
                     if child.get("opcode") in ("actionAll", "actionAny", "ite"):
                         dispatch(child)
             elif node.get("opcode") == "actionAny":
@@ -379,42 +381,63 @@ def definition_offsets(
         while any(prefix in src for src in sources.values()):
             prefix += "B"
 
-        def render(node: Table, env: dict[int, str], seen: tuple[int, ...]) -> str:
+        def render(
+            node: Table, env: dict[int, str], seen: tuple[int, ...], constants: bool = False
+        ) -> str:
             ref = target(node)
             if ref.get("id") in env:
                 return "(" + env[ref["id"]] + ")"
+            if constants and ref.get("qualifier") in ("val", "pureval"):
+                if ref["id"] in seen:
+                    raise ValueError("cyclic Quint constant")
+                return "(" + render(ref["expr"], env, (*seen, ref["id"]), True) + ")"
             if ref and defs.get(ref.get("name", ""), {}).get("id") != ref.get("id"):
                 inner, bound, stack = expand_ref(node, env, seen)
                 if inner is not node:
-                    return "(" + render(inner, bound, stack) + ")"
+                    return "(" + render(inner, bound, stack, constants) + ")"
                 if ref.get("kind") in ("var", "const", "def"):
                     raise ValueError("inaccessible Quint reference: " + ref["name"])
             # Eliminate local helpers before splicing arguments into their scope.
-            if env and node["kind"] == "let":
+            if node["kind"] == "let":
                 inner, bound, stack = expand_ref(node, env, seen)
                 if inner is node:
                     raise ValueError("unsupported binding in Quint helper")
-                return "(" + render(inner, bound, stack) + ")"
+                return "(" + render(inner, bound, stack, constants) + ")"
             # Preserve native syntax and precedence; replace only child spans.
             raw = text(node)
             base = spans[str(node["id"])][1]["index"]
             # Rename colliding binders and their uses by resolved parameter ID.
-            if env and node["kind"] == "lambda":
-                names = {t.text for arg in env.values() for t in _lex_quint(arg)}
+            params: list[Table] = []
+            parts = children(node)
+            if node["kind"] == "lambda":
+                params = node["params"]
+                # Tuple projections share the whole lambda span. Only their
+                # opdefs and the original body have usable source positions.
+                if len(params) == 1 and params[0]["name"].startswith("quintTupledLambdaParam"):
+                    body = node["expr"]
+                    params = []
+                    while (
+                        body["kind"] == "let" and spans[str(body["id"])] == spans[str(node["id"])]
+                    ):
+                        params.insert(0, body["opdef"])
+                        body = body["expr"]
+                    parts = [body]
+                names = set(defs) | {t.text for arg in env.values() for t in _lex_quint(arg)}
                 env = env.copy()
-                for param in node["params"]:
-                    if param["name"] in names:
-                        env[param["id"]] = prefix + str(param["id"])
-            for child in reversed(children(node)):
+                for param in params:
+                    # Identity entries also reserve outer binders for nested lambdas.
+                    name = param["name"]
+                    env[param["id"]] = prefix + str(param["id"]) if name in names else name
+            for child in reversed(parts):
                 _, start, end = spans[str(child["id"])]
                 raw = (
                     raw[: start["index"] - base]
-                    + render(child, env, seen)
+                    + render(child, env, seen, constants)
                     + raw[end["index"] + 1 - base :]
                 )
             if node["kind"] == "lambda":
-                for param in reversed(node["params"]):
-                    if param["id"] in env:
+                for param in reversed(params):
+                    if env[param["id"]] != param["name"]:
                         start_idx = spans[str(param["id"])][1]["index"] - base
                         if not raw.startswith(param["name"], start_idx):
                             raise ValueError("unsupported Quint binder span")
@@ -438,28 +461,31 @@ def definition_offsets(
 
             def truth(arg: Table) -> bool | None:
                 inner, bound, stack = expand_ref(arg, env, seen)
-                return constant([t.text for t in _lex_quint(render(inner, bound, stack))])
+                raw = render(inner, bound, stack, constants=True)
+                return constant([t.text for t in _lex_quint(raw)])
 
             if op == "ite":
                 cond = truth(args[0])
                 if cond is not None:
                     return flatten(args[1 if cond else 2], seen, env, neg)
-                if not neg:
-                    for i in (2, 1):
-                        if truth(args[i]) is False:
-                            return flatten(args[0], seen, env, i == 1) + flatten(
-                                args[3 - i], seen, env
-                            )
+                for i in (2, 1):
+                    if truth(args[i]) is neg:
+                        return flatten(args[0], seen, env, i == 1) + flatten(
+                            args[3 - i], seen, env, neg
+                        )
             if op == "implies":
                 if neg:
                     return flatten(args[0], seen, env) + flatten(args[1], seen, env, True)
                 if truth(args[0]) is True:
                     return flatten(args[1], seen, env)
-            if op in ("iff", "eq"):
+                if truth(args[1]) is False:
+                    return flatten(args[0], seen, env, True)
+            if op in ("iff", "eq", "neq"):
                 for i, arg in enumerate(args):
                     value = truth(arg)
                     if value is not None:
-                        return flatten(args[1 - i], seen, env, neg != (not value))
+                        invert = value if op == "neq" else not value
+                        return flatten(args[1 - i], seen, env, neg != invert)
             if op == "or" or (neg and op == "and"):
                 rest = [a for a in args if truth(a) is not neg]
                 if len(rest) == 1:
@@ -1164,9 +1190,10 @@ def action_coverage(
             execute(args)
             for trace in Path(tmp).glob("*.json"):
                 states = json.loads(trace.read_text())["states"]
-                for state in states:
-                    taken = state["mbt::actionTaken"]
-                    pending = [taken]
+                for index, state in enumerate(states):
+                    pending = [state["mbt::actionTaken"]]
+                    if index == 1:
+                        pending.append("step")
                     while pending:
                         fired = pending.pop()
                         if fired in unseen:
@@ -1176,8 +1203,6 @@ def action_coverage(
                                 for child in ds["mandatory"].get(fired, [])
                                 if child not in ds["alternatives"]
                             )
-                if len(states) > 1:
-                    unseen.discard("step")
     return ["never-fired: " + name for name in sorted(unseen)]
 
 
