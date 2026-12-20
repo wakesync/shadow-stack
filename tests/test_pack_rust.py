@@ -544,6 +544,8 @@ _HIDDEN = "mod hidden { fn unused() {} " + _BAD + " }"
         "#[allow(warnings, clippy::all)] " + _HIDDEN,
         "#[cfg_attr(all(), allow(warnings, clippy::all))] " + _HIDDEN,
         "#[expect(clippy::eq_op)] " + _BAD,
+        "#[derive(Copy)] struct CopyType; #[automatically_derived] "
+        "impl Clone for CopyType { fn clone(&self) -> Self { CopyType } }",
         '#[clippy::msrv = "1.31"] pub mod m { '
         "pub fn in_range(x: i32) -> bool { x >= 0 && x <= 10 } }",
         '#[cfg_attr(all(), clippy::msrv = "1.31")] pub mod m {}',
@@ -639,6 +641,74 @@ def test_local_macros(crate: Path, tool: str):
         'm!(#[x] path "../target/evil.rs");'
     )
     reject("macro_rules! make { ($frag:ident) => { macro_rules! inner { () => {} } }; }")
+
+
+@pytest.mark.parametrize("folder", ["vendor", "target"])
+def test_git_dependency(crate: Path, folder: str):
+    pm = crate / folder / "pm"
+    (pm / "src").mkdir(parents=True)
+    (pm / "src/lib.rs").touch()
+    flag = 'crate-type=["proc-macro"]' if folder == "vendor" else "proc-macro=true"
+    (pm / "Cargo.toml").write_text(f'[package]\nname="pm"\nversion="0.1.0"\n[lib]\n{flag}')
+    manifest = crate / "Cargo.toml"
+    manifest.write_text(manifest.read_text() + f'[dependencies]\npm={{git="{pm.as_uri()}"}}')
+    for tool in ("clippy", "test", "verus", "kani"):
+        with pytest.raises(ValueError, match="unscanned Cargo dependency: git"):
+            rust.check(crate, rust.Policy(), tool)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        '[lib]\ncrate-type=["proc-macro"]',
+        '[lib]\ncrate_type=["proc-macro"]',
+        '[replace]\n"itoa:1.0.19"={path="../outside_pm"}',
+        '[replace]\n"itoa:1.0.19"={git="https://example.invalid/pm"}',
+    ],
+)
+def test_static_manifest_rejection(crate: Path, extra: str):
+    manifest = crate / "Cargo.toml"
+    manifest.write_text(manifest.read_text() + extra)
+    for tool in ("clippy", "test", "verus", "kani"):
+        error = "local proc-macro" if extra.startswith("[lib]") else "unscanned Cargo dependency"
+        with pytest.raises(ValueError, match=error):
+            rust.audit(crate, tool)
+        with pytest.raises(ValueError, match=error):
+            rust.check(crate, rust.Policy(), tool)
+
+
+@pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
+def test_bounded_metadata(crate: Path, monkeypatch: pytest.MonkeyPatch):
+    pm = crate / "pm"
+    (pm / "src").mkdir(parents=True)
+    (pm / "src/lib.rs").touch()
+    nested = pm / "Cargo.toml"
+    nested.write_text('[package]\nname="pm"\nversion="0.1.0"\n')
+    manifest = crate / "Cargo.toml"
+    manifest.write_text(manifest.read_text() + '[dependencies]\npm={path="pm"}\n')
+    calls: list[list[str]] = []
+    invoke = rust.invoke
+
+    def record(cmd: list[str], root: Path, env: dict[str, str], timeout: float):
+        calls.append(cmd)
+        if "--no-deps" not in cmd:
+            return "x" * 65537, ""
+        return invoke(cmd, root, env, timeout)
+
+    env = rust.tool_env(crate / "target/home")
+    env["CARGO_NET_OFFLINE"] = "true"
+    manifests = rust.audit(crate, "test")
+    with monkeypatch.context() as patch:
+        patch.setattr(rust, "invoke", record)
+        assert rust.metadata(crate, env, 60, manifests)
+    cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+    assert calls == [cmd, [*cmd, "--manifest-path", str(nested)]]
+    (pm / "build.rs").write_text("fn main() {}")
+    with pytest.raises(ValueError, match="custom-build"):
+        rust.metadata(crate, env, 60, manifests)
+    for tool in ("clippy", "test", "verus", "kani"):
+        with pytest.raises(ValueError, match="custom-build"):
+            rust.check(crate, rust.Policy(), tool)
 
 
 @pytest.mark.parametrize("workspace", [True, False])

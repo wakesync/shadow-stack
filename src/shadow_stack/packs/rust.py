@@ -97,7 +97,8 @@ def scan(tool: str, source: str) -> None:
         if token == "$" or (token == "path" and following == ["="]):
             raise ValueError("unscanned Rust input: " + token)
         if tool == "clippy" and (
-            (token in {"allow", "expect"} and following == ["("])
+            token == "automatically_derived"
+            or (token in {"allow", "expect"} and following == ["("])
             or (token == "msrv" and following == ["="])
             or (token == "clippy" and following != ["::"])
         ):
@@ -357,6 +358,10 @@ def source_path(root: Path, path: Path) -> Path:
 def audit_tables(root: Path, base: Path, data: dict[str, Any]) -> None:
     if any(data.get("lib", {}).get(key) for key in ("proc-macro", "proc_macro")):
         raise ValueError("local proc-macro")
+    for key in ("crate-type", "crate_type"):
+        types = data.get("lib", {}).get(key, [])
+        if not isinstance(types, (list, str)) or "proc-macro" in types:
+            raise ValueError("local proc-macro target")
     for section in ("package", "project"):
         if section in data:
             build = data[section].get("build")
@@ -373,7 +378,7 @@ def audit_tables(root: Path, base: Path, data: dict[str, Any]) -> None:
                     isinstance(lint, dict) and cast(dict[str, Any], lint).get("level") == "allow"
                 ):
                     raise ValueError("manifest lint suppression")
-    groups = list(data.get("patch", {}).values())
+    groups = [data.get("replace", {}), *data.get("patch", {}).values()]
     for table in (data, workspace, *data.get("target", {}).values()):
         for name in (
             "dependencies",
@@ -385,6 +390,8 @@ def audit_tables(root: Path, base: Path, data: dict[str, Any]) -> None:
             groups.append(table.get(name, {}))
     for group in groups:
         for dep in group.values():
+            if isinstance(dep, dict) and "git" in dep:
+                raise ValueError("unscanned Cargo dependency: git")
             if isinstance(dep, dict) and "path" in dep:
                 path = (base / cast(dict[str, str], dep)["path"]).resolve()
                 if not path.is_relative_to(root) or SKIP.intersection(path.relative_to(root).parts):
@@ -455,26 +462,39 @@ def invoke(cmd: list[str], root: Path, env: dict[str, str], timeout: float) -> t
 
 
 def metadata(root: Path, env: dict[str, str], timeout: float, manifests: set[Path]) -> bool:
-    stdout, _ = invoke(["cargo", "metadata", "--format-version", "1"], root, env, timeout)
-    info = json.loads(stdout)
-    if Path(info["workspace_root"]) != root:
-        raise ValueError("external workspace")
+    cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+    primary = root / "Cargo.toml"
+    covered: set[Path] = set()
     docs = False
-    for package in info["packages"]:
-        if package.get("source") is not None:
+    for manifest in [primary, *sorted(manifests - {primary})]:
+        if manifest in covered:
             continue
-        if Path(package["manifest_path"]) not in manifests:
-            raise ValueError("unaudited member")
-        for target in package["targets"]:
-            kinds = set(target.get("kind", []))
-            if kinds.intersection({"proc-macro", "custom-build"}):
-                raise ValueError("local proc-macro or custom-build")
-            source_path(root, Path(target["src_path"]))
-            if package["id"] not in info["workspace_members"]:
+        args = [] if manifest == primary else ["--manifest-path", str(manifest)]
+        stdout, _ = invoke(cmd + args, root, env, timeout)
+        info = json.loads(stdout)
+        workspace = Path(info["workspace_root"])
+        if (manifest == primary and workspace != root) or workspace / "Cargo.toml" not in manifests:
+            raise ValueError("external workspace")
+        for package in info["packages"]:
+            source = package.get("source")
+            if source is not None:
+                if not isinstance(source, str) or not source.startswith(("registry+", "sparse+")):
+                    raise ValueError("unscanned Cargo source")
                 continue
-            docs |= target["doctest"]
-            if not target["test"] and not kinds.intersection({"example", "bench"}):
-                raise ValueError("disabled target")
+            path = Path(package["manifest_path"])
+            if path not in manifests:
+                raise ValueError("unaudited member")
+            covered.add(path)
+            for target in package["targets"]:
+                kinds = set(target.get("kind", []))
+                if kinds.intersection({"proc-macro", "custom-build"}):
+                    raise ValueError("local proc-macro or custom-build")
+                source_path(root, Path(target["src_path"]))
+                if manifest != primary or package["id"] not in info["workspace_members"]:
+                    continue
+                docs |= target["doctest"]
+                if not target["test"] and not kinds.intersection({"example", "bench"}):
+                    raise ValueError("disabled target")
     return docs
 
 
