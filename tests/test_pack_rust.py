@@ -98,19 +98,44 @@ def test_template():
 
 
 @pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
+def test_empty_home_rust_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    home = tmp_path / "empty"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for key in ("CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RUSTC_WRAPPER", "must-not-be-inherited")
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n'
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text("#[test] fn probe() { assert_eq!(1+1, 2); }")
+    assert rust.check(tmp_path, rust.Policy(), "test") == [1]
+
+
+@pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
 def test_adapter(tmp_path: Path):
     shutil.copytree(T, tmp_path, dirs_exist_ok=True)
-    p = subprocess.run(["cargo", "test", "--offline"], cwd=tmp_path, capture_output=True, text=True)
+    env = rust.tool_env()
+    # Reuse only cached registry packages for offline builds under an isolated HOME.
+    proxy_home = rust.rustup_proxy_home()
+    if "CARGO_HOME" not in env and proxy_home and (proxy_home / "registry").is_dir():
+        cache = tmp_path / "cargo-cache"
+        cache.mkdir()
+        (cache / "registry").symlink_to(proxy_home / "registry", target_is_directory=True)
+        env["CARGO_HOME"] = str(cache)
+    p = subprocess.run(
+        ["cargo", "test", "--offline"], env=env, cwd=tmp_path, capture_output=True, text=True
+    )
     if p.returncode and "offline" in p.stderr:
         pytest.skip("uncached dependencies")
     p.check_returncode()
     (tmp_path / "t").write_text('{"states":[{"count":1}]}')
-    import os
 
     for name, rc in [("baseline", 0), ("increment", 1), ("bad", 127)]:
         p = subprocess.run(
             ["cargo", "run", "--offline", "--quiet", "--", "t"],
-            env=dict(os.environ, REPLAY_MUTANT=name),
+            env=dict(env, REPLAY_MUTANT=name),
             cwd=tmp_path,
             capture_output=True,
             text=True,

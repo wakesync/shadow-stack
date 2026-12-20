@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -257,6 +258,48 @@ class MissingTool(RuntimeError):
     pass
 
 
+def rustup_proxy_home() -> Path | None:
+    """Recognize standard rustup symlinks and hard links on PATH."""
+    cargo = Path(shutil.which("cargo") or "")
+    if not cargo.is_absolute() or cargo.parent.parts[-2:] != (".cargo", "bin"):
+        return None
+    proxy = cargo.with_name("rustup")
+    if proxy.is_file() and cargo.samefile(proxy):
+        return cargo.parents[1]
+    return None
+
+
+def tool_env() -> dict[str, str]:
+    env = {
+        k: os.environ[k]
+        for k in [
+            "HOME",
+            "PATH",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+            "RUSTUP_TOOLCHAIN",
+            "RUSTC",
+            "CC",
+            "CXX",
+            "TMPDIR",
+            "LD_LIBRARY_PATH",
+            "PKG_CONFIG_PATH",
+            "SSL_CERT_FILE",
+            "LANG",
+            "LC_ALL",
+        ]
+        if k in os.environ
+    }
+    # Gate HOME is isolated. Recover only rustup metadata, not Cargo credentials/config.
+    if "RUSTUP_HOME" not in env and not (Path.home() / ".rustup").exists():
+        proxy_home = rustup_proxy_home()
+        if proxy_home is not None:
+            rustup = proxy_home.parent / ".rustup"
+            if (rustup / "settings.toml").is_file():
+                env["RUSTUP_HOME"] = str(rustup)
+    return env
+
+
 def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list[int]:
     root = root.resolve()
     target = local(root, "target")
@@ -304,26 +347,7 @@ def check(root: Path, cfg: Policy, tool: str, output: str | None = None) -> list
             text = local(root, str(path.relative_to(root))).read_text()
             rc = 0
         else:
-            env = {
-                k: os.environ[k]
-                for k in [
-                    "HOME",
-                    "PATH",
-                    "RUSTUP_HOME",
-                    "CARGO_HOME",
-                    "RUSTUP_TOOLCHAIN",
-                    "RUSTC",
-                    "CC",
-                    "CXX",
-                    "TMPDIR",
-                    "LD_LIBRARY_PATH",
-                    "PKG_CONFIG_PATH",
-                    "SSL_CERT_FILE",
-                    "LANG",
-                    "LC_ALL",
-                ]
-                if k in os.environ
-            }
+            env = tool_env()
             env.update(CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never")
             try:
                 p = capture(tuple(cmd), root, env, cfg.timeout)
