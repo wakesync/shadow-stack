@@ -1,5 +1,7 @@
 # W3-C: Rust evidence gates
 
+On stable Rust the scanner cannot verify generated tokens or build-time configuration. Clippy, Verus and Kani reject local `macro_rules!` definitions. All gates reject local `proc-macro` crates and active build scripts (`build.rs` or another `custom-build` target). Standard library macros and external registry derives such as `serde::Deserialize` remain supported.
+
 Run `shadow-stack rust TOOL` from the Cargo root with `test`, `clippy`, `verus`, `kani` or `dst`. Success prints counts per invocation. Optional v2 settings:
 
 ```toml

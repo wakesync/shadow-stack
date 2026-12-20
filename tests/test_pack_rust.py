@@ -122,6 +122,7 @@ def test_empty_home_rust_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
 def test_adapter(tmp_path: Path):
+    """Registry proc macros and build scripts must survive both live gates."""
     shutil.copytree(T, tmp_path, dirs_exist_ok=True)
     shutil.copy(T.parents[1] / "specs/traces/step_cache.itf.json", tmp_path / "real.json")
     (tmp_path / "tests").mkdir(exist_ok=True)
@@ -608,6 +609,86 @@ def test_clippy_config(crate: Path, name: str):
         rust.check(crate, rust.Policy(), "clippy")
 
 
+@pytest.mark.parametrize("tool", ["clippy", "verus", "kani"])
+def test_local_macros(crate: Path, tool: str):
+    def reject(source: str):
+        (crate / "src/lib.rs").write_text(source)
+        with pytest.raises(ValueError, match="unscanned Rust input: macro_rules!"):
+            rust.check(crate, rust.Policy(), tool)
+
+    for attr in (
+        "allow(warnings, clippy::all)",
+        'clippy::msrv = "1.31"',
+        "cfg(not(clippy))",
+        'path = "evil.txt"',
+        'path = "../target/evil.rs"',
+    ):
+        item = "mod evil;" if attr.startswith("path") else "fn unused() {}"
+        for comment in ("/// hi", "//! hi", "/** hi */"):
+            reject(
+                "macro_rules! m { ($h:tt $($rest:tt)*) => { "
+                f"$h [{attr}] {item} }}; }} m!({comment}\n);"
+            )
+        for bang in ("", "!"):
+            reject(
+                f"macro_rules! m {{ ($h:tt {bang}[x] $b:tt) => {{ $h $b {item} }}; }} "
+                f"m!(#{bang}[x] [{attr}]);"
+            )
+    reject(
+        "macro_rules! m { ($h:tt [x] $a:ident $p:literal) => { $h [$a = $p] mod evil; }; } "
+        'm!(#[x] path "../target/evil.rs");'
+    )
+    reject("macro_rules! make { ($frag:ident) => { macro_rules! inner { () => {} } }; }")
+
+
+@pytest.mark.parametrize("workspace", [True, False])
+@pytest.mark.parametrize("key", ["proc-macro", "proc_macro"])
+def test_local_proc_macro(crate: Path, workspace: bool, key: str):
+    manifest = crate / "Cargo.toml"
+    pm = crate / "pm"
+    (pm / "src").mkdir(parents=True)
+    (pm / "Cargo.toml").write_text(
+        f'[package]\nname="pm"\nversion="0.1.0"\nedition="2021"\n[lib]\n{key}=true\n'
+    )
+    (pm / "src/lib.rs").write_text(
+        "use proc_macro::TokenStream; #[proc_macro_attribute] "
+        "pub fn clean(_: TokenStream, item: TokenStream) -> TokenStream { item }"
+    )
+    manifest.write_text(
+        manifest.read_text()
+        + '[dependencies]\npm={path="pm"}\n'
+        + ('[workspace]\nmembers=["pm"]\n' if workspace else "")
+    )
+    (crate / "src/lib.rs").write_text("#[pm::clean] pub fn f() {}")
+    for tool in ("test", "clippy", "verus", "kani"):
+        with pytest.raises(ValueError, match="local proc-macro"):
+            rust.check(crate, rust.Policy(), tool)
+    if key == "proc-macro" and shutil.which("cargo"):
+        with pytest.raises(ValueError, match="local proc-macro"):
+            rust.metadata(
+                crate, rust.tool_env(crate / "target/home"), 60, set(crate.rglob("Cargo.toml"))
+            )
+
+
+@pytest.mark.parametrize("build", ["", 'build="custom_build.rs"', "build=true"])
+def test_local_build(crate: Path, build: str):
+    manifest = crate / "Cargo.toml"
+    manifest.write_text(manifest.read_text() + build)
+    script = crate / ("custom_build.rs" if "custom" in build else "build.rs")
+    script.write_text(
+        'fn main() { if std::env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some() {'
+        'println!("cargo:rustc-cfg=is_clippy"); } }'
+    )
+    for tool in ("test", "clippy"):
+        with pytest.raises(ValueError, match="local custom-build"):
+            rust.check(crate, rust.Policy(), tool)
+    if shutil.which("cargo"):
+        with pytest.raises(ValueError, match="custom-build"):
+            rust.metadata(crate, rust.tool_env(crate / "target/home"), 60, {manifest})
+        manifest.write_text(manifest.read_text().removesuffix(build) + "build=false")
+        assert rust.check(crate, rust.Policy(), "clippy") == [1]
+
+
 @pytest.mark.parametrize("table", ["package", "project", "workspace.package"])
 def test_clippy_msrv(crate: Path, table: str):
     manifest = crate / "Cargo.toml"
@@ -627,6 +708,10 @@ def test_clippy_hash_literals(crate: Path):
 pub fn f() {
     let r#type = (r#"#"#, br#"#"#, cr#"#"#, '#', b'#');
     let _ = r#type;
+    let mut values = vec![1];
+    values.push(2);
+    assert!(!values.is_empty());
+    assert_eq!(format!("{values:?}"), "[1, 2]");
 }"""
     for tool in ("clippy", "verus", "kani"):
         rust.scan(tool, "fn main() {}")

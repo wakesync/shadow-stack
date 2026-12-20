@@ -82,6 +82,8 @@ def scan(tool: str, source: str) -> None:
             raise ValueError("unscanned Rust input: " + token)
         # A standalone hash can be spliced into an attribute by a macro.
         following = tokens[i + 1 : i + 2]
+        if token == "macro_rules" and following == ["!"]:
+            raise ValueError("unscanned Rust input: macro_rules!")
         if token == "#" and following != ["["] and tokens[i + 1 : i + 3] != ["!", "["]:
             raise ValueError("unscanned Rust input: #")
         if token == "[" and (
@@ -353,6 +355,13 @@ def source_path(root: Path, path: Path) -> Path:
 
 
 def audit_tables(root: Path, base: Path, data: dict[str, Any]) -> None:
+    if any(data.get("lib", {}).get(key) for key in ("proc-macro", "proc_macro")):
+        raise ValueError("local proc-macro")
+    for section in ("package", "project"):
+        if section in data:
+            build = data[section].get("build")
+            if build or (build is not False and (base / "build.rs").is_file()):
+                raise ValueError("local custom-build")
     workspace = data.get("workspace", {})
     for package in (data.get("package", {}), data.get("project", {}), workspace.get("package", {})):
         if "rust-version" in package:
@@ -420,8 +429,6 @@ def audit(root: Path, tool: str) -> set[Path]:
                 table = data.get(section, {})
                 if tool == "kani" and "kani" in table.get("metadata", {}):
                     raise ValueError("Kani metadata")
-                if isinstance(build := table.get("build"), str):
-                    source_path(root, base / build)
             for kind in ("lib", "bin", "test", "example", "bench"):
                 for item in [data.get("lib", {})] if kind == "lib" else data.get(kind, []):
                     if kind in ("lib", "bin", "test") and (
@@ -448,22 +455,25 @@ def invoke(cmd: list[str], root: Path, env: dict[str, str], timeout: float) -> t
 
 
 def metadata(root: Path, env: dict[str, str], timeout: float, manifests: set[Path]) -> bool:
-    stdout, _ = invoke(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"], root, env, timeout
-    )
+    stdout, _ = invoke(["cargo", "metadata", "--format-version", "1"], root, env, timeout)
     info = json.loads(stdout)
     if Path(info["workspace_root"]) != root:
         raise ValueError("external workspace")
     docs = False
     for package in info["packages"]:
+        if package.get("source") is not None:
+            continue
         if Path(package["manifest_path"]) not in manifests:
             raise ValueError("unaudited member")
         for target in package["targets"]:
-            docs |= target["doctest"]
+            kinds = set(target.get("kind", []))
+            if kinds.intersection({"proc-macro", "custom-build"}):
+                raise ValueError("local proc-macro or custom-build")
             source_path(root, Path(target["src_path"]))
-            if not target["test"] and not set(target["kind"]).intersection(
-                {"example", "bench", "custom-build"}
-            ):
+            if package["id"] not in info["workspace_members"]:
+                continue
+            docs |= target["doctest"]
+            if not target["test"] and not kinds.intersection({"example", "bench"}):
                 raise ValueError("disabled target")
     return docs
 
