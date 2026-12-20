@@ -22,7 +22,9 @@ def repo(tmp_path: Path) -> Path:
 
 
 @pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
-def test_replay(repo: Path):
+def test_replay(repo: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("NODE_OPTIONS", "--invalid-node-option")
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-invalid")
     log = repo / "x.jsonl"
     good = '{"op":"init","value":0}\n{"op":"tick","value":1}\n'
     log.write_text(good + '{"op":"tick","value":7}\n')
@@ -192,7 +194,7 @@ def test_pin(repo: Path):
         "val helper = val y = 1\n not(x == y)",
         "val helper = val y = 1\n (x > y)",
         "val helper = val y = 1;\n -y < x",
-        "action tick = nondet k = oneOf(Set(1))\n (x' = x + k)",
+        "action tick = nondet k = oneOf(Set(1))\n (all { x < 2, x' = x + k })",
     ],
 )
 def test_local_boundary(repo: Path, binding: str):
@@ -201,7 +203,9 @@ def test_local_boundary(repo: Path, binding: str):
     path = repo / "Counter.qnt"
     src = path.read_text()
     if binding.startswith("action"):
-        src = src.replace("action tick = x' = x + 1", binding + "\n val invViolated = false")
+        src = src.replace(
+            "action tick = all { x < 2, x' = x + 1 }", binding + "\n val invViolated = false"
+        )
         name = "invViolated"
     else:
         src = src.replace("val inv =", binding + "\n val invStrict = x < 1\n val inv =")

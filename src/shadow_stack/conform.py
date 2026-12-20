@@ -20,6 +20,7 @@ from shadow_stack.packs.quint import (
     expand,
     invariant,
     module_end,
+    quint_env,
     safe,
     split,
     temporary_model,
@@ -126,6 +127,7 @@ def replay(
                 "--seed=1",
                 "--match=^ssReplay[0-9]+Test$",
             ],
+            env=quint_env(),
             capture_output=True,
             text=True,
             timeout=180,
@@ -154,7 +156,7 @@ def check(
     result: Table = {"name": r["name"], "ok": False, "records": 0}
     try:
         rules([r], root)
-        spec = safe(root, r["spec"])
+        spec = safe(root, r["spec"]).resolve()
         source = spec.read_text()
         ds = declarations(source, spec if "command" not in r else None)
         data = safe(root, r["projection"]).read_bytes()

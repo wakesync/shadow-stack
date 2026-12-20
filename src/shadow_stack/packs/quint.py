@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -244,7 +245,10 @@ def split(tokens: list[str], separator: str) -> list[list[str]]:
     parts: list[list[str]] = [[]]
     depth = 0
     for i, t in enumerate(tokens):
-        prefix = t in ("and", "or") and tokens[i + 1 : i + 2] == ["{"]
+        prefix = t in ("and", "or") and (
+            tokens[i + 1 : i + 2] == ["{"]
+            or (tokens[i + 1 : i + 2] == ["("] and (not i or tokens[i - 1] in ("(", ",", ".")))
+        )
         if depth == 0 and t == separator and not prefix and not (i and tokens[i - 1] == "."):
             parts.append([])
             continue
@@ -253,32 +257,123 @@ def split(tokens: list[str], separator: str) -> list[list[str]]:
     return parts
 
 
-def definition_offsets(path: Path, module: str, source: str) -> dict[int, tuple[str, str]]:
+Leaves = dict[str, list[list[str]]]
+
+
+def definition_offsets(
+    path: Path, module: str, source: str, result: Decls, leaves: Leaves | None
+) -> dict[int, tuple[str, str]]:
     """Quint maps definition IDs to their name tokens, excluding local bindings."""
     with tempfile.TemporaryDirectory() as tmp:
         path = temporary_model(path, Path(tmp), source + "\n")
         out, locations = Path(tmp) / "ir", Path(tmp) / "locations"
         execute(["quint", "parse", str(path), "--out", str(out), "--source-map", str(locations)])
-        modules = [m for m in json.loads(out.read_text())["modules"] if m["name"] == module]
-        if len(modules) != 1:
+        ir = json.loads(out.read_text())
+        modules: dict[str, Table] = {m["name"]: m for m in ir["modules"]}
+        if len(modules) != len(ir["modules"]):
             raise ValueError("ambiguous Quint module")
-        spans = json.loads(locations.read_text())["map"]
+        locations_data = json.loads(locations.read_text())
+        spans = locations_data["map"]
+        sources = {k: Path(v).read_text() for k, v in locations_data["sourceIndex"].items()}
+
+        def text(node: Table) -> str:
+            src, start, end = spans[str(node["id"])]
+            return sources[str(src)][start["index"] : end["index"] + 1]
+
+        def visible(mod: str, stack: tuple[str, ...] = ()) -> dict[str, Table]:
+            if mod in stack:
+                raise ValueError("cyclic Quint imports")
+            names: dict[str, Table] = {}
+            for d in modules[mod]["declarations"]:
+                if d["kind"] in ("import", "export"):
+                    if mod != module and d["kind"] == "import":
+                        continue
+                    selected = d.get("defName")
+                    if not selected:
+                        raise ValueError("unsupported qualified Quint import")
+                    exported = visible(d["protoName"], (*stack, mod))
+                    names.update(exported if selected == "*" else {selected: exported[selected]})
+                elif d["kind"] == "instance":
+                    raise ValueError("unsupported Quint instance")
+                elif "name" in d:
+                    names[d["name"]] = d
+            return names
+
+        defs = visible(module)
+        local = {d["id"] for d in modules[module]["declarations"]}
+
+        def flatten(node: Table, seen: tuple[str, ...], prefix: str = "") -> list[list[str]]:
+            # Use Quint's precedence and binding boundaries, not lexical separators.
+            if node["kind"] == "let" and node["opdef"]["qualifier"] in ("val", "pureval"):
+                binding = node["opdef"]
+                return flatten(
+                    node["expr"],
+                    seen,
+                    prefix + f"val {binding['name']} = ({text(binding['expr'])})\n",
+                )
+            if node.get("opcode") in ("and", "actionAll"):
+                return [part for child in node["args"] for part in flatten(child, seen, prefix)]
+            if node["kind"] == "name" and node["name"] in defs:
+                name = node["name"]
+                helper = defs[name]
+                if (
+                    ir["table"][str(node["id"])]["id"] == helper["id"]
+                    and helper.get("qualifier") in ("val", "pureval", "def", "puredef")
+                    and helper["expr"]["kind"] != "lambda"
+                ):
+                    if name in seen:
+                        raise ValueError("cyclic Quint helper")
+                    return flatten(helper["expr"], (*seen, name), prefix)
+            return [[t.text for t in _lex_quint(prefix + text(node))]]
+
+        for name, d in defs.items():
+            kind = d.get("qualifier", d["kind"])
+            key = kind.removeprefix("pure")
+            expr = d.get("expr", {})
+            if invariant(name):
+                if key not in ("def", "val") or expr["kind"] == "lambda":
+                    raise ValueError("unsupported invariant: " + name)
+                if leaves is not None:
+                    leaves[name] = flatten(expr, (name,))
+            if d["id"] not in local and key in (
+                "def",
+                "val",
+                "action",
+                "temporal",
+                "var",
+                "const",
+                "type",
+            ):
+                if key == "action" and expr["kind"] == "lambda":
+                    key = "parameterized"
+                if expr:
+                    body = [
+                        t.text
+                        for t in _lex_quint(
+                            text(expr.get("expr", expr) if expr["kind"] == "lambda" else expr)
+                        )
+                    ]
+                else:
+                    body = [t.text for t in _lex_quint(text(d))][2:]
+                    if "=" in body:
+                        body = body[body.index("=") + 1 :]
+                result[key][name] = body
         return {
             spans[str(d["id"])][1]["index"]: (d["qualifier"], d["name"])
-            for d in modules[0]["declarations"]
+            for d in modules[module]["declarations"]
             if d["kind"] == "def"
         }
 
 
-def declarations(source: str, path: Path | None = None) -> Decls:
+def declarations(source: str, path: Path | None = None, leaves: Leaves | None = None) -> Decls:
     lexed = _lex_quint(source)
     tokens = [t.text for t in lexed]
     if tokens.count("module") != 1:
         raise ValueError("expected one Quint module")
     # Pathless callers inspect fragments that need not resolve or typecheck.
-    offsets = definition_offsets(path, tokens[1], source) if path else {}
     result: Decls = {k: {} for k in _QUINT_DECL_START}
     result["parameterized"] = {}
+    offsets = definition_offsets(path, tokens[1], source, result, leaves) if path else {}
     depth = 0
     starts: list[int] = []
     for i, t in enumerate(tokens):
@@ -500,18 +595,21 @@ def trivial(ts: list[str]) -> bool:
 
 
 def action_receiver(ts: list[str], ds: Decls) -> bool:
-    chain = split(ts, ".")
-    step = chain[-1]
-    if len(chain) > 1:
-        if step[:2] != ["then", "("] or unwrap(step[1:]) == step[1:]:
+    chain = split(unwrap(ts), ".")
+    for i, step in enumerate(chain):
+        if i:
+            if step[:2] != ["then", "("] or unwrap(step[1:]) == step[1:]:
+                return False
+            step = unwrap(step[1:])
+        step = unwrap(step)
+        if not step or step[0] not in (ds["action"] | ds["parameterized"]):
             return False
-        step = unwrap(step[1:])
-    step = unwrap(step)
-    return bool(
-        step
-        and step[0] in (ds["action"] | ds["parameterized"])
-        and (len(step) == 1 or unwrap(step[1:]) != step[1:])
-    )
+        if len(step) > 1 and (
+            unwrap(step[1:]) == step[1:]
+            or set(step[1:]) & {"if", "else", "any", "then", "fail", "expect", "'", "="}
+        ):
+            return False
+    return True
 
 
 def witnesses(ds: Decls, predicates: list[tuple[str, list[str]]] | None = None) -> list[str]:
@@ -520,26 +618,34 @@ def witnesses(ds: Decls, predicates: list[tuple[str, list[str]]] | None = None) 
         if not any(n.endswith(suffix) for n in ds["run"]):
             errors.append("missing " + suffix)
     for name, body in ds["run"].items():
-        found = False
+        body = unwrap(body)
+        if name.endswith(("ReachableTest", "RejectTest")):
+            terminal = split(body, ".")[-1]
+            fail = name.endswith("RejectTest")
+            valid = (
+                terminal == ["fail", "(", ")"]
+                if fail
+                else (terminal[:2] == ["expect", "("] and unwrap(terminal[1:]) != terminal[1:])
+            )
+            if not valid or not action_receiver(body[: -len(terminal) - 1], ds):
+                errors.append(("invalid fail: " if fail else "invalid expect: ") + name)
+                continue
         for i in range(len(body) - 2):
-            if name.endswith("RejectTest") and body[i : i + 4] == [".", "fail", "(", ")"]:
-                found = True
-                if not action_receiver(body[:i], ds):
-                    errors.append("invalid fail: " + name)
             if body[i : i + 3] == [".", "expect", "("]:
-                found = True
                 pred = split(body[i + 3 :], ")")[0]
                 if predicates is not None:
                     predicates.append((name, pred))
                 if trivial(pred):
                     errors.append("trivial expect: " + name)
-        if not found and name.endswith(("ReachableTest", "RejectTest")):
-            errors.append("missing expect: " + name)
     return errors
 
 
+def quint_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in ("NODE_OPTIONS", "JAVA_TOOL_OPTIONS")}
+
+
 def execute(argv: list[str]) -> str:
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=180)
+    proc = subprocess.run(argv, env=quint_env(), capture_output=True, text=True, timeout=180)
     if proc.returncode:
         raise ValueError(f"{argv[0]} {argv[1]} failed ({proc.returncode})")
     return proc.stdout
@@ -553,7 +659,7 @@ def verify(path: Path, inv: str, temporal: list[str], cfg: Table) -> list[str]:
         args = [
             "quint",
             "verify",
-            str(path),
+            str(path.resolve()),
             f"--backend={backend}",
             f"--invariant={inv}",
             f"--max-steps={cfg['max_steps']}",
@@ -568,11 +674,14 @@ def verify(path: Path, inv: str, temporal: list[str], cfg: Table) -> list[str]:
 
 
 def conjuncts(body: list[str]) -> list[list[str]]:
+    """Fragment-only fallback; live audits flatten the resolved IR instead."""
     body = unwrap(body)
+    if body[:1] == ["{"] and split(body[1:], "}") == [body[1:-1], []]:
+        return conjuncts(body[1:-1])
     if any(len(split(body, op)) > 1 for op in ("or", "implies", "iff")):
         return [body]
-    if block(body, ("and", "all")):
-        return [p for p in split(body[2:-1], ",") if p]
+    if block(body, ("and", "all")) or (body[:2] == ["and", "("] and unwrap(body[1:]) != body[1:]):
+        return [leaf for p in split(body[2:-1], ",") if p for leaf in conjuncts(p)]
     parts = split(body, "and")
     if len(parts) == 1:
         method = split(body, ".")[-1]
@@ -581,8 +690,9 @@ def conjuncts(body: list[str]) -> list[list[str]]:
             and unwrap(method[1:]) != method[1:]
             and len(method) < len(body)
         ):
-            return [*conjuncts(body[: -len(method) - 1]), unwrap(method[1:])]
-    return parts
+            return [*conjuncts(body[: -len(method) - 1]), *conjuncts(method[1:])]
+        return parts
+    return [leaf for p in parts for leaf in conjuncts(p)]
 
 
 def sampler(source: str, ds: Decls) -> str:
@@ -693,14 +803,30 @@ def temporary_model(path: Path, tmp: Path, source: str) -> Path:
 def independent(
     path: Path, source: str, probe: str, parts: list[list[str]], index: int, cfg: Table
 ) -> bool:
-    others = (
-        " and ".join("(" + " ".join(p) + ")" for i, p in enumerate(parts) if i != index) or "true"
-    )
+    peers = [p for i, p in enumerate(parts) if i != index]
+    # A zero-denominator peer disables the entire guarded division. Test the
+    # conditional on its defined domain, retaining all unrelated constraints.
+    implication = split(unwrap(parts[index]), "implies")
+    if len(implication) == 2:
+        guard = unwrap(implication[0])
+        rhs = implication[1]
+        if (
+            len(guard) == 3
+            and guard[1:] == ["!=", "0"]
+            and any(rhs[i : i + 2] == ["/", guard[0]] for i in range(len(rhs)))
+        ):
+            peers = [p for p in peers if unwrap(p) != [guard[0], "==", "0"]]
+    others = " and ".join("(" + " ".join(p) + ")" for p in peers) or "true"
     # Only evaluate direct literal lookups on states where they are defined.
     # Indirect or computed partial operations still fail closed at runtime.
     guards: set[str] = set()
+    state = set(declarations(source)["var"])
     for part in parts:
+        if set(part) & {"if", "implies", "=>", "val", "def", "or"}:
+            continue
         for i, t in enumerate(part):
+            if t not in state:
+                continue
             if (
                 i
                 and part[i - 1] == "/"
@@ -744,6 +870,7 @@ def independent(
                     f"--seed={seed}",
                     f"--max-samples={cfg['max_samples']}",
                 ],
+                env=quint_env(),
                 capture_output=True,
                 text=True,
                 timeout=180,
@@ -774,11 +901,13 @@ def independent(
 
 
 def audit(path: Path, cfg: Table) -> list[str]:
+    path = path.resolve()
     source = path.read_text()
-    ds = declarations(source, path)
+    leaves: Leaves = {}
+    ds = declarations(source, path, leaves)
     predicates: list[tuple[str, list[str]]] = []
     errors = witnesses(ds, predicates)
-    invs = {n: b for n, b in ds["val"].items() if invariant(n)}
+    invs = {n: b for n, b in (ds["val"] | ds["def"]).items() if invariant(n)}
     if not invs:
         return [*errors, "missing invariant"]
     inv = " and ".join(invs)
@@ -799,7 +928,7 @@ def audit(path: Path, cfg: Table) -> list[str]:
         f"--max-steps={cfg['max_steps']}",
         f"--max-samples={cfg['max_samples']}",
     ]
-    unseen = set(ds["action"]) if cfg["witness_per_action"] else set[str]()
+    unseen = set(ds["action"] | ds["parameterized"]) if cfg["witness_per_action"] else set[str]()
     for seed in cfg["seeds"]:
         with tempfile.TemporaryDirectory() as tmp:
             args = [*base, f"--seed={seed}", f"--invariant={inv}"]
@@ -831,8 +960,7 @@ def audit(path: Path, cfg: Table) -> list[str]:
         ):
             errors.append("trivial expect: " + name)
     if cfg["conjunct_mutation"]:
-        for name, body in invs.items():
-            parts = conjuncts(body)
+        for name, parts in leaves.items():
             for index, part in enumerate(parts):
                 expr = " ".join(part)
                 dead = trivial(part) or parts.count(part) > 1

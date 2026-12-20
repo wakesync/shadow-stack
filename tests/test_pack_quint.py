@@ -67,7 +67,7 @@ def test_balanced_and_temporal(tmp_path: Path):
         body = q.declarations("module M { val inv = " + expr + " /* temporal fake */ }")["val"][
             "inv"
         ]
-        assert len(q.conjuncts(body)) == 2
+        assert len(q.conjuncts(body)) == 3
 
 
 @pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
@@ -182,7 +182,7 @@ BOUNDS = q.defaults() | dict(seeds=[1], max_steps=2, max_samples=100, witness_pe
 )
 def test_fail_receiver(tmp_path: Path, expr: str):
     path = tmp_path / "Counter.qnt"
-    path.write_text(FIX.read_text().replace("init.expect(x != 1)", expr))
+    path.write_text(FIX.read_text().replace("init.then(tick).then(tick).then(tick).fail()", expr))
     q.execute(["quint", "test", str(path), "--backend=typescript"])
     assert "invalid fail" in str(q.audit(path, BOUNDS))
 
@@ -202,7 +202,7 @@ def test_expect_semantics(tmp_path: Path):
         "(x == 1).implies(x == 1)",
         "(x == 1).iff(x == 1)",
     ]
-    runs = [f"run bad{i}RejectTest = init.expect({e})" for i, e in enumerate(exprs)]
+    runs = [f"run bad{i}ReachableTest = init.expect({e})" for i, e in enumerate(exprs)]
     src = FIX.read_text().rsplit("}", 1)[0]
     path.write_text(src + "\n".join(runs) + "\n}")
     q.execute(["quint", "test", str(path), "--backend=typescript"])
@@ -269,8 +269,132 @@ def test_pure_and_action_fail(tmp_path: Path):
             "val inv =",
             "pure val invAlways = true\n action blocked(n:int): bool = all { x > n, x' = n }\n val inv =",
         )
-        .replace("init.expect(x != 1)", "init.then(blocked(1)).fail()")
+        .replace("init.then(tick).then(tick).then(tick).fail()", "init.then(blocked(1)).fail()")
     )
     path.write_text(src)
     errors = q.audit(path, BOUNDS)
     assert "dead-conjunct invAlways[0]: true" in errors
+
+
+CLEAN = (
+    FIX.read_text()
+    .replace("action unused = x' = 9", "")
+    .replace("and { x >= 0, x >= 0 or true }", "x >= 0")
+)
+TRACK = BOUNDS | {"witness_per_action": True, "max_samples": 30}
+
+
+@LIVE
+def test_round3_chains(tmp_path: Path):
+    path = tmp_path / "Counter.qnt"
+    runs = """run aReachableTest = if (false) init.expect(x == 999) else init
+    run bRejectTest = if (true) init else init.then(tick).fail()
+    run cReachableTest = init.then(tick).then(if (x > 100) tick.expect(x == 1) else tick)
+    run dReachableTest = any { init, init.expect(x == 999) }
+    run eReachableTest = (x' = 999).expect(x == 999)"""
+    path.write_text(CLEAN.rstrip()[:-1] + runs + "\n}")
+    q.execute(["quint", "test", str(path), "--backend=typescript", "--seed=1"])
+    assert len(q.audit(path, TRACK)) == 5
+
+
+@LIVE
+@pytest.mark.parametrize("guard", ["false", "n > 1000", "n > 0"])
+def test_round3_actions(tmp_path: Path, guard: str):
+    path = tmp_path / "Counter.qnt"
+    src = CLEAN.replace(
+        "action step", f"action bump(n:int):bool = all {{ {guard}, x' = x+n }}\n action step"
+    )
+    if guard == "false":
+        src = src.replace(
+            "init.then(tick).then(tick).then(tick).fail()", "init.then(bump(0)).fail()"
+        )
+    else:
+        src = src.replace("tick, tick", "tick, nondet n = oneOf(Set(1,2)) bump(n)")
+    path.write_text(src)
+    assert q.audit(path, TRACK) == ([] if guard == "n > 0" else ["never-fired: bump"])
+
+
+@LIVE
+def test_round3_nested(tmp_path: Path):
+    path = tmp_path / "Counter.qnt"
+    expressions = [
+        "(x >= 0) and (x <= 10 and true)",
+        "x >= 0 and (x < 1000000 and x >= -5)",
+        "and { x >= 0, and { x <= 10, true } }",
+        "{ x >= 0 and true }",
+        "(x >= 0).and(x <= 10 and true)",
+        "all { x >= 0, all { x <= 5, x >= -1000 } }",
+        "helper",
+        "and(x >= 0,true)",
+    ]
+    src = CLEAN.replace(
+        "val inv = x >= 0",
+        "val helper = x >= 0 and (x >= 0 or true)\n def invAlt = x >= 0 or true\n pure def invBad = true\n"
+        + "\n".join(f"val inv{i} = {e}" for i, e in enumerate(expressions)),
+    )
+    path.write_text(src)
+    errors = q.audit(path, BOUNDS)
+    for suffix in ["Alt", "Bad", *map(str, range(len(expressions)))]:
+        assert any(e.startswith(f"dead-conjunct inv{suffix}[") for e in errors), errors
+
+
+@LIVE
+@pytest.mark.parametrize(
+    ("decl", "expected"),
+    [
+        ("temporal hiddenLive = eventually(true)", "temporal requires TLC"),
+        ("val invImported = true", "dead-conjunct invImported[0]: true"),
+        ("var y:int action deadLibAction = y' = 1", "never-fired: deadLibAction"),
+    ],
+)
+def test_round3_import(tmp_path: Path, decl: str, expected: str):
+    path = tmp_path / "Counter.qnt"
+    (tmp_path / "Lib.qnt").write_text("module Lib { " + decl + " }")
+    src = CLEAN.replace("var x", 'import Lib.* from "./Lib"\n var x')
+    if "var y" in decl:
+        src = src.replace("x' = 0", "all { x' = 0, y' = 0 }").replace(
+            "x' = x + 1", "all { x' = x + 1, y' = y }"
+        )
+    path.write_text(src)
+    assert expected in q.audit(path, TRACK)
+
+
+@LIVE
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "Set(1, 2).forall(d => x / d >= 0)",
+        'ms.forall(m => m.get("a") >= 0)',
+        "ls.forall(l => l[0] >= 0)",
+        "(x == 0) and (x != 0 implies (y / x > 0))",
+        "and(x >= 0, x <= 5)",
+        "val limit = 5\n x >= 0 and x <= limit",
+    ],
+)
+def test_round3_valid(tmp_path: Path, expr: str):
+    path = tmp_path / "Counter.qnt"
+    src = CLEAN.replace(
+        "val inv = x >= 0",
+        'val ms = Set(Map("a" -> x))\n val ls = Set(List(x))\n val y = 1\n val inv = ' + expr,
+    )
+    if "implies" in expr:
+        src = (
+            src.replace("x' = x + 1", "x' = x")
+            .replace("x == 1", "x == 0")
+            .replace(
+                "run zeroRejectTest", "action blocked = all { x > 1, x' = x }\n run zeroRejectTest"
+            )
+            .replace("init.then(tick).then(tick).then(tick).fail()", "init.then(blocked).fail()")
+        )
+    path.write_text(src)
+    assert q.audit(path, BOUNDS) == []
+
+
+@LIVE
+def test_round3_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    path = Path("-Counter.qnt")
+    path.write_text(CLEAN.replace("module Counter", "module Test"))
+    monkeypatch.setenv("NODE_OPTIONS", "--invalid-node-option")
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-invalid")
+    assert q.audit(path, TRACK) == []

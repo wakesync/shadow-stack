@@ -2,7 +2,7 @@
 
 Run `shadow-stack quint-pack check --json` or select one model with `--spec specs/Counter.qnt`.
 Use a single module per file, `init`, `step`, invariants named `inv`, `invBound`, `inv_1` or `boundInv` and executable runs ending in
-`ReachableTest` and `RejectTest`. Give both a state-dependent `.expect(...)`; rejection runs may instead use `.fail()`.
+`ReachableTest` and `RejectTest`. Use linear chains of declared actions ending in a state-dependent `.expect(...)` for reachability or `.fail()` for rejection.
 For example `run tickReachableTest = init.then(tick).expect(x == 1)`.
 Use named alternatives in `action step = any { tick, reset }` for MBT attribution.
 Every simulation needs `--invariant=inv` (including trace generation).
@@ -24,6 +24,9 @@ helpers. `dead-conjunct` includes the zero-based index. Remove literal tautologi
 and duplicate clauses; otherwise the runner samples fresh typed states outside `init`
 and looks for a violation of `others implies clause` at step zero. A witness proves
 independence; absence within bounds is a gate failure, not proof of redundancy.
+Exception: for `d != 0 implies ... / d ...`, the probe omits a sibling `d == 0`
+so the guarded branch can execute. This tests that branch, not independence
+under the zero-only constraint.
 Domains cover literal neighborhoods and boundary integers, strings, booleans,
 small sets/lists/maps, tuples, records and local aliases. Unsupported types fail.
 Set `dual_check = true` for temporal declarations. Both Apalache and TLC must pass
