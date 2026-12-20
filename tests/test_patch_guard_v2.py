@@ -2,12 +2,13 @@ import os
 import pwd
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from shadow_stack.config import PatchGuardConfig
 from shadow_stack.patch_guard import run_patch_guard
-from shadow_stack.scaffold import run_doctor
+from shadow_stack.scaffold import lane_warnings, run_doctor
 
 
 def git(root: Path, *args: str) -> str:
@@ -66,7 +67,7 @@ def test_classify(tmp_path: Path, path: str, edit: str, kind: str) -> None:
         git(tmp_path, "commit", "-qam", "edit", "--allow-empty")
 
 
-def test_lane(tmp_path: Path) -> None:
+def test_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config = tmp_path / "shadow-stack.toml"
     config.write_text('[patch_guard]\nfrozen_paths=["oracle"]\n')
     file = tmp_path / "oracle"
@@ -76,17 +77,60 @@ def test_lane(tmp_path: Path) -> None:
         config.read_text() + f'[sandbox]\nlane_user="{pwd.getpwuid(os.getuid()).pw_name}"\n'
     )
     assert any("writable" in w for w in run_doctor(tmp_path).warnings)
-    if os.getuid():
+    file.chmod(0o400)
+    tmp_path.chmod(0o500)
+    try:
+        assert any("chmod" in w for w in run_doctor(tmp_path).warnings)
+        other_lane(monkeypatch)
+        assert not lane_warnings(tmp_path, "lane", ("oracle",))
+        file.chmod(0o406)
+        assert lane_warnings(tmp_path, "lane", ("oracle",))
         file.chmod(0o400)
-        assert run_doctor(tmp_path).warnings
-        file.unlink()
-        file.symlink_to(file)
-        assert run_doctor(tmp_path).warnings
-        file.unlink()
-        file.touch(mode=0o400)
-        tmp_path.chmod(0o500)
-        assert not run_doctor(tmp_path).warnings
+        tmp_path.chmod(0o707)
+        assert lane_warnings(tmp_path, "lane", ("oracle",))
+    finally:
         tmp_path.chmod(0o700)
+
+
+def other_lane(monkeypatch: pytest.MonkeyPatch) -> None:
+    def account(_: str) -> SimpleNamespace:
+        return SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=1)
+
+    def groups(_: str, __: int) -> list[int]:
+        return []
+
+    monkeypatch.setattr(pwd, "getpwnam", account)
+    monkeypatch.setattr(os, "getgrouplist", groups)
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "child", "loop", "dangling"])
+def test_lane_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    other_lane(monkeypatch)
+    target = tmp_path / "target"
+    link = tmp_path / "verify"
+    if kind == "file":
+        target.touch()
+        target.chmod(0o406)
+        link.mkdir()
+        link /= "oracle"
+    elif kind in ("directory", "child"):
+        target.mkdir()
+        (target / "oracle").touch()
+        (target / "oracle").chmod(0o406 if kind == "child" else 0o400)
+        target.chmod(0o707 if kind == "directory" else 0o500)
+    link.symlink_to(link if kind == "loop" else target)
+    if kind == "file":
+        link.parent.chmod(0o500)
+    tmp_path.chmod(0o500)
+    try:
+        expected = "Cannot inspect" if kind in ("loop", "dangling") else "writable"
+        assert any(expected in w for w in lane_warnings(tmp_path, "lane", ("verify/**", "verify")))
+    finally:
+        tmp_path.chmod(0o700)
+        if kind == "file":
+            link.parent.chmod(0o700)
+        if kind == "child":
+            target.chmod(0o700)
 
 
 def check_edit(root: Path, path: str, before: str, after: str, kind: str = "substantive") -> None:
@@ -151,7 +195,7 @@ def test_registry_requires_fresh_tables(tmp_path: Path, suffix: str) -> None:
         tmp_path,
         "verify/mutation_targets.toml",
         before,
-        before + suffix,
+        before + suffix + "\n",
         "registry_append" if suffix.endswith("'new'") else "substantive",
     )
 
@@ -207,3 +251,12 @@ def test_divergent_spec_range_uses_merge_base_only_for_three_dots(tmp_path: Path
     args = ["--root", str(tmp_path), "drift", "--pr-range"]
     assert main([*args, "HEAD..topic"]) == 1
     assert main([*args, "HEAD...topic"]) == 0
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ['targets = [{ name = "poison", note = """\n[[targets]]\n""" }]\n', '[[targets]]\nname="new"'],
+)
+def test_registry_boundaries(tmp_path: Path, suffix: str) -> None:
+    before = "schema_version = 1\n"
+    check_edit(tmp_path, "verify/mutation_targets.toml", before, before + suffix)

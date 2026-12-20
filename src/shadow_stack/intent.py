@@ -49,6 +49,13 @@ def _identity(root: Path, cfg: PatchGuardConfig, head: str, source: str) -> str:
     if source == "env":
         principal = os.environ.get(cfg.approver_env_var, "")
     elif source == "git-signer":
+        # Include conditional includes and linked-worktree config, not just .git/config.
+        fields = _git_ok(
+            root, ["config", "--includes", "--show-scope", "--name-only", "-z", "--list"]
+        ).split(b"\0")
+        for scope, key in zip(fields[::2], fields[1::2], strict=False):
+            if scope in (b"local", b"worktree") and key.lower().startswith(b"gpg."):
+                raise ValueError("Repository-local signing configuration is not trusted")
         signature = (
             _git_ok(root, ["log", "-1", "--no-show-signature", "--format=%G?%n%GS", head, "--"])
             .decode()

@@ -1297,7 +1297,11 @@ def _masked_spec(text: str, marker: str) -> tuple[str, str]:
 
 
 def _registry_append(before: bytes, after: bytes) -> bool:
-    if (before and not before.endswith(b"\n")) or not after.startswith(before):
+    if (
+        (before and not before.endswith(b"\n"))
+        or not after.endswith(b"\n")
+        or not after.startswith(before)
+    ):
         return False
     suffix = after[len(before) :].decode()
     old = tomllib.loads(before.decode())
@@ -1314,7 +1318,11 @@ def _registry_append(before: bytes, after: bytes) -> bool:
         or not isinstance(added, list)
         or not added
         or targets != prior + added
-        or not re.search(r"(?m)^[ \t]*\[\[[ \t]*targets[ \t]*\]\]", suffix)
+        or not re.match(
+            r"(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*[ \t]*\[\[[ \t]*targets[ \t]*\]\]"
+            r"[ \t]*(?:#[^\r\n]*)?\r?\n",
+            suffix,
+        )
     ):
         return False
     names: set[str] = set()

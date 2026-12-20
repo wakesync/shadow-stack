@@ -67,3 +67,9 @@ Expose `classifications`, `intent_verified` and `intent_error` in `patch-guard
 --json`. Frozen findings already include the rejection reason. In CI, provision
 trusted signer configuration independently of the checkout, including the SSH
 allowed-signers file. `log.showSignature` need not be disabled globally.
+
+For `git-signer`, set `gpg.ssh.allowedSignersFile` to an absolute path in
+administrator-controlled global or system Git configuration. Keep that file,
+the verifier environment and Git metadata protected from concurrent lane writes.
+Repository and worktree `gpg.*` settings (including includes and `gpg.format`)
+are rejected. Use `git -c gpg.format=ssh commit -S` for one-off signing.

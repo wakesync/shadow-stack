@@ -123,5 +123,14 @@ def test_git_signer_with_signature_display(tmp_path: Path, monkeypatch: pytest.M
     head = git(root, "rev-parse", "HEAD")
     cfg = PatchGuardConfig(frozen_paths=("oracle",), intent_approvers=("alice",))
     monkeypatch.delenv(cfg.approver_env_var, raising=False)
+    git(root, "config", "--unset", "gpg.format")
+    with pytest.raises(ValueError, match="Repository-local"):
+        intent.create(root, cfg, base, head, "review", None)
+    git(root, "config", "--unset", "gpg.ssh.allowedSignersFile")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "trusted.gitconfig"))
+    git(root, "config", "--global", "gpg.ssh.allowedSignersFile", str(allowed))
     intent.create(root, cfg, base, head, "review", None)
     assert intent.verify(root, cfg, base, head) == {"oracle"}
+    git(root, "config", "gpg.ssh.program", "ssh-keygen")
+    with pytest.raises(ValueError, match="Repository-local"):
+        intent.verify(root, cfg, base, head)

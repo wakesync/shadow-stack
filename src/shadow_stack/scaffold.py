@@ -882,30 +882,58 @@ def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str
         shift = 6 if uid == info.st_uid else 3 if info.st_gid in groups else 0
         return (info.st_mode >> shift) & 7
 
+    root = root.resolve()
+
     def writable(path: Path) -> bool:
         entry = path.lstat()
-        if uid == 0 or (not stat.S_ISLNK(entry.st_mode) and permissions(entry) & 2):
+        if uid == 0 or (
+            not stat.S_ISLNK(entry.st_mode) and (uid == entry.st_uid or permissions(entry) & 2)
+        ):
             return True
-        while path != root:
+        while path != root and path != path.parent:
             path = path.parent
-            parent = path.lstat()
-            if permissions(parent) & 3 == 3 and (
-                not parent.st_mode & stat.S_ISVTX or uid in (entry.st_uid, parent.st_uid)
+            parent = path.stat()
+            if uid == parent.st_uid or (
+                permissions(parent) & 3 == 3
+                and (not parent.st_mode & stat.S_ISVTX or uid == entry.st_uid)
             ):
                 return True
             entry = parent
         return False
 
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if d not in {".git", ".venv", "node_modules", "__pycache__"}]
-        for name in dirs + files:
-            path = Path(directory) / name
-            rel = path.relative_to(root).as_posix()
-            if not path_matches_any(rel, patterns):
+    # Avoid following unrelated links outside the checkout. A wildcard before
+    # the next separator may still match an ancestor of a frozen entry.
+    def possible_ancestor(rel: str) -> bool:
+        for pattern in patterns:
+            prefix = pattern.lstrip("/")[: len(rel) + 1]
+            if prefix == rel + "/" or any(c in prefix for c in "*?["):
+                return True
+        return False
+
+    # Track ancestors per logical path so aliases still get their own glob checks.
+    pending = [(root, frozenset[tuple[int, int]](), False)]
+    while pending:
+        path, ancestors, inherited = pending.pop()
+        rel = path.relative_to(root).as_posix()
+        frozen = inherited or (path != root and path_matches_any(rel, patterns))
+        try:
+            if not frozen and path.is_symlink() and not possible_ancestor(rel):
                 continue
-            try:
-                if writable(path):
-                    warnings.append(f"Frozen path {rel} is writable by lane_user {user}")
-            except (OSError, RuntimeError):
-                warnings.append(f"Cannot inspect frozen path {rel}")
+            info = path.stat()
+            if frozen and (writable(path) or writable(path.resolve(strict=True))):
+                warnings.append(
+                    f"Frozen path {rel} is writable by lane_user {user} (ownership allows chmod)"
+                )
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            identity = (info.st_dev, info.st_ino)
+            if identity in ancestors:
+                warnings.append(f"Cannot inspect frozen path {rel}: directory cycle")
+                continue
+            seen = ancestors | {identity}
+            for child in path.iterdir():
+                if frozen or child.name not in {".git", ".venv", "node_modules", "__pycache__"}:
+                    pending.append((child, seen, frozen))
+        except (OSError, RuntimeError):
+            warnings.append(f"Cannot inspect frozen path {rel}")
     return tuple(warnings)
