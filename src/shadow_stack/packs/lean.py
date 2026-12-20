@@ -114,7 +114,15 @@ ATTRIBUTE_HOOKS = {
     "delab",
     "app_unexpander",
 }
+HASH_COMMANDS = {"eval", "guard", "check_failure", "reduce"}
 BANNED = {
+    "prelude",
+    "throwNamedError",
+    "throwNamedErrorAt",
+    "logNamedError",
+    "logNamedErrorAt",
+    "logNamedWarning",
+    "logNamedWarningAt",
     *("builtin_" + hook for hook in ATTRIBUTE_HOOKS),
     "dbg_trace",
     "trace",
@@ -296,7 +304,11 @@ def lex(source: str) -> list[str]:
                     trace_brackets.append(previous == "trace")
                 if text == "]" and trace_brackets and trace_brackets.pop():
                     previous = "trace]"
-                elif source.startswith("!", pos) and (text[0].isalpha() or text[0] == "_"):
+                elif (
+                    source.startswith("!", pos)
+                    and text in {"s", "f", "println"}
+                    and previous != "."
+                ):
                     # Consume only an attached suffix, never unary Boolean negation.
                     pieces.append("!")
                     pos += 1
@@ -384,7 +396,7 @@ def graph(root: Path, c: Table, r: Table) -> dict[str, list[str]]:
             elif t == "[" and i and tokens[i - 1] in {"@", "attribute"}:
                 attr_depth = 1
             if (
-                tokens[i : i + 2] == ["#", "eval"]
+                (t == "#" and i + 1 < len(tokens) and tokens[i + 1] in HASH_COMMANDS)
                 or (attr_depth and t.strip("«»") in ATTRIBUTE_HOOKS)
                 or t.strip("«»") in BANNED
                 or (t == "set_option" and dotted(tokens, i + 1) not in SAFE_OPTIONS)
@@ -499,6 +511,62 @@ def audit(root: Path, c: Table, r: Table, modules: dict[str, list[str]], claim: 
             r["findings"].append(f"{name}:unlisted-axiom:{ax}")
 
 
+# testParseFile runs parseHeader and parseCommand without elaboration. Reject
+# early terminal commands too: only eoi certifies the entire file was read.
+SYNTAX_AUDIT = r"""
+import Lean.Parser
+import Init
+open Lean Parser
+
+def banned : List String := $BANNED
+def hooks : List String := $HOOKS
+
+partial def inspectTree (mods : List String) (s : Syntax) (attr := false) : IO Unit := do
+  let checkWord := fun (word : String) => do
+    if banned.contains word || (attr && hooks.contains word) then
+      throw (IO.userError s!"forbidden syntax: {word}")
+  match s with
+  | .missing => throw (IO.userError "missing syntax")
+  | .atom _ value => checkWord value
+  | .ident _ _ name _ =>
+    for part in name.components do checkWord part.toString
+  | .node _ kind children =>
+    if kind == ``Command.exit || kind == ``Command.import then
+      throw (IO.userError "early terminal command")
+    if kind == ``Module.import then
+      let dep := s[4].getId
+      unless dep.getRoot == `Init || dep.getRoot == `Std || mods.contains dep.toString do
+        throw (IO.userError s!"invalid import: {dep}")
+    for child in children do
+      inspectTree mods child (attr || kind == ``Term.attrInstance)
+
+unsafe def main (args : List String) : IO Unit := do
+  searchPathRef.set (← getBuiltinSearchPath (← findSysroot))
+  enableInitializersExecution
+  let env ← importModules #[{module := `Init}] {} (loadExts := true)
+  let mods := args.takeWhile (· != "--syntax")
+  for path in args.drop (mods.length + 1) do
+    inspectTree mods (← testParseFile env path)
+"""
+
+
+def syntax_audit(root: Path, c: Table, base: Path) -> None:
+    files = sources(root)
+    mods = [
+        ".".join(p.relative_to(base).with_suffix("").parts) for p in files if p.is_relative_to(base)
+    ]
+    banned = BANNED | {"set_option", "#eval!"} | {"#" + name for name in HASH_COMMANDS}
+    script = SYNTAX_AUDIT.replace("$BANNED", json.dumps(sorted(banned))).replace(
+        "$HOOKS", json.dumps(sorted(ATTRIBUTE_HOOKS))
+    )
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".lean", encoding="utf-8") as f:
+        f.write(script)
+        f.flush()
+        err, out = run(root, c, ["lean", "--run", f.name, *mods, "--syntax", *map(str, files)])
+    if err:
+        raise ValueError(f"syntax-audit:{err}:{out[:500]}")
+
+
 def check(root: Path, c: Table) -> Table:
     r: Table = dict(
         mode=c["mode"],
@@ -529,6 +597,7 @@ def check(root: Path, c: Table) -> Table:
         targets = c["targets"]
         full = c["mode"] == "full"
         artifacts(root, modules)
+        syntax_audit(root, c, root / r["source_root"])
         # Lake traces do not authenticate existing outputs. Fast mode limits
         # the targets, but must start from clean artifacts just like full mode.
         build_targets = targets if full else ["+" + t for t in targets]

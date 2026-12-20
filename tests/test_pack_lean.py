@@ -30,7 +30,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list
     def fake(root: Path, c: dict[str, Any], cmd: list[str]) -> tuple[str, str]:
         calls.append(cmd)
         return "", (Path(__file__).parent / "fixtures/lean_pack/output.txt").read_text().replace(
-            "NONCE", cmd[cmd.index("--run") + 5] if "--run" in cmd else ""
+            "NONCE", cmd[cmd.index("--run") + 5] if "--run" in cmd and "--syntax" not in cmd else ""
         )
 
     monkeypatch.setattr(lean, "run", fake)
@@ -405,7 +405,7 @@ def test_round4(project: tuple[Path, list[list[str]]], monkeypatch: pytest.Monke
 def test_interpolation_boundaries():
     assert lean.imported(lean.lex("import «Lean».«Elab»"), 1) == "Lean.Elab"
     assert "sorry" not in lean.lex(r's!"\{sorry} \" theorem t"')
-    assert "sorry" in lean.lex('s!"{m!"{/- } -/ { x := r#"}"#, y := sorry }}"}"')
+    assert "sorry" in lean.lex('s!"{s!"{/- } -/ { x := r#"}"#, y := sorry }}"}"')
     assert "sorry" in lean.lex('f!"{ -- }\n sorry }"')
     assert lean.lex('s!"a } b"')
     assert "sorry" in lean.lex('Macro.trace[id] "{sorry}"')
@@ -486,3 +486,93 @@ def test_attribute_hooks(project: tuple[Path, list[list[str]]], attr: str):
     (root / "Proofs/A.lean").write_text(attr + "\ntheorem t : True := trivial")
     assert lean.check(root, lean.defaults())["findings"]
     assert not calls
+
+
+@pytest.mark.skipif(not LIVE, reason="LIVE_PROOFS")
+def test_round6(project: tuple[Path, list[list[str]]], monkeypatch: pytest.MonkeyPatch):
+    root, _ = project
+    monkeypatch.undo()
+    pin = "leanprover/lean4:v4.30.0-rc2"
+    (root / "lean-toolchain").write_text(pin)
+    (root / "lake-manifest.json").unlink()
+    subprocess.run(["lake", "update"], cwd=root, check=True)
+    a = root / "Proofs/A.lean"
+    claim = "\ntheorem t : True := trivial"
+    marker = '\n#eval IO.FS.writeFile "marker" "bad"\n'
+    cases = ["#guard true"]
+    for fn in ["panic!", "getX!", "m!", "X.s!", "f!"]:
+        prefix = {
+            "panic!": "",
+            "X.s!": "namespace X\ndef «s!» (s : String) : String := s\nend X\n",
+            "f!": "prelude\nimport Init.System.IO\ndef f! (s : String) : String := s\n",
+        }.get(fn, f"def {fn} (s : String) : String := s\n")
+        cases.append(
+            prefix
+            + "def a : String := "
+            + fn
+            + ' "{"'
+            + marker
+            + "def b : String := "
+            + fn
+            + ' "}"'
+        )
+    for fn in ["throwNamedError", "logNamedError", "logNamedWarning"]:
+        for suffix in ["", "At"]:
+            cases.append(
+                "#check_failure (" + fn + suffix + " foo " + """"{'"'}")""" + marker + '-- "'
+            )
+    builds: list[str] = []
+
+    def watch(root: Path, c: dict[str, Any], cmd: list[str]) -> tuple[str, str]:
+        if cmd[0] == "lake":
+            builds.append(a.read_text())
+            return "unexpected-lake", ""
+        return tools.run(root, c, cmd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lean, "run", watch)
+        for text in cases:
+            a.write_text(text + claim)
+            assert lean.check(root, lean.defaults())["findings"], text
+            assert not (root / "marker").exists()
+            with pytest.raises(ValueError, match="syntax-audit:exit"):
+                lean.syntax_audit(root, {**lean.defaults(), "pin": pin}, root)
+            assert not (root / "marker").exists()
+    assert not builds, builds
+    (root / "Proofs.lean").write_text("import Proofs.A\nimport Proofs.Hidden")
+    (root / "Proofs/B.lean").write_text("module\npublic def b := 1")
+    (root / "Proofs/Hidden.lean").write_text("module\nimport all Proofs.B")
+    a.write_text(r"""import Proofs.«B»
+def a : String := panic! "unmatched { brace"
+def x := s!"a } b"
+def y := s!"\{literal}"
+def ok : Bool := !"{".isEmpty
+def init : Nat := 0
+namespace Demo
+def guard := 0
+end Demo
+theorem t.{u} (T : Type u) : T = T := rfl""")
+    assert not lean.check(root, lean.defaults())["findings"]
+
+
+@pytest.mark.skipif(not LIVE, reason="LIVE_PROOFS")
+@pytest.mark.parametrize(
+    "source",
+    [
+        "#eval 1",
+        "#guard true",
+        "#check_failure (1 + true)",
+        "prelude",
+        "import Lean",
+        "@[init] def p : IO Unit := pure ()",
+        "attribute [init] p",
+        'def x := s!"{sorry}"',
+        "def x :=",
+    ],
+)
+def test_parser_independent(tmp_path: Path, source: str):
+    (tmp_path / "A.lean").write_text(source)
+    with pytest.raises(ValueError, match="syntax-audit:exit"):
+        lean.syntax_audit(
+            tmp_path, {**lean.defaults(), "pin": "leanprover/lean4:v4.30.0-rc2"}, tmp_path
+        )
