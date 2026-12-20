@@ -115,3 +115,33 @@ def test_unmatched(tmp_path: Path):
     )
     (tmp_path / "bad.dfy").write_text("lemma {:axiom} Cheat() ensures false")
     assert "unmatched include" in str(dafny.check(tmp_path, dafny.defaults()))
+
+
+@pytest.mark.skipif(not LIVE, reason="LIVE_PROOFS")
+@pytest.mark.parametrize(
+    "source,issue",
+    [
+        ("method M() ensures false { expect false; }", "expect"),
+        ("class C { constructor() ensures false { expect false; } }", "expect"),
+        ("function F(): int { 1 } by method { expect false; return 1; }", "expect"),
+        (
+            'method M(expected:int) ensures expected == expected { print "expect"; } // expect false;',
+            "",
+        ),
+        ("greatest lemma GL(x:int) ensures x == x {}", ""),
+        (
+            "module M1 { function F(): int { 1 } by method { return 1; } } trait T { method F() ensures false }",
+            "count-mismatch",
+        ),
+        ("module M1 { function F(): int { 1 } by method { return 1; } }", ""),
+    ],
+)
+def test_scoped(tmp_path: Path, source: str, issue: str):
+    (tmp_path / "specs").mkdir()
+    (tmp_path / "specs/a.dfy").write_text(source)
+    root = tmp_path / "alias"
+    root.symlink_to(tmp_path, target_is_directory=True)
+    result = dafny.check(tmp_path, dafny.defaults())
+    assert issue in str(result["findings"]) if issue else not result["findings"], result
+    if "expected" in source:
+        assert not dafny.check(root, dafny.defaults())["findings"]

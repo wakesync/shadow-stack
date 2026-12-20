@@ -45,7 +45,7 @@ def closure(root: Path, paths: set[Path]) -> None:
         if p in done:
             return
         active.add(p)
-        tokens = [t.text for t in dafny_vacuity.lex(p.read_text())]
+        tokens = [t.text for t in dafny_vacuity.lex(p.read_text(encoding="utf-8"))]
         for i, t in enumerate(tokens):
             if t != "include":
                 continue
@@ -71,6 +71,25 @@ def obligations(tokens: list[str]) -> tuple[int, Counter[tuple[str, str]]]:
         and not (t == "method" and i and tokens[i - 1] in {"by", "function", "predicate"})
     ]
     expected: Counter[tuple[str, str]] = Counter()
+    # Track scope at declaration sites. Attribute braces do not open a scope.
+    stack: list[str] = []
+    scopes: dict[int, str] = {}
+    pending = ""
+    for j, t in enumerate(tokens):
+        if t in {"module", "class", "trait", "datatype", "codatatype", "newtype"}:
+            k = j + 1
+            while tokens[k : k + 2] == ["{", ":"]:
+                k = tokens.index("}", k) + 1
+            pending = tokens[k] if k < len(tokens) else ""
+        elif t == "{":
+            if tokens[j : j + 2] == ["{", ":"]:
+                stack.append("")
+            else:
+                stack.append(pending)
+                pending = ""
+        elif t == "}" and stack:
+            stack.pop()
+        scopes[j] = "".join(x + "." for x in stack if x)
     for k, i in enumerate(starts):
         body = tokens[i + 1 : starts[k + 1] if k + 1 < len(starts) else None]
         while body[:2] == ["{", ":"]:
@@ -78,13 +97,21 @@ def obligations(tokens: list[str]) -> tuple[int, Counter[tuple[str, str]]]:
         name = body[0] if body else ""
         if tokens[i] == "constructor" and name == "(":
             name = "_ctor"
+        qualified = scopes[i] + name
+        if tokens[i] == "lemma" and i and tokens[i - 1] in {"greatest", "least"}:
+            qualified += "#"
         if tokens[i] in {"function", "predicate"}:
+            for j in range(len(body) - 1):
+                if body[j : j + 2] == ["by", "method"]:
+                    expected[qualified, "correctness"] += 1
+                    body = body[:j]
+                    break
             if not ({"ensures", "decreases"}.intersection(body) or name in body[1:]):
                 continue
             kind = "well-formedness"
         else:
             kind = "correctness"
-        expected[name, kind] += 1
+        expected[qualified, kind] += 1
     return len(starts), expected
 
 
@@ -101,16 +128,18 @@ def accounted(log: Path, expected: Counter[tuple[str, str]], verified: int | Non
             if row["TestResult.Outcome"] != "Passed":
                 return False
             name, _, kind = row["TestResult.DisplayName"].partition(" (")
-            actual[name.split(".")[-1], kind.rstrip(")")] += 1
+            actual[name, kind.rstrip(")")] += 1
     return actual >= expected and actual.total() == verified
 
 
 def inspect(root: Path, path: Path, c: Table) -> Table:
-    text = path.read_text(encoding="utf8")
+    text = path.read_text(encoding="utf-8")
     name = path.relative_to(root).as_posix()
     errors: list[str] = []
     tokens = [t.text for t in dafny_vacuity.lex(text)]
     count, expected = obligations(tokens)
+    if "expect" in tokens:
+        errors.append("expect")
     if any(tokens[i : i + 3] == ["{", ":", "axiom"] for i in range(len(tokens))):
         errors.append("axiom-attribute")
     if not count:
@@ -164,6 +193,7 @@ def inspect(root: Path, path: Path, c: Table) -> Table:
 
 
 def check_files(root: Path, c: Table) -> Table:
+    root = root.resolve()
     parse(c, root)
     paths: set[Path] = set()
     errors: list[str] = []

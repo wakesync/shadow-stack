@@ -53,17 +53,35 @@ def dotted(tokens: list[str], i: int) -> str:
     if i >= len(tokens):
         return ""
     end = i + 1
-    while end + 1 < len(tokens) and tokens[end] == ".":
+    while end + 1 < len(tokens) and tokens[end] == "." and re.fullmatch(NAME, tokens[end + 1]):
         end += 2
     return "".join(tokens[i:end])
 
 
 DRIVER = """import Lean
+import Lean.Replay
 open Lean
 def main (args : List String) : IO Unit := do
-  let [mod, decl, nonce] := args | throw (IO.userError "args")
+  let mod :: decl :: nonce :: project := args | throw (IO.userError "args")
   initSearchPath (← findSysroot)
-  let env ← importModules #[{module := mod.toName}] {}
+  let env ← importModules (project.toArray.map fun m => {module := m.toName}) {}
+  let lib ← getLibDir (← findSysroot)
+  let mut trusted : Array Import := #[]
+  let mut constants : Std.HashMap Name ConstantInfo := ∅
+  for m in env.header.moduleNames, data in env.header.moduleData do
+    if project.contains m.toString then
+      for ci in data.constants do
+        constants := constants.insert ci.name ci
+    else
+      let path ← IO.FS.realPath (← findOLean m)
+      unless path.toString.startsWith ((← IO.FS.realPath lib).toString ++ "/") do
+        throw (IO.userError "unscanned import")
+      trusted := trusted.push {module := m}
+  searchPathRef.set [lib]
+  let base ← importModules trusted {}
+  let checked ← Environment.replay constants base
+  unless (checked.toKernelEnv.find? decl.toName).isSome && !base.contains decl.toName do
+    throw (IO.userError "missing replay")
   let n := decl.toName
   let some idx := env.getModuleIdxFor? n | throw (IO.userError "missing")
   unless env.contains n && env.header.moduleNames[idx.toNat]! == mod.toName do
@@ -88,12 +106,42 @@ BANNED = {
     "ofReduceBool",
     "trustCompiler",
     "skipKernelTC",
+    "elab",
+    "elab_rules",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "run_cmd",
+    "initialize",
+    "builtin_initialize",
+    "addDecl",
+    "run_elab",
+    "run_tac",
+    "command_elab",
+    "tactic_elab",
+    "term_elab",
+    "`",
 }
 SAFE_OPTIONS = {"maxHeartbeats", "maxRecDepth", "autoImplicit", "warningAsError"}
 
 
-def lake_options(table: Table) -> None:
+def lake_options(table: Table, nested: bool = False) -> None:
     for key, value in table.items():
+        if key not in {
+            "name",
+            "version",
+            "defaultTargets",
+            "lean_lib",
+            "srcDir",
+            "roots",
+            "globs",
+            "leanOptions",
+            "moreLeanArgs",
+            "weakLeanArgs",
+            "moreServerArgs",
+            "weakServerArgs",
+        } or (nested and key == "srcDir"):
+            raise ValueError("unsupported Lake field:" + key)
         if key in {"moreLeanArgs", "weakLeanArgs", "moreServerArgs", "weakServerArgs"}:
             if not isinstance(value, list) or any(
                 not re.fullmatch(
@@ -107,11 +155,11 @@ def lake_options(table: Table) -> None:
             if not isinstance(value, dict) or not set(cast(Table, value)) <= SAFE_OPTIONS:
                 raise ValueError("unsafe leanOptions")
         elif isinstance(value, dict):
-            lake_options(cast(Table, value))
+            lake_options(cast(Table, value), True)
         elif isinstance(value, list):
             for item in cast(list[object], value):
                 if isinstance(item, dict):
-                    lake_options(cast(Table, item))
+                    lake_options(cast(Table, item), True)
 
 
 def sources(base: Path) -> list[Path]:
@@ -130,16 +178,68 @@ def sources(base: Path) -> list[Path]:
     return sorted(result)
 
 
+def lex(source: str) -> list[str]:
+    # Mask raw literals only at token boundaries, never inside comments or literals.
+    pieces: list[str] = []
+    pos = depth = 0
+    token = re.compile(
+        r"""--[^\n]*|"(?:\\.|[^"\\])*"|«[^»]*»|'(?:\\.|[^'\\\n])'|[\w'][\w'₀-₟]*|.""", re.S
+    )
+    raw = re.compile(r'r(#*)"')
+    while pos < len(source):
+        if source.startswith("/-", pos):
+            depth += 1
+            pos += 2
+            pieces.append(" ")
+        elif depth:
+            if source.startswith("-/", pos):
+                depth -= 1
+                pos += 2
+            else:
+                pos += 1
+        elif m := raw.match(source, pos):
+            close = '"' + m[1]
+            end = source.find(close, m.end())
+            if end < 0:
+                raise ValueError("unterminated raw string")
+            pos = end + len(close)
+            pieces.append(' "" ')
+        else:
+            m = token.match(source, pos)
+            if not m or m[0] in {'"', "«"}:
+                raise ValueError("invalid literal")
+            pieces.append(m[0])
+            pos = m.end()
+    if depth:
+        raise ValueError("unterminated comment")
+    return [t.text for t in _lex_lean("".join(pieces))]
+
+
+def imported(tokens: list[str], i: int) -> str:
+    while i < len(tokens) and tokens[i] in {"all", "public", "private", "meta"}:
+        i += 1
+    return dotted(tokens, i).strip("«»")
+
+
 def declared(tokens: list[str]) -> set[str]:
+    # Quotations are unsupported by policy; never count their contents as declarations.
+    depth = 0
     scope: list[str] = []
     names: set[str] = set()
     for i, t in enumerate(tokens):
+        if depth or (t == "(" and i and tokens[i - 1] == "`"):
+            depth += int(t == "(") - int(t == ")")
+            continue
         if t == "namespace":
-            scope.append(dotted(tokens, i + 1))
-        elif t == "section":
+            scope.extend(dotted(tokens, i + 1).split("."))
+        elif t in {"section", "mutual"}:
             scope.append("")
         elif t == "end" and scope:
-            scope.pop()
+            label = dotted(tokens, i + 1).split(".")
+            if scope[-len(label) :] == label:
+                del scope[-len(label) :]
+            else:
+                scope.pop()
         elif t in {"theorem", "lemma"}:
             n = dotted(tokens, i + 1)
             names.add(n[7:] if n.startswith("_root_.") else ".".join(filter(None, [*scope, n])))
@@ -153,22 +253,35 @@ def graph(root: Path, c: Table, r: Table) -> dict[str, list[str]]:
     if local(root, "lakefile.lean").exists():
         raise ValueError("unsupported lakefile.lean")
     lake = local(root, "lakefile.toml")
-    table = tomllib.loads(lake.read_text())
+    table = tomllib.loads(lake.read_text(encoding="utf-8"))
     lake_options(table)
     base = local(root, table.get("srcDir", "."))
+    if set(base.relative_to(root).parts) & {".venv", ".lake", ".git"}:
+        raise ValueError("excluded Lake source")
+    for manifest in {local(root, c["manifest_file"]), local(root, "lake-manifest.json")}:
+        if manifest.exists():
+            metadata = json.loads(manifest.read_text(encoding="utf-8"))
+            if (
+                metadata.get("packages", []) != []
+                or metadata.get("packagesDir", ".lake/packages") != ".lake/packages"
+            ):
+                raise ValueError("unsupported Lake dependencies")
     r["source_root"] = base.relative_to(root).as_posix()
     for p in sources(root):
         rel = p.relative_to(root).as_posix()
         local(root, rel)
-        tokens = [t.text for t in _lex_lean(p.read_text(encoding="utf8"))]
+        tokens = lex(p.read_text(encoding="utf-8"))
         if p.is_relative_to(base):
             module = ".".join(p.relative_to(base).with_suffix("").parts)
             modules[module] = tokens
             paths[module] = rel
-            edges[module] = [dotted(tokens, i + 1) for i, t in enumerate(tokens) if t == "import"]
+            edges[module] = [imported(tokens, i + 1) for i, t in enumerate(tokens) if t == "import"]
         for i, t in enumerate(tokens):
-            if t.strip("«»") in BANNED or (
-                t == "set_option" and dotted(tokens, i + 1) not in SAFE_OPTIONS
+            if (
+                (t == "import" and imported(tokens, i + 1).split(".")[0] == "Lean")
+                or tokens[i : i + 2] == ["#", "eval"]
+                or t.strip("«»") in BANNED
+                or (t == "set_option" and dotted(tokens, i + 1) not in SAFE_OPTIONS)
             ):
                 r["findings"].append(f"{rel}:{t}")
     pending = list(c["targets"])
@@ -227,6 +340,7 @@ def audit(root: Path, c: Table, r: Table, modules: dict[str, list[str]], claim: 
                 module,
                 name,
                 nonce,
+                *sorted(modules),
             ],
         )
     try:
@@ -270,10 +384,10 @@ def check(root: Path, c: Table) -> Table:
                 )
             ):
                 raise ValueError("invalid pin:" + key)
-        c = {**c, "pin": local(root, c["toolchain_file"]).read_text().strip()}
+        c = {**c, "pin": local(root, c["toolchain_file"]).read_text(encoding="utf-8").strip()}
         modules = graph(root, c, r)
         path = local(root, c["claimed_theorems_file"])
-        claims = tomllib.loads(path.read_text())["claims"]
+        claims = tomllib.loads(path.read_text(encoding="utf-8"))["claims"]
         if not isinstance(claims, list) or not claims:
             raise ValueError("invalid claims")
         if r["findings"]:
@@ -289,12 +403,14 @@ def check(root: Path, c: Table) -> Table:
             r["kernel_replay"] = "unavailable"
             if shutil.which("lean4checker"):
                 r["kernel_replay"] = "pending"
-                commands.extend(["lake", "env", "lean4checker", m] for m in sorted(modules))
+                commands.extend(
+                    ["lake", "env", "lean4checker", "--fresh", m] for m in sorted(modules)
+                )
             elif c["require_kernel_replay"]:
                 r["findings"].append("missing-lean4checker")
         for cmd in commands:
             if "build" in cmd:
-                raw = (root / "lakefile.toml").read_text()
+                raw = (root / "lakefile.toml").read_text(encoding="utf-8")
                 config = tomllib.loads(raw)
                 key = next((k for k in ("weakLeanArgs", "moreLeanArgs") if k not in config), None)
                 if not key:
@@ -323,6 +439,8 @@ def check(root: Path, c: Table) -> Table:
                 r["findings"].append("pin-changed:" + key)
         for claim in cast(list[Table], claims):
             audit(root, c, r, modules, claim)
+        if not r["findings"] and r["kernel_replay"] != "passed":
+            r["kernel_replay"] = "driver-passed"
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         r["findings"].append(str(exc).replace(str(root) + "/", ""))
     return r

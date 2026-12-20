@@ -2,7 +2,7 @@
 
 `extensions/proof_packs.py` owns both registry entries and the bounded
 subprocess boundary. Pack registration hooks intentionally do nothing.
-Lean reuses the contract scanner, walks imports from configured modules,
+Lean masks raw literals before the contract scanner, walks imports from configured modules,
 then queries each claimed name in a separate Lean process. Dafny reuses
 `dafny_vacuity` read-only; audit and seeded verification run independently.
 
@@ -20,8 +20,12 @@ The existing branch `sol/ss-v2-w3-b-proof-packs` is intentional. Run
 `LIVE_PROOFS=1 uv run --locked pytest -p no:cacheprovider -q tests/test_pack_{lean,dafny}.py`
 with Lake, Lean 4.30.0-rc2 and Dafny 4.11 on PATH. The public Lean API is
 `Lean.collectAxioms` in `CoreM`. The driver imports compiled data without
-initializing project extensions. Missing optional replay is `unavailable`, not
-proof of kernel checking. Lean workers use native memory and thread flags;
+initializing project extensions. Both modes require `Lean.Environment.replay` against a
+fresh sysroot-only base and reject unscanned compiled imports. The optional
+external checker is an additional check, not a substitute. Only dependency-free
+Lake libraries without source overrides or metaprogramming are supported.
+Dafny rejects `expect` independently of the precheck and matches qualified CSV
+names, including by-method correctness and extremal lemma rows. Lean workers use native memory and thread flags;
 subprocess timeouts kill the POSIX process group.
 
 **W3-Z handoff:** in shared registry/CLI planning, declare `lake` and `lean` for

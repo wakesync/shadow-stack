@@ -30,7 +30,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list
     def fake(root: Path, c: dict[str, Any], cmd: list[str]) -> tuple[str, str]:
         calls.append(cmd)
         return "", (Path(__file__).parent / "fixtures/lean_pack/output.txt").read_text().replace(
-            "NONCE", cmd[-1]
+            "NONCE", cmd[cmd.index("--run") + 4] if "--run" in cmd else ""
         )
 
     monkeypatch.setattr(lean, "run", fake)
@@ -169,7 +169,7 @@ def test_boundaries(
         evidence: dict[str, Any] = {"source_root": ".", "findings": [], "axioms": {}}
         lean.audit(
             root,
-            {**lean.defaults(), "pin": "leanprover/lean4:v4.30.0-rc2"},
+            {**lean.defaults(), "max_memory_mb": 12288, "pin": "leanprover/lean4:v4.30.0-rc2"},
             evidence,
             {"Proofs.A": ["theorem", "t"]},
             {"module": "Proofs.A", "name": "t"},
@@ -226,3 +226,84 @@ def test_loop(tmp_path: Path):
     path.symlink_to(path)
     with pytest.raises(ValueError):
         tools.local(tmp_path, "cycle")
+
+
+@pytest.mark.skipif(not LIVE, reason="LIVE_PROOFS")
+@pytest.mark.parametrize("case", ["lib", "dep", "raw", "universe", "all", "meta", "quotation"])
+def test_hardened(
+    project: tuple[Path, list[list[str]]], monkeypatch: pytest.MonkeyPatch, case: str
+):
+    root, _ = project
+    monkeypatch.undo()
+    (root / "lean-toolchain").write_text("leanprover/lean4:v4.30.0-rc2")
+    (root / "lake-manifest.json").unlink()
+    subprocess.run(["lake", "update"], cwd=root, check=True)
+    a = root / "Proofs/A.lean"
+    if case in {"lib", "dep"}:
+        hidden = root / ".venv" / ("evil" if case == "lib" else "dep")
+        hidden.mkdir(parents=True)
+        (hidden / "Evil.lean").write_text("theorem evil : True := trivial")
+        (hidden / "lakefile.lean").write_text(
+            'import Lake\nopen Lake DSL\npackage dep where\n  moreLeanArgs := #["-Ddebug.skipKernelTC=true"]\nlean_lib Evil'
+        )
+        with (root / "lakefile.toml").open("a") as f:
+            f.write(
+                '\n[[lean_lib]]\nname="Evil"\nsrcDir=".venv/evil"'
+                if case == "lib"
+                else '\n[[require]]\nname="dep"\npath=".venv/dep"'
+            )
+        a.write_text("import Evil\ntheorem t : True := evil")
+    if case == "raw":
+        a.write_text(
+            'def s1 := r#"""#\nset_option debug.skipKernelTC true\ntheorem t : False := True.intro\ndef s2 := r#"""#'
+        )
+    if case == "meta":
+        a.write_text("import Lean\nrun_cmd pure ()\ntheorem t : True := trivial")
+    if case == "quotation":
+        a.write_text(
+            'import Lean\nopen Lean Elab Command\nelab "dummy" : command => pure ()\ndef unused : CommandElabM Syntax := `(command| theorem t : True := trivial)\ntheorem t : True := trivial'
+        )
+    if case == "universe":
+        a.write_text("theorem t.{u} (α : Type u) (x : α) : x = x := rfl")  # noqa: RUF001
+    if case == "all":
+        (root / "Proofs/B.lean").write_text("module\npublic theorem b : True := trivial")
+        a.write_text("module\nimport all Proofs.B\npublic theorem t : True := b")
+    result = lean.check(root, lean.defaults())
+    assert bool(result["findings"]) == (case not in {"all", "universe"}), result
+    if case == "all":
+        assert "Proofs.B" in result["reachable"]
+    if case in {"lib", "dep"}:
+        assert "Lake" in str(result["findings"])
+    if case == "raw":
+        assert any("set_option" in x for x in result["findings"])
+    if case == "universe":
+        # Feed a deliberately ill-typed theorem to the replay step. No invalid
+        # module is built or installed; the unmodified input passed above.
+        driver = root / "ReplayTest.lean"
+        driver.write_text(
+            lean.DRIVER.replace(
+                "  let checked ←",
+                """  let some (.thmInfo th) := constants[decl.toName]? | throw (IO.userError "fixture")
+  constants := constants.insert th.name (.thmInfo {th with type := mkConst ``False, value := mkConst ``True.intro})
+  let checked ←""",
+            )
+        )
+        proc = subprocess.run(
+            ["lake", "env", "lean", "--run", str(driver), "Proofs.A", "t", "nonce", "Proofs.A"],
+            cwd=root,
+            text=True,
+            capture_output=True,
+        )
+        assert proc.returncode and "(kernel)" in proc.stderr, proc
+
+
+def test_lexical_boundaries():
+    assert lean.lex('r##"sorry "# admit"## axiom')[-1] == "axiom"
+    with pytest.raises(ValueError):
+        lean.lex('r##"oops"#')
+    assert not lean.declared(lean.lex("def q := `(command| theorem t : True := trivial)"))
+    assert lean.declared(
+        lean.lex("namespace A.B mutual theorem t end theorem u end A.B theorem v")
+    ) == {"A.B.t", "A.B.u", "v"}
+    for word in ["elab", "run_cmd", "addDecl", "initialize", "macro_rules"]:
+        assert word in lean.BANNED
