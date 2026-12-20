@@ -397,6 +397,7 @@ def test_gate_rejects(crate: Path, case: str):
         "(1 undetermined)",
         "0 of 0 failed",
         "verification failed",
+        "0 of 0 cover property satisfied",
         "0 of 0 cover properties satisfied",
         "error: bad",
     ],
@@ -431,6 +432,9 @@ def test_binary(crate: Path):
     (crate / "src/lib.rs").unlink()
     (crate / "src/main.rs").write_text("fn main() {}")
     assert rust.check(crate, rust.Policy(), "clippy") == [1]
+    (crate / "tests").mkdir()
+    (crate / "tests/main.rs").write_text("#[test] fn good() {}")
+    assert rust.check(crate, rust.Policy(), "test") == [1]
 
 
 def test_suffixes(crate: Path):
@@ -470,7 +474,10 @@ def test_inner(crate: Path, attr: str):
         '[lints.clippy]\nall={level="allow"}',
         '[workspace.lints.rust]\nunused="allow"\n[lints]\nworkspace=true',
         "[lib]\ndoctest=false",
-        "autotests=false",
+        "[lib]\ntest=false",
+        '[[bin]]\nname="probe"\ntest=false',
+        '[[test]]\nname="extra"\ntest=false',
+        '[[bin]]\nname="probe"\nrequired-features=["never"]',
         '[[test]]\nname="extra"\nrequired-features=["extra"]',
         '[dependencies]\nh={path="target/hidden_dep"}',
         '[dependencies]\nh={path="../outside_dep"}',
@@ -512,3 +519,52 @@ def test_isolated(crate: Path, tool: str, target: str):
     )
     with pytest.raises(ValueError, match="exit 101"):
         rust.check(crate, rust.Policy(), tool)
+
+
+@pytest.mark.parametrize("table", ["package", "project"])
+@pytest.mark.parametrize("flag", ["autotests", "autobins", "autolib"])
+def test_disabled_discovery(crate: Path, table: str, flag: str):
+    manifest = crate / "Cargo.toml"
+    manifest.write_text(manifest.read_text().replace("[package]", f"[{table}]") + f"{flag}=false")
+    with pytest.raises(ValueError, match="disabled Cargo tests"):
+        rust.check(crate, rust.Policy(), "test")
+
+
+_BAD = "pub fn bad() { let x = 1; if x == x {} }"
+_HIDDEN = "mod hidden { fn unused() {} " + _BAD + " }"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "#[allow(warnings)] fn unused() {}",
+        "# [ allow (warnings) ] fn unused() {}",
+        "#[allow(clippy::all)] " + _BAD,
+        "#[allow(warnings, clippy::all)] " + _HIDDEN,
+        "#[cfg_attr(all(), allow(warnings, clippy::all))] " + _HIDDEN,
+        "#[expect(clippy::eq_op)] " + _BAD,
+    ],
+)
+def test_outer_suppression(crate: Path, source: str):
+    (crate / "src/lib.rs").write_text(source)
+    with pytest.raises(ValueError, match="lint suppression"):
+        rust.check(crate, rust.Policy(), "clippy")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '#[path = "../target/evil.rs"] mod evil;',
+        '#[path = "inner.txt"] mod inner;',
+        'include!("../target/evil.rs");',
+        'pub const TEXT: &str = include_str!("inner.txt");',
+        'pub const DATA: &[u8] = include_bytes!("inner.txt");',
+    ],
+)
+def test_clippy_unscanned_input(crate: Path, source: str):
+    (crate / "target").mkdir()
+    for path in ("target/evil.rs", "src/inner.txt"):
+        (crate / path).write_text("#[allow(warnings)] fn unused() {}")
+    (crate / "src/lib.rs").write_text(source)
+    with pytest.raises(ValueError, match="unscanned Rust input"):
+        rust.check(crate, rust.Policy(), "clippy")
