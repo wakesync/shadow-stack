@@ -142,6 +142,19 @@
   },
   "rs": {
     "block": [
+      "# [ignore]",
+      "#\n[ignore]",
+      "#/**/[ignore]",
+      "#[test] fn t() { #! [ignore] check(); }",
+      "#[test] fn t() { # ! [ignore] check(); }",
+      "#[test] fn t() { #!\n[ignore] check(); }",
+      "#[test] fn t() { #!/**/[ignore] check(); }",
+      "# [cfg_attr(test, ignore)]",
+      "#[test] fn t() { #! [cfg_attr(test, ignore)] check(); }",
+      "# [ignore = \"UTF-8\"]",
+      "# [core::prelude::v1::ignore]",
+      "# [ /**/ ignore ]",
+      "# [cfg_attr /**/ (test, /**/ ignore)]",
       "#[cfg_attr(\n test,\n ignore\n)]",
       "#[core::prelude::v1::ignore]",
       "#[test] fn a() { /* comment **/ }",
@@ -163,6 +176,12 @@
       "#[test] fn t() { #![cfg_attr(test, ignore)] check(); }"
     ],
     "pass": [
+      "# [ignore = \"QA-1\"]",
+      "#[test] fn t() { #! [ignore = \"QA-1\"] check(); }",
+      "# [cfg_attr(test, ignore = \"QA-1\")]",
+      "#[test] fn t() { #! [cfg_attr(test, ignore = \"QA-1\")] check(); }",
+      "# [ignore = r#\"QA-1\"#]",
+      "# [cfg_attr /**/ (test, /**/ ignore = \"QA-1\")]",
       "#[ignore = r\"QA-1\"]",
       "#[cfg_attr(test, ignore = \"QA-123\")]",
       "assert_ne!(a, b);",
