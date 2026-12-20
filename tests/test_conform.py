@@ -122,7 +122,7 @@ def test_dispatch(repo: Path):
 def test_validation(repo: Path):
     import sys
 
-    for v in (" 1 ", "1_000", "\u0661"):
+    for v in ("01", "-01", " 1 ", "1_000", "\u0661"):
         with pytest.raises(ValueError):
             c.scalar({"x": v}, {"field": "x", "type": "int"})
     with pytest.raises(ConfigError):
@@ -183,3 +183,51 @@ def test_pin(repo: Path):
     assert c.check(repo, rule)["ok"]
     projection.write_text(projection.read_text() + "\n")
     assert "lock mismatch" in c.check(repo, rule)["error"]
+
+
+@pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "val helper = val y = 1\n not(x == y)",
+        "val helper = val y = 1\n (x > y)",
+        "val helper = val y = 1;\n -y < x",
+        "action tick = nondet k = oneOf(Set(1))\n (x' = x + k)",
+    ],
+)
+def test_local_boundary(repo: Path, binding: str):
+    from shadow_stack.packs import quint as q
+
+    path = repo / "Counter.qnt"
+    src = path.read_text()
+    if binding.startswith("action"):
+        src = src.replace("action tick = x' = x + 1", binding + "\n val invViolated = false")
+        name = "invViolated"
+    else:
+        src = src.replace("val inv =", binding + "\n val invStrict = x < 1\n val inv =")
+        name = "invStrict"
+    path.write_text(src)
+    assert name in q.declarations(src, path)["val"]
+    with pytest.raises(ValueError, match="quint run failed"):
+        q.audit(path, q.defaults() | dict(seeds=[1], max_steps=2, max_samples=3))
+    (repo / "x.jsonl").write_text('{"op":"init","value":0}\n{"op":"tick","value":1}\n')
+    assert c.check(repo, RULE)["error"] == f"invariant {name} failed"
+
+
+@pytest.mark.parametrize(
+    "pins",
+    [
+        "[]",
+        "{}",
+        '{"lock_sha256":"a","projections":{},"bad":1}',
+        '{"lock_sha256":"z","projections":{}}',
+        '{"lock_sha256":"a","projections":[]}',
+    ],
+)
+def test_pin_schema(repo: Path, pins: str):
+    (repo / "lock").write_text("{}")
+    (repo / "lock.projections.json").write_text(pins)
+    assert (
+        c.check(repo, dict(**RULE, command=["unused"]), "lock")["error"]
+        == "invalid projection lock schema"
+    )

@@ -170,3 +170,107 @@ def test_paths(tmp_path: Path):
         (tmp_path / name).symlink_to(target)
         with pytest.raises(ConfigError):
             q.safe(tmp_path, name)
+
+
+LIVE = pytest.mark.skipif(not shutil.which("quint"), reason="needs Quint")
+BOUNDS = q.defaults() | dict(seeds=[1], max_steps=2, max_samples=100, witness_per_action=False)
+
+
+@LIVE
+@pytest.mark.parametrize(
+    "expr", ["(false).fail()", "(1 == 2).fail()", "init.then(all { x - x == 1, x' = x }).fail()"]
+)
+def test_fail_receiver(tmp_path: Path, expr: str):
+    path = tmp_path / "Counter.qnt"
+    path.write_text(FIX.read_text().replace("init.expect(x != 1)", expr))
+    q.execute(["quint", "test", str(path), "--backend=typescript"])
+    assert "invalid fail" in str(q.audit(path, BOUNDS))
+
+
+@LIVE
+def test_expect_semantics(tmp_path: Path):
+    path = tmp_path / "Counter.qnt"
+    exprs = [
+        "if (x > 0) true else true",
+        "x - x == 0",
+        "x + 0 == x",
+        "x * 0 == 0",
+        "Set(x).contains(x)",
+        "x == 1 or x < 1 or x > 1",
+        "true.or(x == 1)",
+        "(false).implies(x == 1)",
+        "(x == 1).implies(x == 1)",
+        "(x == 1).iff(x == 1)",
+    ]
+    runs = [f"run bad{i}RejectTest = init.expect({e})" for i, e in enumerate(exprs)]
+    src = FIX.read_text().rsplit("}", 1)[0]
+    path.write_text(src + "\n".join(runs) + "\n}")
+    q.execute(["quint", "test", str(path), "--backend=typescript"])
+    assert len(q.witnesses(q.declarations(path.read_text(), path))) == len(exprs)
+    path.write_text(src + "\n".join(runs[1:6]) + "\n}")
+    errors = q.audit(path, BOUNDS | {"conjunct_mutation": False})
+    assert len(errors) == 5 and all("trivial expect" in e for e in errors)
+
+
+@LIVE
+@pytest.mark.parametrize(
+    ("decl", "expr", "independent"),
+    [
+        ("var x: int", "not(x < 0 or not(x >= 0))", True),
+        ("var x: int", "not(x == 1 and x != 1)", False),
+        ("var x: int", "(x >= 0).and(x <= 5)", True),
+        ("var s: Set[int]", "s.size() <= 3", True),
+        ("var l: List[int]", "l.length() <= 3", True),
+        ("var m: int -> int", "m.keys().size() <= 2", True),
+        ("var m: int -> str -> int", "m.keys().size() <= 2", True),
+        ("var m: str -> int", 'm.get("a") >= 0', True),
+        ("var l: List[int]", "l[0] >= 0", True),
+        ("var x: int", "x > 3 and x > 5", False),
+        ("var x: int pure val K = 3", "K == 3", False),
+        ("var x: int", "x * 0 == 0", False),
+        ("var x: int", "100 / x == 100 / x", False),
+        ("var s: Set[int]", "s.size() >= 1 and s.size() >= 2", False),
+    ],
+)
+def test_probe_bounds(tmp_path: Path, decl: str, expr: str, independent: bool):
+    path = tmp_path / "M.qnt"
+    src = f"module M {{ {decl} val inv = {expr} }}"
+    path.write_text(src)
+    ds = q.declarations(src, path)
+    parts = q.conjuncts(ds["val"]["inv"])
+    assert q.independent(path, src, q.sampler(src, ds), parts, 0, BOUNDS) == independent
+    if independent:
+        assert not q.trivial(parts[0])
+
+
+@LIVE
+def test_import_and_debug(tmp_path: Path):
+    path = tmp_path / "M.qnt"
+    (tmp_path / "Lib.qnt").write_text("module Lib { pure val K = 3 }\n")
+    src = 'module M { import Lib.* from "./Lib" var x: int val inv = x < K }'
+    path.write_text(src)
+    ds = q.declarations(src, path)
+    assert q.independent(path, src, q.sampler(src, ds), [ds["val"]["inv"]], 0, BOUNDS)
+    src = """module M { var v: int pure val M = Map("other" -> 1)
+    val boom = q::debug("[violation]", v) == M.get("Invariant violated")
+    val inv = boom }"""
+    path.write_text(src)
+    ds = q.declarations(src, path)
+    with pytest.raises(ValueError, match="QNT507"):
+        q.independent(path, src, q.sampler(src, ds), [["boom"]], 0, BOUNDS)
+
+
+@LIVE
+def test_pure_and_action_fail(tmp_path: Path):
+    path = tmp_path / "Counter.qnt"
+    src = (
+        FIX.read_text()
+        .replace(
+            "val inv =",
+            "pure val invAlways = true\n action blocked(n:int): bool = all { x > n, x' = n }\n val inv =",
+        )
+        .replace("init.expect(x != 1)", "init.then(blocked(1)).fail()")
+    )
+    path.write_text(src)
+    errors = q.audit(path, BOUNDS)
+    assert "dead-conjunct invAlways[0]: true" in errors

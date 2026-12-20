@@ -22,6 +22,7 @@ from shadow_stack.packs.quint import (
     module_end,
     safe,
     split,
+    temporary_model,
     unwrap,
 )
 
@@ -57,7 +58,7 @@ def scalar(event: Table, mapping: Any) -> str | int | bool:
     value = event[field]
     kind = None if isinstance(mapping, str) else mapping.get("type")
     if kind == "int" and isinstance(value, str):
-        if not re.fullmatch(r"-?[0-9]+", value):
+        if not re.fullmatch(r"0|-?[1-9][0-9]*", value):
             raise ValueError("invalid integer")
         value = int(value)
     if type(value) not in (str, int, bool) or (kind and type(value).__name__ != kind):
@@ -65,9 +66,10 @@ def scalar(event: Table, mapping: Any) -> str | int | bool:
     return value
 
 
-def replay(spec: Path, source: str, states: list[Table]) -> None:
+def replay(
+    spec: Path, source: str, states: list[Table], ds: dict[str, dict[str, list[str]]]
+) -> None:
     """Rehydrate the prior ITF state; test the named edge, dispatcher and each invariant."""
-    ds = declarations(source)
     action = states[-1]["mbt::actionTaken"]
     if (len(states) == 1) != (action == "init"):
         raise ValueError("invalid transition " + action)
@@ -85,7 +87,7 @@ def replay(spec: Path, source: str, states: list[Table]) -> None:
                 literal = f'"{v}"'
             elif isinstance(v, dict):
                 literal = cast(Table, v)["#bigint"]
-                if not re.fullmatch(r"-?[0-9]+", literal):
+                if not re.fullmatch(r"0|-?[1-9][0-9]*", literal):
                     raise ValueError("invalid bigint")
             elif isinstance(v, bool):
                 literal = json.dumps(v)
@@ -112,8 +114,9 @@ def replay(spec: Path, source: str, states: list[Table]) -> None:
     runs = {f"ssReplay{i}Test": label for i, label in enumerate(tests)}
     body = "\n".join(f"run {name} = {tests[label]}" for name, label in runs.items())
     with tempfile.TemporaryDirectory() as tmp:
-        model = Path(tmp) / spec.name
-        model.write_text(source[: module_end(source)] + "\n" + body + "\n}\n")
+        model = temporary_model(
+            spec, Path(tmp), source[: module_end(source)] + "\n" + body + "\n}\n"
+        )
         proc = subprocess.run(
             [
                 "quint",
@@ -153,18 +156,32 @@ def check(
         rules([r], root)
         spec = safe(root, r["spec"])
         source = spec.read_text()
-        ds = declarations(source)
+        ds = declarations(source, spec if "command" not in r else None)
         data = safe(root, r["projection"]).read_bytes()
         result["projection_sha256"] = hashlib.sha256(data).hexdigest()
         lock = safe(root, lock_name)
         if require_lock or lock.exists() or lock_name != "verify/contracts.lock":
-            pins = json.loads(
+            raw = json.loads(
                 safe(root, lock_name + ".projections.json").read_bytes(),
                 object_pairs_hook=unique_fields,
             )
+            pins = cast(Table, raw)
+            if not (
+                isinstance(raw, dict)
+                and set(pins) == {"lock_sha256", "projections"}
+                and isinstance(pins["lock_sha256"], str)
+                and re.fullmatch("[0-9a-f]{64}", pins["lock_sha256"])
+                and isinstance(pins["projections"], dict)
+                and all(
+                    k and isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
+                    for k, v in cast(Table, pins["projections"]).items()
+                )
+            ):
+                raise ConfigError("invalid projection lock schema")
             if (
                 pins["lock_sha256"] != hashlib.sha256(lock.read_bytes()).hexdigest()
-                or pins["projections"][r["projection"]] != result["projection_sha256"]
+                or cast(Table, pins["projections"]).get(r["projection"])
+                != result["projection_sha256"]
             ):
                 raise ValueError("projection lock mismatch")
             result["projection_locked"] = True
@@ -237,7 +254,7 @@ def check(
                         )
                         execute([*r["command"], str(spec), str(trace)])
                 else:
-                    replay(spec, source, states)
+                    replay(spec, source, states, ds)
                 result["records"] += 1
             if not states and r.get("require_nonempty", True):
                 raise ValueError("empty log")

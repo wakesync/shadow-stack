@@ -245,7 +245,7 @@ def split(tokens: list[str], separator: str) -> list[list[str]]:
     depth = 0
     for i, t in enumerate(tokens):
         prefix = t in ("and", "or") and tokens[i + 1 : i + 2] == ["{"]
-        if depth == 0 and t == separator and not prefix:
+        if depth == 0 and t == separator and not prefix and not (i and tokens[i - 1] == "."):
             parts.append([])
             continue
         depth += int(t in ("(", "[", "{")) - int(t in (")", "]", "}"))
@@ -253,56 +253,56 @@ def split(tokens: list[str], separator: str) -> list[list[str]]:
     return parts
 
 
-def declarations(source: str) -> Decls:
-    tokens = [t.text for t in _lex_quint(source)]
+def definition_offsets(path: Path, module: str, source: str) -> dict[int, tuple[str, str]]:
+    """Quint maps definition IDs to their name tokens, excluding local bindings."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = temporary_model(path, Path(tmp), source + "\n")
+        out, locations = Path(tmp) / "ir", Path(tmp) / "locations"
+        execute(["quint", "parse", str(path), "--out", str(out), "--source-map", str(locations)])
+        modules = [m for m in json.loads(out.read_text())["modules"] if m["name"] == module]
+        if len(modules) != 1:
+            raise ValueError("ambiguous Quint module")
+        spans = json.loads(locations.read_text())["map"]
+        return {
+            spans[str(d["id"])][1]["index"]: (d["qualifier"], d["name"])
+            for d in modules[0]["declarations"]
+            if d["kind"] == "def"
+        }
+
+
+def declarations(source: str, path: Path | None = None) -> Decls:
+    lexed = _lex_quint(source)
+    tokens = [t.text for t in lexed]
     if tokens.count("module") != 1:
         raise ValueError("expected one Quint module")
+    # Pathless callers inspect fragments that need not resolve or typecheck.
+    offsets = definition_offsets(path, tokens[1], source) if path else {}
     result: Decls = {k: {} for k in _QUINT_DECL_START}
+    result["parameterized"] = {}
     depth = 0
     starts: list[int] = []
-    local_chain = False
     for i, t in enumerate(tokens):
-        if depth == 1 and t in _QUINT_DECL_START:
-            if t == "nondet" or (
-                t in ("val", "def", "pure")
-                and (tokens[i - 1] in ("=", "=>", "else") or local_chain)
-            ):
-                local_chain = True
-                continue
+        if depth == 1 and t in _QUINT_DECL_START and t != "nondet" and tokens[i - 1] != "pure":
+            if t in ("val", "pure", "def", "action", "run", "temporal"):
+                n = i + 1 + int(t == "pure")
+                if path:
+                    if offsets.get(lexed[n].offset) != ("".join(tokens[i:n]), tokens[n]):
+                        continue
+                    del offsets[lexed[n].offset]
+                elif tokens[i - 1] in ("=", "=>", "else"):
+                    continue
             starts.append(i)
-            local_chain = False
-        # Adjacent operands (or a semicolon and an operand) start the
-        # continuation after a local RHS. Ignore nested argument lists.
-        if depth == 1 and local_chain:
-            prev = tokens[i - 1]
-            operators = {
-                "and",
-                "or",
-                "implies",
-                "iff",
-                "else",
-                "if",
-                "not",
-                "val",
-                "def",
-                "pure",
-                "nondet",
-            }
-            if (
-                prev not in operators
-                and t not in operators
-                and (prev[-1].isalnum() or prev[-1] in ')]};"_')
-                and (t[0].isalnum() or t[0] in '_"')
-            ):
-                local_chain = False
         depth += int(t in ("(", "[", "{")) - int(t in (")", "]", "}"))
+    if offsets:
+        raise ValueError("unmatched Quint declarations")
     if not starts or depth:
         raise ValueError("invalid Quint module")
     for i, j in zip(starts, [*starts[1:], len(tokens) - 1], strict=True):
+        if tokens[i] == "pure":
+            i += 1
         body = tokens[i + 2 : j]
         if tokens[i] == "action" and body[:1] == ["("] and body[1:2] != [")"]:
-            continue
-        if tokens[i] == "pure":
+            result["parameterized"][tokens[i + 1]] = body
             continue
         if body[-1:] == [";"]:
             body.pop()
@@ -399,6 +399,8 @@ def polarity(ts: list[str]) -> tuple[list[str], bool]:
     while ts[:2] == ["not", "("] and unwrap(ts[1:]) != ts[1:]:
         positive = not positive
         ts = unwrap(ts[1:])
+    if any(len(split(ts, op)) > 1 for op in ("and", "or", "implies", "iff", "if", "else")):
+        return ts, positive
     for op in ("!=", "<", ">"):
         sides = split(ts, op)
         if len(sides) == 2:
@@ -417,6 +419,17 @@ def constant(ts: list[str]) -> bool | None:
             cond = constant(parts[0])
             if len(branches) == 2 and cond is not None:
                 return constant(branches[int(not cond)])
+            if len(branches) == 2 and constant(branches[0]) == constant(branches[1]):
+                return constant(branches[0])
+    calls = split(ts, ".")
+    last = calls[-1]
+    if (
+        len(calls) > 1
+        and last
+        and last[0] in ("or", "and", "iff", "implies")
+        and unwrap(last[1:]) != last[1:]
+    ):
+        return constant(["(", *ts[: -len(last) - 1], ")", *last])
     for op in ("iff", "implies", "or", "and"):
         names = {"or": ("or", "any"), "and": ("and", "all")}.get(op, ())
         parts = split(ts[2:-1], ",") if block(ts, names) else split(ts, op)
@@ -431,6 +444,20 @@ def constant(ts: list[str]) -> bool | None:
                 return True
             return None
         target = op == "or"
+        if target:
+            comparisons = {
+                (tuple(a), op, tuple(b))
+                for p in parts
+                for op in ("<", "==", ">")
+                if len(pair := split(p, op)) == 2
+                for a, b in [pair]
+            }
+            if any(
+                (a, "<", b) in comparisons and (a, ">", b) in comparisons
+                for a, op, b in comparisons
+                if op == "=="
+            ):
+                return True
         normalized = [polarity(p) for p in parts]
         if target in values or any((p, not sign) in normalized for p, sign in normalized):
             return target
@@ -439,11 +466,28 @@ def constant(ts: list[str]) -> bool | None:
     if atom != ts:
         val = constant(atom)
         return None if val is None else val == sign
+    eq = split(ts, "==")
+    if len(eq) == 2:
+        for left, right in (eq, eq[::-1]):
+            left, right = unwrap(left), unwrap(right)
+            if len(left) == 3 and re.fullmatch(r"[a-zA-Z_]\w*", left[0]):
+                x, op, y = left
+                if right == ["0"] and ((op == "-" and x == y) or (op == "*" and y == "0")):
+                    return True
+                if op == "+" and y == "0" and right == [x]:
+                    return True
     for op in FLIP:
         sides = split(ts, op)
         if len(sides) == 2 and unwrap(sides[0]) == unwrap(sides[1]):
             return op in ("==", ">=", "<=")
     sides = split(ts, ".")
+    if (
+        len(sides) == 2
+        and sides[0][:2] == ["Set", "("]
+        and sides[0][-1:] == [")"]
+        and sides[1] == ["contains", "(", *sides[0][2:-1], ")"]
+    ):
+        return True
     if len(sides) == 2 and sides[1] == ["in", "(", "Set", "(", *sides[0], ")", ")"]:
         return True
     return None
@@ -455,7 +499,22 @@ def trivial(ts: list[str]) -> bool:
     )
 
 
-def witnesses(ds: Decls) -> list[str]:
+def action_receiver(ts: list[str], ds: Decls) -> bool:
+    chain = split(ts, ".")
+    step = chain[-1]
+    if len(chain) > 1:
+        if step[:2] != ["then", "("] or unwrap(step[1:]) == step[1:]:
+            return False
+        step = unwrap(step[1:])
+    step = unwrap(step)
+    return bool(
+        step
+        and step[0] in (ds["action"] | ds["parameterized"])
+        and (len(step) == 1 or unwrap(step[1:]) != step[1:])
+    )
+
+
+def witnesses(ds: Decls, predicates: list[tuple[str, list[str]]] | None = None) -> list[str]:
     errors: list[str] = []
     for suffix in ("ReachableTest", "RejectTest"):
         if not any(n.endswith(suffix) for n in ds["run"]):
@@ -465,9 +524,14 @@ def witnesses(ds: Decls) -> list[str]:
         for i in range(len(body) - 2):
             if name.endswith("RejectTest") and body[i : i + 4] == [".", "fail", "(", ")"]:
                 found = True
+                if not action_receiver(body[:i], ds):
+                    errors.append("invalid fail: " + name)
             if body[i : i + 3] == [".", "expect", "("]:
                 found = True
-                if trivial(split(body[i + 3 :], ")")[0]):
+                pred = split(body[i + 3 :], ")")[0]
+                if predicates is not None:
+                    predicates.append((name, pred))
+                if trivial(pred):
                     errors.append("trivial expect: " + name)
         if not found and name.endswith(("ReachableTest", "RejectTest")):
             errors.append("missing expect: " + name)
@@ -509,7 +573,16 @@ def conjuncts(body: list[str]) -> list[list[str]]:
         return [body]
     if block(body, ("and", "all")):
         return [p for p in split(body[2:-1], ",") if p]
-    return split(body, "and")
+    parts = split(body, "and")
+    if len(parts) == 1:
+        method = split(body, ".")[-1]
+        if (
+            method[:2] == ["and", "("]
+            and unwrap(method[1:]) != method[1:]
+            and len(method) < len(body)
+        ):
+            return [*conjuncts(body[: -len(method) - 1]), unwrap(method[1:])]
+    return parts
 
 
 def sampler(source: str, ds: Decls) -> str:
@@ -526,9 +599,13 @@ def sampler(source: str, ds: Decls) -> str:
         "bool": "false, true",
         "str": ", ".join(sorted(strings)),
     }
+    if ds["const"]:
+        raise ValueError("unsupported probe: unbound const")
     bindings: list[str] = []
 
     def pick(options: str) -> str:
+        if len(bindings) >= 256:
+            raise ValueError("unsupported probe: more than 256 sampled bindings")
         key = f"ssChoice{len(bindings)}"
         bindings.append(f"nondet {key} = oneOf(Set({options}))")
         return key
@@ -541,11 +618,24 @@ def sampler(source: str, ds: Decls) -> str:
             if name in ds["type"] and name not in seen:
                 return sample(ds["type"][name], (*seen, name))
         arrow = split(ts, "->")
-        if len(arrow) == 2:
-            return pick(f"Map(), Map({sample(arrow[0], seen)} -> {sample(arrow[1], seen)})")
+        if len(arrow) >= 2:
+            value = ts[len(arrow[0]) + 1 :]
+            items = [f"{sample(arrow[0], seen)} -> {sample(value, seen)}" for _ in range(4)]
+            options = ["Map(" + ", ".join(items[:n]) + ")" for n in range(5)]
+            if arrow[0] == ["str"] and 2 < len(strings) <= 18:
+                options.append(
+                    "Map("
+                    + ", ".join(
+                        f"{k} -> {sample(value, seen)}"
+                        for k in sorted(strings)
+                        if k not in ('""', '"__ss_other__"')
+                    )
+                    + ")"
+                )
+            return pick(", ".join(options))
         if ts[:2] in (["Set", "["], ["List", "["]) and ts[-1] == "]":
-            item = sample(ts[2:-1], seen)
-            return pick(f"{ts[0]}(), {ts[0]}({item}), {ts[0]}({item}, {sample(ts[2:-1], seen)})")
+            items = [sample(ts[2:-1], seen) for _ in range(6)]
+            return pick(", ".join(ts[0] + "(" + ", ".join(items[:n]) + ")" for n in range(7)))
         if ts and ts[0] in ("{", "("):
             fields: list[str] = []
             for f in split(ts[1:-1], ","):
@@ -572,17 +662,74 @@ def sampler(source: str, ds: Decls) -> str:
     )
 
 
+def temporary_model(path: Path, tmp: Path, source: str) -> Path:
+    """Mirror only referenced Quint files; preserve relative import resolution."""
+    path = path.resolve()
+    root = next(
+        (d for d in path.parents if (d / ".git").exists() or (d / "shadow-stack.toml").exists()),
+        path.parent,
+    )
+
+    def mirror(file: Path, text: str) -> Path:
+        target = tmp / file.relative_to(root)
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+            tokens = _lex_quint(text)
+            for i, t in enumerate(tokens):
+                if t.text == "from" and tokens[i + 1].kind == "literal":
+                    dep = file.parent / (json.loads(tokens[i + 1].text) + ".qnt")
+                    if not dep.resolve().is_relative_to(root) or (
+                        dep.absolute() != dep.resolve()
+                        and any(d.is_symlink() for d in (dep, *dep.parents))
+                    ):
+                        raise ValueError("unsafe Quint import")
+                    mirror(dep.resolve(), dep.read_text())
+        return target
+
+    return mirror(path, source)
+
+
 def independent(
     path: Path, source: str, probe: str, parts: list[list[str]], index: int, cfg: Table
 ) -> bool:
     others = (
         " and ".join("(" + " ".join(p) + ")" for i, p in enumerate(parts) if i != index) or "true"
     )
-    predicate = f"val ssConjunctImplies = ({others}) implies ({' '.join(parts[index])})"
+    # Only evaluate direct literal lookups on states where they are defined.
+    # Indirect or computed partial operations still fail closed at runtime.
+    guards: set[str] = set()
+    for part in parts:
+        for i, t in enumerate(part):
+            if (
+                i
+                and part[i - 1] == "/"
+                and re.fullmatch(r"[A-Za-z_]\w*", t)
+                and (i + 1 == len(part) or part[i + 1] in FLIP)
+            ):
+                guards.add(f"{t} != 0")
+            if not re.fullmatch(r"[A-Za-z_]\w*", t) or (i and part[i - 1] == "."):
+                continue
+            if (
+                part[i + 1 : i + 4] == [".", "get", "("]
+                and part[i + 5 : i + 6] == [")"]
+                and (part[i + 4].startswith('"') or part[i + 4].isdigit())
+            ):
+                guards.add(f"{t}.keys().contains({part[i + 4]})")
+            if (
+                part[i + 1 : i + 2] == ["["]
+                and part[i + 3 : i + 4] == ["]"]
+                and part[i + 2].isdigit()
+            ):
+                guards.add(f"{t}.length() > {part[i + 2]}")
+    condition = " and ".join([*sorted(guards), f"({others})"])
+    predicate = f"val ssConjunctImplies = if ({condition}) ({' '.join(parts[index])}) else true"
     with tempfile.TemporaryDirectory() as tmp:
-        model = Path(tmp) / path.name
-        model.write_text(source[: module_end(source)] + "\n" + probe + "\n" + predicate + "\n}")
+        model = temporary_model(
+            path, Path(tmp), source[: module_end(source)] + "\n" + probe + "\n" + predicate + "\n}"
+        )
         for seed in cfg["seeds"]:
+            trace = Path(tmp) / f"{seed}.json"
             run = subprocess.run(
                 [
                     "quint",
@@ -592,6 +739,7 @@ def independent(
                     "--init=ssConjunctProbeInit",
                     "--step=ssConjunctProbeInit",
                     "--max-steps=0",
+                    f"--out-itf={trace}",
                     "--invariant=ssConjunctImplies",
                     f"--seed={seed}",
                     f"--max-samples={cfg['max_samples']}",
@@ -600,12 +748,26 @@ def independent(
                 text=True,
                 timeout=180,
             )
+            if re.search(r"QNT507|QNT510", run.stdout + run.stderr):
+                raise ValueError("undefined partial operation in probe: " + run.stderr[:500])
+            if re.search(r"Runtime error|QNT\d+", run.stdout + run.stderr):
+                raise ValueError("probe execution failed: " + run.stderr[:500])
             if (
                 run.returncode == 1
-                and "[violation]" in run.stdout
-                and "Invariant violated" in run.stderr
+                and re.search(r"^\[violation\] Found an issue\b", run.stdout, re.M)
+                and trace.is_file()
             ):
-                return True
+                raw = json.loads(trace.read_text())
+                data = cast(Table, raw)
+                if (
+                    isinstance(raw, dict)
+                    and isinstance(data.get("#meta"), dict)
+                    and cast(Table, data["#meta"]).get("status") == "violation"
+                    and isinstance(data.get("states"), list)
+                    and data["states"]
+                    and isinstance(data["states"][0], dict)
+                ):
+                    return True
             if run.returncode:
                 raise ValueError("probe execution failed: " + run.stderr[:500])
     return False
@@ -613,8 +775,9 @@ def independent(
 
 def audit(path: Path, cfg: Table) -> list[str]:
     source = path.read_text()
-    ds = declarations(source)
-    errors = witnesses(ds)
+    ds = declarations(source, path)
+    predicates: list[tuple[str, list[str]]] = []
+    errors = witnesses(ds, predicates)
     invs = {n: b for n, b in ds["val"].items() if invariant(n)}
     if not invs:
         return [*errors, "missing invariant"]
@@ -661,8 +824,13 @@ def audit(path: Path, cfg: Table) -> list[str]:
                     if len(alias) == 1:
                         unseen.discard(alias[0])
     errors.extend("never-fired: " + name for name in sorted(unseen))
+    probe = sampler(source, ds)
+    for name, pred in predicates:
+        if not independent(
+            path, source, probe, [pred], 0, cfg | {"max_samples": max(200, cfg["max_samples"])}
+        ):
+            errors.append("trivial expect: " + name)
     if cfg["conjunct_mutation"]:
-        probe = sampler(source, ds)
         for name, body in invs.items():
             parts = conjuncts(body)
             for index, part in enumerate(parts):
