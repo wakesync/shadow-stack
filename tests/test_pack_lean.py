@@ -57,6 +57,9 @@ def test_token_policy(project: tuple[Path, list[list[str]]]):
         "postfix",
         "mixfix",
         "declare_syntax_cat",
+        "declare_simp_like_tactic",
+        "register_try?_tactic",
+        "set_library_suggestions",
         "binder_predicate",
         "bv_decide?",
     ]:
@@ -532,6 +535,28 @@ def test_round6(project: tuple[Path, list[list[str]]], monkeypatch: pytest.Monke
         "set_option debug.skipKernelTC true",
         "set_option maxHeartbeats 400000 in " + marker.strip(),
     ]
+    for ns in ["open BitVec", "namespace BitVec", "namespace BitVec.Sub"]:
+        cases.append(
+            ns
+            + """
+def z := 5#'"' "
+#eval IO.FS.writeFile (toString 7) (toString 7)
+-- "
+"""
+            + ("end " + ns.split()[1] if ns.startswith("namespace") else "")
+        )
+    cases.extend(
+        [
+            "open Int",
+            "open scoped BitVec",
+            "open BitVec (ofNat)",
+            "open BitVec in",
+            "import Std.Do\nnamespace BitVec.Sub\nend BitVec.Sub",
+            "declare_simp_like_tactic",
+            "register_try?_tactic",
+            "set_library_suggestions",
+        ]
+    )
     for fn in ["panic!", "getX!", "m!", "X.s!", "f!"]:
         prefix = {
             "panic!": "",
@@ -570,8 +595,10 @@ def test_round6(project: tuple[Path, list[list[str]]], monkeypatch: pytest.Monke
             with pytest.raises(ValueError, match="syntax-audit:exit"):
                 lean.syntax_audit(root, {**lean.defaults(), "pin": pin}, root)
             assert not (root / "marker").exists()
+            assert not (root / "7").exists()
     assert not builds, builds
     for text in [
+        "import Std.Do\nnamespace MyNs\ndef x := 1\nend MyNs\nopen MyNs" + claim,
         "set_option maxHeartbeats 400000" + claim,
         "set_option autoImplicit false in" + claim,
         "set_option warningAsError true" + claim,

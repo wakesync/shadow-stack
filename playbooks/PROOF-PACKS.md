@@ -34,9 +34,10 @@ files and both pin hashes. Symlinks fail the project walk; `.lake`, `.git` and
 Use a dependency-free manifest and declarative library-only Lake project.
 Executable `lakefile.lean`, custom build paths, target source overrides,
 precompilation, `Lean` imports, syntax quotations and metaprogramming commands
-are rejected. The pre-build syntax audit parses against `Init` only, without
-elaborating project files. Plain imports such as `Std.Data.HashMap` work, but
-syntax requiring `Std` extensions fails closed. Files may not introduce tokens
+are rejected. The pre-build syntax audit loads only `Init` and validated sysroot
+`Init`/`Std` dependencies, without elaborating project files. It rejects `open`,
+`namespace` and `export` targeting built-ins with scoped parser syntax (such as
+`BitVec` and `Int`) to keep tokenization synchronized with Lake. Files may not introduce tokens
 via `notation`, `infix` variants, `prefix`, `postfix`, `mixfix`,
 `declare_syntax_cat` or `binder_predicate`.
 

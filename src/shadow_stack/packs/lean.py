@@ -169,6 +169,9 @@ BANNED = {
     "postfix",
     "mixfix",
     "declare_syntax_cat",
+    "declare_simp_like_tactic",
+    "register_try?_tactic",
+    "set_library_suggestions",
     "binder_predicate",
     "bv_decide?",
     "syntax",
@@ -410,6 +413,7 @@ def graph(root: Path, c: Table, r: Table) -> dict[str, list[str]]:
                 or (attr_depth and t.strip("«»") in ATTRIBUTE_HOOKS)
                 or t.strip("«»") in BANNED
                 or (t == "bv_decide" and tokens[i + 1 : i + 2] == ["?"])
+                or tokens[i : i + 3] == ["register_try", "?", "_tactic"]
                 or (t == "set_option" and dotted(tokens, i + 1) not in SAFE_OPTIONS)
             ):
                 r["findings"].append(f"{rel}:{t}")
@@ -522,7 +526,7 @@ def audit(root: Path, c: Table, r: Table, modules: dict[str, list[str]], claim: 
             r["findings"].append(f"{name}:unlisted-axiom:{ax}")
 
 
-# testParseFile runs parseHeader and parseCommand without elaboration. Reject
+# testParseModule runs parseHeader and parseCommand without elaboration. Reject
 # early terminal commands too: only eoi certifies the entire file was read.
 SYNTAX_AUDIT = r"""
 import Lean.Parser
@@ -533,7 +537,18 @@ def banned : List String := $BANNED
 def hooks : List String := $HOOKS
 def safeOptions : List String := $SAFE_OPTIONS
 
-partial def inspectTree (mods : List String) (s : Syntax) (attr := false) : IO Unit := do
+-- Include relative names conservatively, without elaborating namespace commands.
+partial def checkScope (scopes : List Name) (s : Syntax) : IO Unit := do
+  if s.isIdent then
+    let mut n := s.getId.replacePrefix `_root_ .anonymous
+    while !n.isAnonymous do
+      if scopes.any (n.isSuffixOf ·) then
+        throw (IO.userError s!"scoped parser namespace: {n}")
+      n := n.getPrefix
+  for child in s.getArgs do checkScope scopes child
+
+partial def inspectTree (mods : List String) (scopes : List Name) (s : Syntax)
+    (attr := false) : IO Unit := do
   let checkWord := fun (word : String) => do
     if banned.contains word || (attr && hooks.contains word) then
       throw (IO.userError s!"forbidden syntax: {word}")
@@ -543,6 +558,8 @@ partial def inspectTree (mods : List String) (s : Syntax) (attr := false) : IO U
   | .ident _ _ name _ =>
     for part in name.components do checkWord part.toString
   | .node _ kind children =>
+    if children.any (fun c => c.isAtom && ["open", "namespace", "export"].contains c.getAtomVal) then
+      checkScope scopes s
     if kind == ``Command.exit || kind == ``Command.import then
       throw (IO.userError "early terminal command")
     if kind == ``Module.import then
@@ -554,22 +571,57 @@ partial def inspectTree (mods : List String) (s : Syntax) (attr := false) : IO U
       unless s[1].isIdent && safeOptions.contains s[1].getId.toString do
         throw (IO.userError "forbidden option")
     for child in (if isOption then children.drop 1 else children) do
-      inspectTree mods child (attr || kind == ``Term.attrInstance)
+      inspectTree mods scopes child (attr || kind == ``Term.attrInstance)
 
 unsafe def main (args : List String) : IO Unit := do
   searchPathRef.set (← getBuiltinSearchPath (← findSysroot))
   enableInitializersExecution
-  let env ← importModules #[{module := `Init}] {} (loadExts := true)
+  let base ← importModules #[{module := `Init}] {} (loadExts := true)
   let mods := args.takeWhile (· != "--syntax")
-  for path in args.drop (mods.length + 1) do
-    inspectTree mods (← testParseFile env path)
+  let mut files := #[]
+  let mut deps : Std.HashMap String (List Name) := {}
+  for path in args.drop (mods.length + 1), mod in mods do
+    let text ← IO.FS.readFile path
+    let (header, _, msgs) ← parseHeader (mkInputContext text path)
+    if msgs.hasErrors then throw (IO.userError "invalid header")
+    inspectTree mods [] header.raw
+    let imports := header.raw[2].getArgs.toList.map (fun i => i[4].getId)
+    deps := deps.insert mod imports
+    files := files.push (path, text, imports)
+  let mut cache : Std.HashMap (List Name) Environment := {}
+  cache := cache.insert [] base
+  for (path, text, imports) in files do
+    -- Follow project edges as data only; never load a project olean.
+    let mut todo := imports
+    let mut seen : List Name := []
+    let mut trusted := []
+    while !todo.isEmpty do
+      let n := todo.head!
+      todo := todo.tail!
+      if seen.contains n then continue
+      seen := n :: seen
+      if [`Init, `Std].contains n.getRoot then
+        if n != `Init then trusted := n :: trusted
+      else
+        todo := deps.getD n.toString [] ++ todo
+    let key := trusted.mergeSort Name.quickLt
+    let env ← match cache[key]? with
+      | some env => pure env
+      | none => do
+        enableInitializersExecution
+        importModules ((`Init :: key).toArray.map fun n => {module := n}) {} (loadExts := true)
+    cache := cache.insert key env
+    let entries := (parserExtension.ext.getState env).scopedEntries.map
+    let scopes := entries.fold (fun acc n _ => n :: acc) []
+    inspectTree mods scopes (← testParseModule env path text)
 """
 
 
 def syntax_audit(root: Path, c: Table, base: Path) -> None:
     files = sources(root)
     mods = [
-        ".".join(p.relative_to(base).with_suffix("").parts) for p in files if p.is_relative_to(base)
+        ".".join(p.relative_to(base).with_suffix("").parts) if p.is_relative_to(base) else ""
+        for p in files
     ]
     banned = BANNED | {"set_option", "#eval!"} | {"#" + name for name in HASH_COMMANDS}
     script = SYNTAX_AUDIT.replace("$BANNED", json.dumps(sorted(banned))).replace(
