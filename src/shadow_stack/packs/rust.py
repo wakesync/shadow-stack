@@ -75,26 +75,25 @@ def scan(tool: str, source: str) -> None:
     tokens = [
         t.text.removeprefix("r#") if t.kind != "literal" else "LITERAL" for t in _lex_verus(source)
     ]
+    depth = 0
     for i, token in enumerate(tokens):
-        following = tokens[i + 1 : i + 4]
-        if (token == "path" and following[:1] == ["="]) or (
-            token in {"include", "include_str", "include_bytes"} and following[:1] == ["!"]
-        ):
+        # Include macros may be imported by alias or forwarded as macro arguments.
+        if token in {"include", "include_str", "include_bytes"}:
             raise ValueError("unscanned Rust input: " + token)
+        if token == "[" and (
+            depth or tokens[i - 1 : i] == ["#"] or tokens[i - 2 : i] == ["#", "!"]
+        ):
+            depth += 1
+        if not depth:
+            continue
+        if token == "]":
+            depth -= 1
+        following = tokens[i + 1 : i + 2]
+        if token == "$" or (token == "path" and following == ["="]):
+            raise ValueError("unscanned Rust input: " + token)
+        if tool == "clippy" and token in {"allow", "expect"} and following == ["("]:
+            raise ValueError("Rust lint suppression")
     if tool == "clippy":
-        # Inspect both attribute styles, including nested cfg_attr predicates.
-        for i, token in enumerate(tokens):
-            if token != "#":
-                continue
-            opening = i + (2 if tokens[i + 1 : i + 2] == ["!"] else 1)
-            if tokens[opening : opening + 1] == ["["]:
-                depth = 1
-                for j in range(opening + 1, len(tokens)):
-                    depth += int(tokens[j] == "[") - int(tokens[j] == "]")
-                    if not depth:
-                        break
-                    if tokens[j] in {"allow", "expect"} and tokens[j + 1 : j + 2] == ["("]:
-                        raise ValueError("Rust lint suppression")
         return
     forbidden = {"admit", "assume"}
     if tool == "verus":
@@ -348,6 +347,9 @@ def source_path(root: Path, path: Path) -> Path:
 
 def audit_tables(root: Path, base: Path, data: dict[str, Any]) -> None:
     workspace = data.get("workspace", {})
+    for package in (data.get("package", {}), data.get("project", {}), workspace.get("package", {})):
+        if "rust-version" in package:
+            raise ValueError("manifest rust-version override")
     for table in (data, workspace):
         for group in ("rust", "clippy"):
             for lint in table.get("lints", {}).get(group, {}).values():
@@ -393,7 +395,9 @@ def audit(root: Path, tool: str) -> set[Path]:
         base = Path(folder)
         names = set(dirs + files)
         if (
-            names.intersection({"rust-toolchain", "rust-toolchain.toml"})
+            names.intersection(
+                {"rust-toolchain", "rust-toolchain.toml", "clippy.toml", ".clippy.toml"}
+            )
             or (base.name == ".cargo" and names.intersection({"config", "config.toml"}))
             or (".cargo" in names and (base / ".cargo").is_symlink())
         ):

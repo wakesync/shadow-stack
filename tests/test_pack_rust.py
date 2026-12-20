@@ -556,15 +556,59 @@ def test_outer_suppression(crate: Path, source: str):
     [
         '#[path = "../target/evil.rs"] mod evil;',
         '#[path = "inner.txt"] mod inner;',
+        '#[cfg_attr(all(), path = "../target/evil.rs")] mod evil;',
+        'use core::include as inc; inc!("../target/evil.rs");',
+        'use core::include_str as s; pub const S: &str = s!("inner.txt");',
+        'use core::include_bytes as b; pub const B: &[u8] = b!("inner.txt");',
+        'macro_rules! m { ($i:path) => { $i!("inner.txt"); }; } m!(core::include);',
+        'macro_rules! m { ($i:ident) => { $i!("inner.txt"); }; } m!(include);',
+        "macro_rules! m { ($k:ident, $p:expr) => { #[$k = $p] pub mod evil; }; } "
+        'm!(path, "../target/evil.rs");',
+        "macro_rules! m { ($a:ident) => { #[$a(warnings, clippy::all)] fn f() {} }; } m!(allow);",
+        "macro_rules! n { ($a:meta) => { #[$a] fn unused() {} }; } n!(allow(warnings));",
+        "macro_rules! m { ($($t:tt)*) => { #[cfg_attr(all(), $($t)*)] fn f() {} }; } "
+        "m!(allow(warnings));",
+        "macro_rules! m { ($a:meta) => { mod inner { #![$a] fn f() {} } }; } m!(allow(warnings));",
         'include!("../target/evil.rs");',
         'pub const TEXT: &str = include_str!("inner.txt");',
         'pub const DATA: &[u8] = include_bytes!("inner.txt");',
     ],
 )
-def test_clippy_unscanned_input(crate: Path, source: str):
+@pytest.mark.parametrize("tool", ["clippy", "verus", "kani"])
+def test_unscanned_input(crate: Path, source: str, tool: str):
     (crate / "target").mkdir()
     for path in ("target/evil.rs", "src/inner.txt"):
         (crate / path).write_text("#[allow(warnings)] fn unused() {}")
     (crate / "src/lib.rs").write_text(source)
     with pytest.raises(ValueError, match="unscanned Rust input"):
+        rust.check(crate, rust.Policy(), tool)
+
+
+@pytest.mark.parametrize("name", ["clippy.toml", ".clippy.toml", "src/clippy.toml"])
+def test_clippy_config(crate: Path, name: str):
+    (crate / name).write_text('too-many-arguments-threshold = 100\nmsrv = "1.0.0"')
+    with pytest.raises(ValueError, match="local Rust configuration"):
         rust.check(crate, rust.Policy(), "clippy")
+
+
+@pytest.mark.parametrize("table", ["package", "project", "workspace.package"])
+def test_clippy_msrv(crate: Path, table: str):
+    manifest = crate / "Cargo.toml"
+    text = manifest.read_text().replace('edition="2021"', 'edition="2018"')
+    if table == "workspace.package":
+        text += "[workspace.package]\n"
+    else:
+        text = text.replace("[package]", f"[{table}]")
+    manifest.write_text(text + 'rust-version = "1.31"\n')
+    with pytest.raises(ValueError, match="manifest rust-version"):
+        rust.check(crate, rust.Policy(), "clippy")
+
+
+@pytest.mark.skipif(not shutil.which("cargo"), reason="no cargo")
+def test_clippy_path_assignments(crate: Path):
+    (crate / "src/lib.rs").write_text(
+        'pub fn f() -> usize { let path = "abc"; path.len() }\n'
+        "pub fn g(mut path: u32) -> u32 { if path == 0 { path = 2; } path }\n"
+        "pub struct S { path: u32 } pub fn h(s: &mut S) { s.path = 1; }"
+    )
+    assert rust.check(crate, rust.Policy(), "clippy") == [1]
