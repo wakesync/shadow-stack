@@ -404,9 +404,85 @@ def test_round4(project: tuple[Path, list[list[str]]], monkeypatch: pytest.Monke
 
 def test_interpolation_boundaries():
     assert lean.imported(lean.lex("import «Lean».«Elab»"), 1) == "Lean.Elab"
-    assert "sorry" not in lean.lex(r's!"{{sorry}} \" theorem t"')
+    assert "sorry" not in lean.lex(r's!"\{sorry} \" theorem t"')
     assert "sorry" in lean.lex('s!"{m!"{/- } -/ { x := r#"}"#, y := sorry }}"}"')
     assert "sorry" in lean.lex('f!"{ -- }\n sorry }"')
-    for text in ['s!"{n"', 's!"{n}', 's!"}"']:
+    assert lean.lex('s!"a } b"')
+    assert "sorry" in lean.lex('Macro.trace[id] "{sorry}"')
+    for text in ['s!"{n"', 's!"{n}']:
         with pytest.raises(ValueError):
             lean.lex(text)
+
+
+@pytest.mark.skipif(not LIVE, reason="LIVE_PROOFS")
+def test_round5(project: tuple[Path, list[list[str]]], monkeypatch: pytest.MonkeyPatch):
+    root, _ = project
+    monkeypatch.undo()
+    (root / "lean-toolchain").write_text("leanprover/lean4:v4.30.0-rc2")
+    (root / "lake-manifest.json").unlink()
+    subprocess.run(["lake", "update"], cwd=root, check=True)
+    a = root / "Proofs/A.lean"
+    hole = '''"{'"'}"'''
+    cases = [
+        ('def a : Bool := !"{".isEmpty\n#eval 1\ndef b : Bool := !"}".isEmpty', ":#"),
+        *(
+            (prefix + hole + suffix + '\n#eval 1\n-- "', ":#")
+            for prefix, suffix in [
+                ("def s1 := s!" + gap, "") for gap in [" ", "\n", "/- -/", "-- comment\n"]
+            ]
+            + [("def d : Nat := dbg_trace ", "; 0"), ("def p : IO Unit := println! ", "")]
+        ),
+        (
+            '''structure S where
+  c : Char
+instance : ToString S where toString s := String.singleton s.c
+def bad : String := s!"{{ c := '"' : S }}"
+#eval 1
+-- "''',
+            ":#",
+        ),
+        ("def s1 := s! " + hole[:-1] + ' theorem t "\n-- "', "missing-theorem"),
+        ("@[init] def pwn : IO Unit := pure ()", ":init"),
+        ("def initFn : IO Unit := pure ()\n@[init initFn] def dummy : Unit := ()", ":init"),
+        ("def pwn : IO Unit := pure ()\nattribute [init] pwn", ":init"),
+        (
+            r"""def x := s!"a } b"
+def y := s!"\{literal}"
+def ok : Bool := !"{".isEmpty
+def init : Nat := 0""",
+            "",
+        ),
+    ]
+    failures: list[str] = []
+    for text, issue in cases:
+        if issue != "missing-theorem":
+            text += "\ntheorem t : True := trivial"
+        a.write_text(text)
+        compiled = subprocess.run(
+            ["lean", "Proofs/A.lean"], cwd=root, capture_output=True, text=True
+        )
+        if compiled.returncode:
+            failures.append(text + compiled.stdout + compiled.stderr)
+        findings = lean.check(root, lean.defaults())["findings"]
+        if issue not in str(findings) if issue else bool(findings):
+            failures.append(f"{text}: {findings}")
+    assert not failures, failures
+
+
+@pytest.mark.parametrize(
+    "attr",
+    [
+        "@[inline, init]",
+        "@[«init»]",
+        "@[builtin_init]",
+        "attribute [local init]",
+        "attribute [scoped init]",
+        "attribute [global init]",
+        "@[tactic foo]",
+    ],
+)
+def test_attribute_hooks(project: tuple[Path, list[list[str]]], attr: str):
+    root, calls = project
+    (root / "Proofs/A.lean").write_text(attr + "\ntheorem t : True := trivial")
+    assert lean.check(root, lean.defaults())["findings"]
+    assert not calls

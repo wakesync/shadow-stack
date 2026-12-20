@@ -154,6 +154,8 @@ def test_scoped(tmp_path: Path, source: str, issue: str):
         "module A.B { lemma L(x: int) ensures x == x {} }",
         "lemma {:trigger {1}} L(x: int) ensures x == x {}",
         "newtype Small = x: int | x in {1, 2} witness 1 { lemma L() ensures (this as int) > 0 {} }",
+        "newtype Small = x: int | x in {1, 2} witness 1 { twostate lemma L() ensures (this as int) > 0 {} }",
+        "newtype Small = x: int | x in {1, 2} witness 1 { @IsolateAssertions lemma L() ensures (this as int) > 0 {} }",
         "type Empty = x: int | false witness *\nconst {:extern} c: Empty\nlemma L() ensures false { var x := c; }",
     ],
 )

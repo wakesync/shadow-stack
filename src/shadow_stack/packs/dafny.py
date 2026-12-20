@@ -88,6 +88,13 @@ def obligations(tokens: list[str]) -> tuple[int, Counter[tuple[str, str]]]:
     pending = ""
     constrained = False
     members = {
+        "twostate",
+        "@",
+        "abstract",
+        "protected",
+        "inductive",
+        "type",
+        "}",
         "lemma",
         "method",
         "function",
@@ -109,7 +116,7 @@ def obligations(tokens: list[str]) -> tuple[int, Counter[tuple[str, str]]]:
                 pending += "." + tokens[k + 2]
                 k += 2
             constrained = t == "newtype"
-        elif constrained and t in members:
+        elif constrained and t != "}" and t in members:
             # A bodyless newtype must not capture the next declaration.
             pending = ""
         elif t == "{":

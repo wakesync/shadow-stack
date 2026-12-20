@@ -101,7 +101,23 @@ def main (args : List String) : IO Unit := do
   IO.println (toJson (nonce, axs.map toString)).compress
 """
 
+ATTRIBUTE_HOOKS = {
+    "init",
+    "tactic",
+    "try_tactic",
+    "grind_tactic",
+    "doElem_elab",
+    "doElem_control_info",
+    "sym_simproc",
+    "sym_discharger",
+    "macro",
+    "delab",
+    "app_unexpander",
+}
 BANNED = {
+    *("builtin_" + hook for hook in ATTRIBUTE_HOOKS),
+    "dbg_trace",
+    "trace",
     "simproc",
     "dsimproc",
     "builtin_simproc",
@@ -219,14 +235,12 @@ def lex(source: str) -> list[str]:
         if level > 100:
             raise ValueError("nested interpolation limit")
         while pos < len(source):
-            if source.startswith(("{{", "}}", "\\"), pos):
+            if source.startswith("\\", pos):
                 pos += 2
             elif source[pos] == "{":
                 pos += 1
                 pieces.append(" ")
                 scan(level)
-            elif source[pos] == "}":
-                raise ValueError("unbalanced interpolation")
             elif source[pos] == '"':
                 pos += 1
                 return
@@ -237,6 +251,8 @@ def lex(source: str) -> list[str]:
     def scan(level: int) -> None:
         nonlocal pos, depth
         braces = 0
+        previous = ""
+        trace_brackets: list[bool] = []
         while pos < len(source):
             if source.startswith("/-", pos):
                 depth += 1
@@ -253,10 +269,12 @@ def lex(source: str) -> list[str]:
                 end = source.find(close, m.end())
                 if end < 0:
                     raise ValueError("unterminated raw string")
+                previous = ""
                 pos = end + len(close)
                 pieces.append(' "" ')
-            elif source.startswith('!"', pos):
-                pos += 2
+            elif source[pos] == '"' and previous in {"attached!", "dbg_trace", "trace]"}:
+                previous = ""
+                pos += 1
                 pieces.append(' "" ')
                 literal(level + 1)
             else:
@@ -269,8 +287,22 @@ def lex(source: str) -> list[str]:
                         pos = m.end()
                         pieces.append(" ")
                         return
-                pieces.append(m[0])
+                text = m[0]
+                pieces.append(text)
                 pos = m.end()
+                if text.isspace() or text.startswith("--"):
+                    continue
+                if text == "[":
+                    trace_brackets.append(previous == "trace")
+                if text == "]" and trace_brackets and trace_brackets.pop():
+                    previous = "trace]"
+                elif source.startswith("!", pos) and (text[0].isalpha() or text[0] == "_"):
+                    # Consume only an attached suffix, never unary Boolean negation.
+                    pieces.append("!")
+                    pos += 1
+                    previous = "attached!"
+                else:
+                    previous = text
         if depth or level:
             raise ValueError("unterminated comment or interpolation")
 
@@ -345,9 +377,15 @@ def graph(root: Path, c: Table, r: Table) -> dict[str, list[str]]:
             modules[module] = tokens
             paths[module] = rel
             edges[module] = [imported(tokens, i + 1) for i, t in enumerate(tokens) if t == "import"]
+        attr_depth = 0
         for i, t in enumerate(tokens):
+            if attr_depth:
+                attr_depth += int(t == "[") - int(t == "]")
+            elif t == "[" and i and tokens[i - 1] in {"@", "attribute"}:
+                attr_depth = 1
             if (
                 tokens[i : i + 2] == ["#", "eval"]
+                or (attr_depth and t.strip("«»") in ATTRIBUTE_HOOKS)
                 or t.strip("«»") in BANNED
                 or (t == "set_option" and dotted(tokens, i + 1) not in SAFE_OPTIONS)
             ):
