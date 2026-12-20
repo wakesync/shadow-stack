@@ -412,6 +412,15 @@ def case_round4_wrappers(tmp_path: Path):
     cases = [
         "h(x)",
         "g(x)",
+        "T implies (x >= 0 and true)",
+        "if (T) (x >= 0 and true) else false",
+        "(x >= 0 and true) or F",
+        "not(false) implies (x >= 0 and true)",
+        "(x >= 0 and true) iff true",
+        "(x >= 0 and true) == true",
+        "not(x >= 0 implies not(x >= -100))",
+        "if (x >= 0) (x >= -100) else false",
+        "not(true and (x < 0 or false))",
         "{ def a = x >= 0 and true; a }",
         "{ val a = x >= 0 and true; a }",
         "not(not(x >= 0 and true))",
@@ -425,7 +434,7 @@ def case_round4_wrappers(tmp_path: Path):
     ]
     src = CLEAN.replace(
         "val inv = x >= 0",
-        "def h(v) = v >= 0 and true\n def g(v) = v >= 0 and v >= -100\n val y = 1\n"
+        "val T = true val F = false\n def h(v) = v >= 0 and true\n def g(v) = v >= 0 and v >= -100\n val y = 1\n"
         + "\n".join(f"val inv{i} = {e}" for i, e in enumerate(cases)),
     )
     path.write_text(src)
@@ -461,6 +470,9 @@ def case_private(tmp_path: Path, lib: str, kind: str, extra: str):
 @cases(
     [
         ("int", "1", "z != 0 and x / z >= 0"),
+        ("int", "1", "(0 != z) and (x / z >= 0)"),
+        ("List[int]", "List(1)", "z.length() >= 1 and z[0] >= 0"),
+        ("str -> int", 'Map("a" -> 1)', '"a".in(z.keys()) and z.get("a") >= 0'),
         ("str -> int", 'Map("a" -> 1)', 'z.keys().contains("a") and z.get("a") >= 0'),
         ("List[int]", "List(1)", "z.length() > 0 and z[0] >= 0"),
         ("str -> int", 'Map("a" -> 1)', 'z.get("a") >= 0 and z.get("a") <= 100000'),
@@ -520,6 +532,50 @@ def case_suffix(tmp_path: Path):
     path = tmp_path / "Counter.qnt"
     path.write_text(CLEAN.replace("var x", 'import Lib.* from "./Lib.qnt" var x'))
     assert q.audit(path, TRACK) == []
+
+
+@cases(["", " or w > 5"])
+def case_capture(tmp_path: Path, extra: str):
+    path = tmp_path / "Counter.qnt"
+    path.write_text(
+        CLEAN.replace("var x", "var w:int var x")
+        .replace("x' = 0", "all { x' = 0, w' = 0 }")
+        .replace("x' = x + 1", "x' = x + 1, w' = w")
+        .replace(
+            "val inv = x >= 0",
+            f"def h(v) = Set(-1).forall(x => v > x{extra}) val inv = x >= 0 and h(x)",
+        )
+    )
+    errors = q.audit(path, BOUNDS)
+    # Without the disjunction both integer bounds imply each other.
+    assert [e.split(":")[0] for e in errors] == (
+        ["dead-conjunct inv[1]"] if extra else ["dead-conjunct inv[0]", "dead-conjunct inv[1]"]
+    )
+
+
+@cases([False, True])
+def case_all(tmp_path: Path, conditional: bool):
+    path = tmp_path / "Counter.qnt"
+    bump = "action bump(n:int):bool = all { x < 2, x' = x+n } " if conditional else ""
+    branch = "if (x == 0) tick else bump(1)" if conditional else "tick"
+    path.write_text(
+        CLEAN.replace(
+            "action step = any { tick, tick }", bump + f"action step = all {{ x >= 0, {branch} }}"
+        )
+    )
+    assert q.audit(path, TRACK) == []
+
+
+@cases()
+def case_redundant_guard(tmp_path: Path):
+    path = tmp_path / "Counter.qnt"
+    path.write_text(
+        CLEAN.replace("var x", "var z:int var x")
+        .replace("x' = 0", "all { x' = 0, z' = 1 }")
+        .replace("x' = x + 1", "x' = x + 1, z' = z")
+        .replace("val inv = x >= 0", "val inv = (z > 0) and (z != 0) and (x / z >= 0)")
+    )
+    assert any(e.startswith("dead-conjunct inv[1]") for e in q.audit(path, BOUNDS))
 
 
 # Start the multi-invariant models first so they do not serialize the tail.

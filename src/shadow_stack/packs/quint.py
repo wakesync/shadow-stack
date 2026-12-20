@@ -329,6 +329,10 @@ def definition_offsets(
         def dispatch(node: Table, choice: bool = False) -> None:
             if node["kind"] == "let":
                 dispatch(node["expr"], choice)
+            elif node.get("opcode") == "actionAll":
+                for child in children(node):
+                    if child.get("opcode") in ("actionAll", "actionAny", "ite"):
+                        dispatch(child)
             elif node.get("opcode") == "actionAny":
                 for branch in children(node):
                     dispatch(branch, True)
@@ -371,6 +375,10 @@ def definition_offsets(
                     body = body["expr"]
                 node, seen = body, (*seen, ref["id"])
 
+        prefix = "ssBound"
+        while any(prefix in src for src in sources.values()):
+            prefix += "B"
+
         def render(node: Table, env: dict[int, str], seen: tuple[int, ...]) -> str:
             ref = target(node)
             if ref.get("id") in env:
@@ -381,9 +389,22 @@ def definition_offsets(
                     return "(" + render(inner, bound, stack) + ")"
                 if ref.get("kind") in ("var", "const", "def"):
                     raise ValueError("inaccessible Quint reference: " + ref["name"])
+            # Eliminate local helpers before splicing arguments into their scope.
+            if env and node["kind"] == "let":
+                inner, bound, stack = expand_ref(node, env, seen)
+                if inner is node:
+                    raise ValueError("unsupported binding in Quint helper")
+                return "(" + render(inner, bound, stack) + ")"
             # Preserve native syntax and precedence; replace only child spans.
             raw = text(node)
             base = spans[str(node["id"])][1]["index"]
+            # Rename colliding binders and their uses by resolved parameter ID.
+            if env and node["kind"] == "lambda":
+                names = {t.text for arg in env.values() for t in _lex_quint(arg)}
+                env = env.copy()
+                for param in node["params"]:
+                    if param["name"] in names:
+                        env[param["id"]] = prefix + str(param["id"])
             for child in reversed(children(node)):
                 _, start, end = spans[str(child["id"])]
                 raw = (
@@ -391,6 +412,17 @@ def definition_offsets(
                     + render(child, env, seen)
                     + raw[end["index"] + 1 - base :]
                 )
+            if node["kind"] == "lambda":
+                for param in reversed(node["params"]):
+                    if param["id"] in env:
+                        start_idx = spans[str(param["id"])][1]["index"] - base
+                        if not raw.startswith(param["name"], start_idx):
+                            raise ValueError("unsupported Quint binder span")
+                        raw = (
+                            raw[:start_idx]
+                            + env[param["id"]]
+                            + raw[start_idx + len(param["name"]) :]
+                        )
             return raw
 
         def flatten(
@@ -403,12 +435,33 @@ def definition_offsets(
                 return flatten(args[0], seen, env, not neg)
             if (not neg and op in ("and", "actionAll")) or (neg and op == "or"):
                 return [p for a in args for p in flatten(a, seen, env, neg)]
-            if op == "ite" and args[0]["kind"] == "bool":
-                return flatten(args[1 if args[0]["value"] else 2], seen, env, neg)
-            if op == "implies" and args[0].get("value") is True:
-                return flatten(args[1], seen, env, neg)
-            if op == "or":
-                rest = [a for a in args if a.get("value") is not False]
+
+            def truth(arg: Table) -> bool | None:
+                inner, bound, stack = expand_ref(arg, env, seen)
+                return constant([t.text for t in _lex_quint(render(inner, bound, stack))])
+
+            if op == "ite":
+                cond = truth(args[0])
+                if cond is not None:
+                    return flatten(args[1 if cond else 2], seen, env, neg)
+                if not neg:
+                    for i in (2, 1):
+                        if truth(args[i]) is False:
+                            return flatten(args[0], seen, env, i == 1) + flatten(
+                                args[3 - i], seen, env
+                            )
+            if op == "implies":
+                if neg:
+                    return flatten(args[0], seen, env) + flatten(args[1], seen, env, True)
+                if truth(args[0]) is True:
+                    return flatten(args[1], seen, env)
+            if op in ("iff", "eq"):
+                for i, arg in enumerate(args):
+                    value = truth(arg)
+                    if value is not None:
+                        return flatten(args[1 - i], seen, env, neg != (not value))
+            if op == "or" or (neg and op == "and"):
+                rest = [a for a in args if truth(a) is not neg]
                 if len(rest) == 1:
                     return flatten(rest[0], seen, env, neg)
             raw = render(node, env, seen)
@@ -916,6 +969,7 @@ def independent(
         state = set(declarations(source)["var"])
     for pos, part in enumerate(parts):
         required: set[str] = set()
+        equivalents: set[str] = set()
         if set(part) & {"if", "implies", "=>", "val", "def", "or"}:
             continue
         for i, t in enumerate(part):
@@ -928,6 +982,7 @@ def independent(
                 and (i + 1 == len(part) or part[i + 1] in FLIP)
             ):
                 required.add(f"{t} != 0")
+                equivalents.update((f"0 != {t}", f"not({t} == 0)", f"not(0 == {t})"))
             if not re.fullmatch(r"[A-Za-z_]\w*", t) or (i and part[i - 1] == "."):
                 continue
             if (
@@ -935,17 +990,30 @@ def independent(
                 and part[i + 5 : i + 6] == [")"]
                 and (part[i + 4].startswith('"') or part[i + 4].isdigit())
             ):
-                required.add(f"{t}.keys().contains({part[i + 4]})")
+                key = part[i + 4]
+                required.add(f"{t}.keys().contains({key})")
+                equivalents.update(
+                    (
+                        f"{key}.in({t}.keys())",
+                        f"in({key}, {t}.keys())",
+                        f"contains({t}.keys(), {key})",
+                    )
+                )
             if (
                 part[i + 1 : i + 2] == ["["]
                 and part[i + 3 : i + 4] == ["]"]
                 and part[i + 2].isdigit()
             ):
-                required.add(f"{t}.length() > {part[i + 2]}")
+                idx = part[i + 2]
+                required.add(f"{t}.length() > {idx}")
+                equivalents.add(f"{idx} < {t}.length()")
+                for bound in (str(int(idx) + 1), f"{idx} + 1"):
+                    equivalents.update((f"{t}.length() >= {bound}", f"{bound} <= {t}.length()"))
         # Falsifying a domain guard short-circuits later dependent operands.
         # Keep unrelated peers, including peers that disable an implication.
         if pos > index and any(
-            unwrap(parts[index]) == [token.text for token in _lex_quint(g)] for g in required
+            unwrap(parts[index]) == [token.text for token in _lex_quint(g)]
+            for g in required | equivalents
         ):
             peers.remove(part)
         else:
@@ -1096,8 +1164,6 @@ def action_coverage(
             execute(args)
             for trace in Path(tmp).glob("*.json"):
                 states = json.loads(trace.read_text())["states"]
-                if len(states) > 1:
-                    unseen.discard("step")
                 for state in states:
                     taken = state["mbt::actionTaken"]
                     pending = [taken]
@@ -1110,6 +1176,8 @@ def action_coverage(
                                 for child in ds["mandatory"].get(fired, [])
                                 if child not in ds["alternatives"]
                             )
+                if len(states) > 1:
+                    unseen.discard("step")
     return ["never-fired: " + name for name in sorted(unseen)]
 
 
