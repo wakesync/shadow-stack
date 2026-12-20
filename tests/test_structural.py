@@ -226,12 +226,17 @@ def test_engine_crash(tmp_path: Path) -> None:
         s.check(tmp_path, GATE, FROZEN)
 
 
-@pytest.mark.parametrize("case", ["cookie", "byte", "utf16", "size", "file", "directory", "loop"])
+@pytest.mark.parametrize(
+    "case", ["py3", "bzl", "bazel", "cookie", "byte", "utf16", "size", "file", "directory", "loop"]
+)
 def test_preflight(tmp_path: Path, case: str) -> None:
     write(tmp_path, RULE | {"language": "Python"})
     folder = tmp_path / "t"
     folder.mkdir()
     path = folder / "test_link.py"
+    if case in ("py3", "bzl", "bazel"):
+        path = path.with_suffix("." + case)
+        case = "byte"
     if case in ("file", "directory", "loop"):
         outside = tmp_path / "outside"
         outside.mkdir()
@@ -275,3 +280,50 @@ def check_rule_matrix(tmp_path: Path) -> None:
     result = s.check(tmp_path, GATE | {"allow_unmatched": True}, FROZEN)
     actual = {hit["file"] for hit in result["violations"]}
     assert not {name: (tmp_path / name).read_text() for name in actual ^ expected}
+
+
+@pytest.mark.skipif(shutil.which("ast-grep") is None, reason="optional ast-grep executable")
+@pytest.mark.parametrize("target", ["tests", "."])
+def test_nested_scan(tmp_path: Path, target: str) -> None:
+    shutil.copytree(ROOT / "rules/anti-cheat", tmp_path / "rules")
+    gate = GATE | {"paths": [target], "allow_unmatched": True}
+    sources = {
+        "tests/.venv/cheat.rs": "assert!(true);",
+        "tests/.venv/a.test.js": "fit('x', fn)",
+        "tests/.git/cheat.py": "assert True",
+    }
+    for name, source in sources.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+    result = s.check(tmp_path, gate, FROZEN)
+    assert {hit["file"] for hit in result["violations"]} == set(sources)
+
+
+@pytest.mark.parametrize("target", ["tests", "."])
+@pytest.mark.parametrize("case", ["py", "py3", "bzl", "bazel", "link", "loop"])
+def test_nested_preflight(tmp_path: Path, target: str, case: str) -> None:
+    write(tmp_path, RULE | {"language": "Python"})
+    folder = tmp_path / "tests" / ".venv"
+    folder.mkdir(parents=True)
+    path = folder / f"bad_utf8.{case}"
+    if case in ("link", "loop"):
+        path.symlink_to(folder if case == "link" else path)
+    else:
+        path.write_bytes(b"\xff")
+    with pytest.raises(ConfigError, match=r"UTF-8|symlink"):
+        s.check(tmp_path, GATE | {"paths": [target]}, FROZEN)
+
+
+@pytest.mark.parametrize("target", [".", ".git", ".venv", ".venv/binary.py"])
+def test_excluded_only(tmp_path: Path, target: str) -> None:
+    for name in (".git", ".venv"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "binary.py").write_bytes(b"\xff")
+    with patch.object(subprocess, "run") as run:
+        assert (
+            s.execute(tmp_path, GATE | {"paths": [target]}, {"echo": RULE | {"language": "Python"}})
+            == []
+        )
+        run.assert_not_called()

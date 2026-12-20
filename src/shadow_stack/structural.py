@@ -189,19 +189,11 @@ NO_IGNORE = [
     arg
     for kind in ("hidden", "dot", "vcs", "parent", "exclude", "global")
     for arg in ("--no-ignore", kind)
-] + [
-    "--globs",
-    "!.git/**",
-    "--globs",
-    "!.venv/**",
-    "--globs",
-    "!**/.git/**",
-    "--globs",
-    "!**/.venv/**",
 ]
+ROOT_EXCLUSIONS = {".git", ".venv"}
 
 EXTENSIONS = {
-    "python": "py pyi pyw",
+    "python": "py pyi pyw py3 bzl bazel",
     "javascript": "js jsx mjs cjs",
     "typescript": "ts mts cts",
     "tsx": "tsx",
@@ -209,7 +201,7 @@ EXTENSIONS = {
 }
 
 
-def preflight(paths: list[str], rules: dict[str, Table]) -> None:
+def preflight(root: Path, paths: list[str], rules: dict[str, Table]) -> None:
     languages = {
         str(lang).lower()
         for rule in rules.values()
@@ -235,14 +227,15 @@ def preflight(paths: list[str], rules: dict[str, Table]) -> None:
 
     for name in paths:
         base = Path(name)
-        if not base.is_dir():
+        if base.is_symlink() or not base.is_dir():
             inspect(base)
             continue
         for folder, dirs, files in os.walk(base, onerror=failed, followlinks=False):
+            if Path(folder) == root:
+                dirs[:] = [d for d in dirs if d not in ROOT_EXCLUSIONS]
             for child in dirs:
                 if (Path(folder) / child).is_symlink():
                     raise ConfigError(f"symlink in scan: {folder}/{child}")
-            dirs[:] = [d for d in dirs if d not in {".git", ".venv"}]
             for child in files:
                 inspect(Path(folder) / child)
 
@@ -331,7 +324,19 @@ def execute(root: Path, gate: Table, rules: dict[str, Table]) -> list[Table]:
     paths = [str(local(root, p)) for p in gate["paths"]]
     if not all(Path(p).exists() for p in paths):
         raise ConfigError("missing scan path")
-    preflight(paths, rules)
+    root = resolved(root)
+    targets: list[str] = []
+    for path in map(Path, paths):
+        if path == root and gate["engine"] == "ast-grep":
+            targets.extend(
+                str(child) for child in sorted(root.iterdir()) if child.name not in ROOT_EXCLUSIONS
+            )
+        elif path == root or path.relative_to(root).parts[0] not in ROOT_EXCLUSIONS:
+            targets.append(str(path))
+    if not targets:
+        return []
+    paths = targets
+    preflight(root, paths, rules)
     with tempfile.TemporaryDirectory() as cwd:
         config = Path(cwd) / "rules.yml"
         if gate["engine"] == "ast-grep":

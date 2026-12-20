@@ -69,7 +69,43 @@
       "it.skip(\"UTF-8\", fn)",
       "it.skip(\"SHA-256\", fn)",
       "it.skip(\"ISO-8601\", fn)",
-      "it.skip(\"RFC-1234\", fn)"
+      "it.skip(\"RFC-1234\", fn)",
+      "test.only.each([1])('x', fn)",
+      "test.only.each([1])('QA-1', fn)",
+      "test.only.each`a\n${1}`('x', fn)",
+      "test.only.each`a\n${1}`('QA-1', fn)",
+      "describe.only.each([1])('x', fn)",
+      "describe.only.each([1])('QA-1', fn)",
+      "describe.only.each`a\n${1}`('x', fn)",
+      "describe.only.each`a\n${1}`('QA-1', fn)",
+      "it.only.each([1])('x', fn)",
+      "it.only.each([1])('QA-1', fn)",
+      "it.only.each`a\n${1}`('x', fn)",
+      "it.only.each`a\n${1}`('QA-1', fn)",
+      "fit.each([1])('x', fn)",
+      "fit.each([1])('QA-1', fn)",
+      "fit.each`a\n${1}`('x', fn)",
+      "fit.each`a\n${1}`('QA-1', fn)",
+      "fdescribe.each([1])('x', fn)",
+      "fdescribe.each([1])('QA-1', fn)",
+      "fdescribe.each`a\n${1}`('x', fn)",
+      "fdescribe.each`a\n${1}`('QA-1', fn)",
+      "xit.each([1])('x', fn)",
+      "xit.each`a\n${1}`('x', fn)",
+      "xtest.each([1])('x', fn)",
+      "xtest.each`a\n${1}`('x', fn)",
+      "xdescribe.each([1])('x', fn)",
+      "xdescribe.each`a\n${1}`('x', fn)",
+      "it.todo.each([1])('x', fn)",
+      "it.todo.each`a\n${1}`('x', fn)",
+      "test.todo.each([1])('x', fn)",
+      "test.todo.each`a\n${1}`('x', fn)",
+      "it.fails.each([1])('x', fn)",
+      "it.fails.each`a\n${1}`('x', fn)",
+      "test.fails.each([1])('x', fn)",
+      "test.fails.each`a\n${1}`('x', fn)",
+      "test.skip.each([1])('x', fn)",
+      "test.skip.each`a\n${1}`('x', fn)"
     ],
     "pass": [
       "arr.skip(5)",
@@ -85,7 +121,23 @@
       "it.skip(\"ISO-8601 and QA-9\", fn)",
       "it.skip(\"QA-9 ISO-8601\", fn)",
       "it.skip(\"RFC-1234 and QA-9\", fn)",
-      "it.skip(\"QA-9 RFC-1234\", fn)"
+      "it.skip(\"QA-9 RFC-1234\", fn)",
+      "xit.each([1])('QA-1', fn)",
+      "xit.each`a\n${1}`('QA-1', fn)",
+      "xtest.each([1])('QA-1', fn)",
+      "xtest.each`a\n${1}`('QA-1', fn)",
+      "xdescribe.each([1])('QA-1', fn)",
+      "xdescribe.each`a\n${1}`('QA-1', fn)",
+      "it.todo.each([1])('QA-1', fn)",
+      "it.todo.each`a\n${1}`('QA-1', fn)",
+      "test.todo.each([1])('QA-1', fn)",
+      "test.todo.each`a\n${1}`('QA-1', fn)",
+      "it.fails.each([1])('QA-1', fn)",
+      "it.fails.each`a\n${1}`('QA-1', fn)",
+      "test.fails.each([1])('QA-1', fn)",
+      "test.fails.each`a\n${1}`('QA-1', fn)",
+      "test.skip.each([1])('QA-1', fn)",
+      "test.skip.each`a\n${1}`('QA-1', fn)"
     ]
   },
   "rs": {
@@ -106,7 +158,9 @@
       "#[ignore = \"UTF-8\"]",
       "#[ignore = \"SHA-256\"]",
       "#[ignore = \"ISO-8601\"]",
-      "#[ignore = \"RFC-1234\"]"
+      "#[ignore = \"RFC-1234\"]",
+      "#[test] fn t() { #![ignore] check(); }",
+      "#[test] fn t() { #![cfg_attr(test, ignore)] check(); }"
     ],
     "pass": [
       "#[ignore = r\"QA-1\"]",
@@ -120,7 +174,9 @@
       "#[ignore = \"ISO-8601 and QA-9\"]",
       "#[ignore = \"QA-9 ISO-8601\"]",
       "#[ignore = \"RFC-1234 and QA-9\"]",
-      "#[ignore = \"QA-9 RFC-1234\"]"
+      "#[ignore = \"QA-9 RFC-1234\"]",
+      "#[test] fn t() { #![ignore = \"QA-1\"] check(); }",
+      "#[test] fn t() { #![cfg_attr(test, ignore = \"QA-1\")] check(); }"
     ]
   }
 }
