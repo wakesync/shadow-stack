@@ -12,7 +12,6 @@ import shutil
 import stat
 import unicodedata
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
@@ -865,10 +864,13 @@ def run_doctor(
     )
 
 
+type _GlobPositions = frozenset[tuple[int, int]]
+
+
 def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str, ...]:
     if not user:
         return ()
-    from shadow_stack.patch_guard import path_matches_any
+    from shadow_stack.patch_guard import _normalize_for_match, path_matches_any  # pyright: ignore[reportPrivateUsage]
 
     try:
         import pwd
@@ -903,27 +905,53 @@ def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str
             entry = parent
         return False
 
-    def segments(value: str) -> list[str]:
-        normalized = unicodedata.normalize("NFC", value.replace("\\", "/")).casefold()
-        return [part for part in normalized.split("/") if part not in ("", ".")]
-
-    globs = [segments(p.strip()) for p in patterns]
-
-    def possible_ancestor(rel: str) -> tuple[bool, bool]:
-        """Return (possible, concrete), distinguishing recursive wildcard reach."""
-        parts = segments(rel)
-        recursive = False
-        for glob in globs:
-            for part, token in zip(parts, glob, strict=False):
-                if token == "**":
-                    recursive = True
-                    break
-                if not fnmatchcase(part, token):
-                    break
+    def tokens(pattern: str) -> list[str]:
+        # Mirror glob_to_regex. A **/ can skip the entire group only at
+        # entry, not halfway through a directory name.
+        pat = unicodedata.normalize("NFC", pattern.strip().replace(chr(92), "/")).casefold()
+        while pat.startswith("./"):
+            pat = pat[2:]
+        pat = pat.lstrip("/")
+        if pat.endswith("/"):
+            pat += "**"
+        result: list[str] = []
+        for token in re.findall(r"\*\*/|\*\*|.", pat, re.DOTALL):
+            if token == "**/":
+                result.extend(("skip_dirs", "**", "/"))
             else:
-                if len(parts) < len(glob):
-                    return True, True
-        return recursive, False
+                result.append(token)
+        return result
+
+    globs = [tokens(p) for p in patterns if p.strip()]
+
+    def prefix_states(rel: str) -> _GlobPositions:
+        # Consume the separator too: only states that can still match a
+        # descendant matter. Full matches (including optional /**) are
+        # handled separately by path_matches_any.
+        active = {(i, 0) for i in range(len(globs))}
+        for char in _normalize_for_match(rel) + "/" if rel else "":
+            following: set[tuple[int, int]] = set()
+            for i, offset in active:
+                glob = globs[i]
+                while offset < len(glob):
+                    token = glob[offset]
+                    if token == "skip_dirs":
+                        following.add((i, offset + 1))
+                        if char == "/":
+                            following.add((i, offset + 3))
+                        offset += 3
+                    elif token in ("*", "**"):
+                        if token == "**" or char != "/":
+                            following.add((i, offset))
+                        offset += 1
+                    else:
+                        if token == char or (token == "?" and char != "/"):
+                            following.add((i, offset + 1))
+                        break
+            active = following
+            if not active:
+                break
+        return frozenset((i, j) for i, j in active if j < len(globs[i]))
 
     def resolve_entry(path: Path) -> tuple[Path, bool]:
         # Parent is already physical. Expand components before interpreting '..'.
@@ -934,6 +962,7 @@ def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str
         while remaining:
             part = remaining.pop()
             if part == "..":
+                replaceable |= writable(current)
                 current = current.parent
                 continue
             current /= part
@@ -946,16 +975,19 @@ def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str
                 current = current.parent
         return current, replaceable
 
-    visited: set[tuple[int, int, bool, bool, str]] = set()
+    visited: set[tuple[int, int, bool, bool, _GlobPositions]] = set()
     pending = [(root, "", frozenset[tuple[int, int]](), False, False)]
     for _ in range(100_000):
         if not pending:
             break
         path, rel, ancestors, inherited, replaceable = pending.pop()
         frozen = inherited or bool(rel and path_matches_any(rel, patterns))
-        possible, concrete = possible_ancestor(rel) if rel else (True, True)
+        positions = frozenset[tuple[int, int]]() if frozen else prefix_states(rel)
+        concrete = any(
+            "**" not in globs[i][:j] and "skip_dirs" not in globs[i][:j] for i, j in positions
+        )
         required = frozen or concrete
-        if not frozen and not possible:
+        if not frozen and not positions:
             continue
         try:
             if path.is_symlink():
@@ -975,8 +1007,8 @@ def lane_warnings(root: Path, user: str, patterns: tuple[str, ...]) -> tuple[str
                 if required:
                     warnings.append(f"Cannot inspect frozen path {rel}: directory cycle")
                 continue
-            # Concrete aliases can have distinct remaining patterns.
-            state = (*identity, frozen, replaceable, rel if concrete and not frozen else "")
+            # Aliases are equivalent only with the same remaining glob states.
+            state = (*identity, frozen, replaceable, positions)
             if state in visited:
                 continue
             visited.add(state)

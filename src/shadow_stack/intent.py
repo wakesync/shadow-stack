@@ -53,11 +53,38 @@ def _identity(root: Path, cfg: PatchGuardConfig, head: str, source: str) -> str:
         fields = _git_ok(
             root, ["config", "--includes", "--show-scope", "--show-origin", "-z", "--list"]
         ).split(b"\0")
-        checkout = root.resolve()
+        checkouts = (Path(os.path.abspath(root)), root.resolve())
 
-        def trusted_file(raw: bytes) -> bool:
+        def outside(path: Path) -> bool:
+            return not any(path.is_relative_to(base) for base in checkouts)
+
+        def trusted_file(raw: bytes, *, expand: bool = False) -> bool:
             path = Path(os.fsdecode(raw))
-            return path.is_absolute() and not path.resolve().is_relative_to(checkout)
+            try:
+                if expand and path.parts[:1] == ("~",):
+                    path = path.expanduser()
+                if not path.is_absolute() or not outside(Path(os.path.abspath(path))):
+                    return False
+                # Inspect every component before following it, including links
+                # that enter the checkout and immediately redirect back out.
+                current = Path("/")
+                pending = list(reversed(path.parts[1:]))
+                hops = 0
+                while pending:
+                    part = pending.pop()
+                    current = current.parent if part == ".." else current / part
+                    if not outside(current):
+                        return False
+                    if current.is_symlink():
+                        hops += 1
+                        if hops > 40:
+                            return False
+                        target = current.readlink()
+                        current = current.parent
+                        pending.extend(reversed(target.parts))
+                return outside(path.resolve())
+            except (OSError, RuntimeError, ValueError):
+                return False
 
         for scope, origin, entry in zip(fields[:-1:3], fields[1::3], fields[2::3], strict=True):
             key, _, value = entry.partition(b"\n")
@@ -73,8 +100,15 @@ def _identity(root: Path, cfg: PatchGuardConfig, head: str, source: str) -> str:
             if key in (
                 b"gpg.ssh.allowedsignersfile",
                 b"gpg.ssh.revocationfile",
-            ) and not trusted_file(value):
+            ) and not trusted_file(value, expand=True):
                 raise ValueError("Untrusted SSH signing file path")
+            if (
+                key
+                in (b"gpg.program", b"gpg.ssh.program", b"gpg.openpgp.program", b"gpg.x509.program")
+                and (b"/" in value or b"\\" in value or value.startswith(b"~"))
+                and not trusted_file(value, expand=True)
+            ):
+                raise ValueError("Untrusted signing program path")
         signature = (
             _git_ok(root, ["log", "-1", "--no-show-signature", "--format=%G?%n%GS", head, "--"])
             .decode()

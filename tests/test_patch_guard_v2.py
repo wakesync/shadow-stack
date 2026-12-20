@@ -295,7 +295,7 @@ def test_lane_bounded_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patt
     (root / "docs/dangling_link").symlink_to("missing")
     (root / "scratch").mkdir()
     (root / "scratch/loop").symlink_to(".")
-    for i in range(17):
+    for i in range(22):
         node = root / str(i)
         node.mkdir()
         if i:
@@ -315,4 +315,46 @@ def test_lane_intermediate_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     (tmp_path / "mid/link2").symlink_to("../safe/target")
     assert not lane_warnings(tmp_path, "lane", ("verify/oracle",))
     (tmp_path / "mid").chmod(0o707)
+    assert any("writable" in w for w in lane_warnings(tmp_path, "lane", ("verify/oracle",)))
+
+
+@pytest.mark.parametrize(
+    ("pattern", "target"),
+    [
+        ("**/verify/oracle", "verify/oracle"),
+        ("**/verify/*", "verify/oracle"),
+        ("**/verify/oracle", "shared/oracle"),
+        ("a/**/b/oracle", "shared/oracle"),
+        ("verify/[id]/oracle", "verify/[id]/oracle"),
+        ("v**/oracle", "v1/sub/oracle"),
+        ("**oracle", "v1/sub/myoracle"),
+    ],
+)
+def test_lane_glob_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pattern: str, target: str
+) -> None:
+    other_lane(monkeypatch)
+    file = tmp_path / target
+    file.parent.mkdir(parents=True)
+    file.touch()
+    file.chmod(0o646 if target == "verify/oracle" else 0o666)
+    if target == "verify/oracle":
+        (tmp_path / "zz").symlink_to("verify")
+    elif target == "shared/oracle":
+        (tmp_path / "a").mkdir()
+        for alias in ("aaa", "verify", "a/aaa", "a/b"):
+            (tmp_path / alias).symlink_to(file.parent)
+    assert any("writable" in w for w in lane_warnings(tmp_path, "lane", (pattern,)))
+
+
+def test_lane_literal_and_ascent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    other_lane(monkeypatch)
+    for directory in ("verify", "wdir/sub", "safe"):
+        (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / "verify/b").symlink_to("/nonexistent")
+    assert not lane_warnings(tmp_path, "lane", ("verify/[a-z]/oracle",))
+    (tmp_path / "safe/target").touch()
+    (tmp_path / "verify/oracle").symlink_to("../wdir/sub/../../safe/target")
+    assert not lane_warnings(tmp_path, "lane", ("verify/oracle",))
+    (tmp_path / "wdir").chmod(0o707)
     assert any("writable" in w for w in lane_warnings(tmp_path, "lane", ("verify/oracle",)))

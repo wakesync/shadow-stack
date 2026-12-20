@@ -155,6 +155,36 @@ def test_git_signer_with_signature_display(tmp_path: Path, monkeypatch: pytest.M
                 intent.verify(root, cfg, base, head)
         git(root, "config", "--global", "--unset", setting)
         git(root, "config", "--global", option, str(allowed))
+    outside = tmp_path / "outside.cfg"
+    outside.write_bytes(evil.read_bytes())
+    (root / "cfg_link").symlink_to(outside)
+    git(root, "config", "--global", "include.path", str(root / "cfg_link"))
+    with pytest.raises(ValueError, match="untrusted signing"):
+        intent.verify(root, cfg, base, head)
+    git(root, "config", "--global", "--unset", "include.path")
+    (root / "in_link").symlink_to(allowed)
+    (tmp_path / "hop").symlink_to(root / "in_link")
+    for link in (root / "in_link", tmp_path / "hop"):
+        git(root, "config", "--global", option, str(link))
+        with pytest.raises(ValueError, match="Untrusted SSH"):
+            intent.verify(root, cfg, base, head)
+    git(root, "config", "--global", option, "~/.ssh/allowed_signers")
+    with monkeypatch.context() as env:
+        for home in (tmp_path, root):
+            (home / ".ssh").mkdir(exist_ok=True)
+            (home / ".ssh/allowed_signers").write_bytes(allowed.read_bytes())
+            env.setenv("HOME", str(home))
+            if home == root:
+                with pytest.raises(ValueError, match="Untrusted SSH"):
+                    intent.verify(root, cfg, base, head)
+            else:
+                assert intent.verify(root, cfg, base, head) == {"oracle"}
+    git(root, "config", "--global", option, str(allowed))
+    git(root, "config", "--global", "gpg.ssh.program", str(root / "fake_ssh_keygen.sh"))
+    with pytest.raises(ValueError, match="Untrusted signing program"):
+        intent.verify(root, cfg, base, head)
+    git(root, "config", "--global", "gpg.ssh.program", "ssh-keygen")
+    assert intent.verify(root, cfg, base, head) == {"oracle"}
     git(root, "config", "gpg.ssh.program", "ssh-keygen")
     with pytest.raises(ValueError, match="Repository-local"):
         intent.verify(root, cfg, base, head)
