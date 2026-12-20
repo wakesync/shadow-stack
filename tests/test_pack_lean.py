@@ -535,6 +535,25 @@ def test_round6(project: tuple[Path, list[list[str]]], monkeypatch: pytest.Monke
         "set_option debug.skipKernelTC true",
         "set_option maxHeartbeats 400000 in " + marker.strip(),
     ]
+    for prefix in [
+        "attribute [local term_parser] BitVec.«term__#'__»",
+        "attribute [term_parser] BitVec.«term__#'__»",
+        "attribute [local «term_parser»] BitVec.«term__#'__»",
+        "namespace MyNs\nattribute [scoped term_parser] BitVec.«term__#'__»\nend MyNs\nopen MyNs",
+        '''@[command_parser] def myHack : Lean.ParserDescr := Lean.ParserDescr.symbol "#'"''',
+    ]:
+        cases.append(prefix + '''\ndef z : BitVec 3 := 5#'"' "''' + marker + '-- "')
+    cases.extend(f"@[{attr}] def x := 1" for attr in [*lean.PARSER_HOOKS, "widget_module", "cpass"])
+    cases.extend(
+        [
+            "simproc_decl",
+            "tactic_extension",
+            "attribute [-simp] x",
+            "attribute [scoped widget_module] x",
+            "set_option autoImplicit false in #check Nat",
+            "mutual\n#check Nat\nend",
+        ]
+    )
     for ns in ["open BitVec", "namespace BitVec", "namespace BitVec.Sub"]:
         cases.append(
             ns
@@ -600,6 +619,22 @@ def z := 5#'"' "
     for text in [
         "import Std.Do\nnamespace MyNs\ndef x := 1\nend MyNs\nopen MyNs" + claim,
         "set_option maxHeartbeats 400000" + claim,
+        """import Std.Tactic.BVDecide
+universe u
+section
+variable (T : Type u)
+inductive Color where | red | blue deriving DecidableEq
+@[inline] def bump (x : Nat) := x + 1
+@[expose] def two := 2
+@[simp] theorem bump_zero : bump 0 = 1 := rfl
+theorem bump_one : bump 1 = 2 := rfl
+attribute [local simp] bump_one
+mutual
+  def firstVal : Nat := 1
+  def secondVal : Nat := 2
+end
+end
+theorem t (x : BitVec 8) : x &&& x = x := by bv_decide""",
         "set_option autoImplicit false in" + claim,
         "set_option warningAsError true" + claim,
         "theorem t : True := by\n  set_option maxRecDepth 1000 in\n  trivial",

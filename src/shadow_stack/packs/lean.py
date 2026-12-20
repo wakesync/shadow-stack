@@ -101,7 +101,20 @@ def main (args : List String) : IO Unit := do
   IO.println (toJson (nonce, axs.map toString)).compress
 """
 
+PARSER_HOOKS = {
+    "term_parser",
+    "command_parser",
+    "tactic_parser",
+    "doElem_parser",
+    "attr_parser",
+    "stx_parser",
+    "prio_parser",
+    "prec_parser",
+    "run_parser_attribute_hooks",
+    "run_builtin_parser_attribute_hooks",
+}
 ATTRIBUTE_HOOKS = {
+    *PARSER_HOOKS,
     "init",
     "tactic",
     "try_tactic",
@@ -116,6 +129,27 @@ ATTRIBUTE_HOOKS = {
 }
 HASH_COMMANDS = {"eval", "guard", "check_failure", "reduce"}
 BANNED = {
+    *PARSER_HOOKS,
+    "ParserDescr",
+    "TrailingParserDescr",
+    "simproc_decl",
+    "dsimproc_decl",
+    "cbv_simproc",
+    "cbv_simproc_decl",
+    "builtin_simproc_decl",
+    "builtin_dsimproc_decl",
+    "builtin_cbv_simproc",
+    "builtin_cbv_simproc_decl",
+    "grind_propagator",
+    "builtin_grind_propagator",
+    "tactic_extension",
+    "register_sym_simp",
+    "register_tactic_tag",
+    "register_error_explanation",
+    "simproc_pattern",
+    "cbv_simproc_pattern",
+    "simproc_pattern%",
+    "cbv_simproc_pattern%",
     "prelude",
     "throwNamedError",
     "throwNamedErrorAt",
@@ -187,6 +221,60 @@ BANNED = {
     "`",
 }
 SAFE_OPTIONS = {"maxHeartbeats", "maxRecDepth", "autoImplicit", "warningAsError"}
+SAFE_ATTRIBUTES = {
+    "simp",
+    "ext",
+    "inline",
+    "noinline",
+    "always_inline",
+    "reducible",
+    "irreducible",
+    "semireducible",
+    "instance",
+    "default_instance",
+    "coe",
+    "match_pattern",
+    "deprecated",
+    "expose",
+    "inherit_doc",
+    "specialize",
+    "nospecialize",
+    "grind",
+    "grind_cases",
+    "bv_normalize",
+    "congr",
+    "refl",
+    "symm",
+    "trans",
+    "class",
+    "simp_arith",
+    "norm_cast",
+    "push_cast",
+}
+SAFE_COMMANDS = {
+    "Lean.Parser.Command." + kind
+    for kind in (
+        "eoi",
+        "in",
+        "mutual",
+        "declaration",
+        "attribute",
+        "set_option",
+        "namespace",
+        "open",
+        "section",
+        "end",
+        "universe",
+        "variable",
+        "definition",
+        "theorem",
+        "example",
+        "abbrev",
+        "instance",
+        "inductive",
+        "structure",
+    )
+}
 
 
 def lake_options(table: Table, nested: bool = False) -> None:
@@ -534,7 +622,19 @@ import Init
 open Lean Parser
 
 def banned : List String := $BANNED
-def hooks : List String := $HOOKS
+def safeAttributes : List String := $SAFE_ATTRIBUTES
+def safeCommands : List String := $SAFE_COMMANDS
+
+partial def checkCommand (s : Syntax) : IO Unit := do
+  let kind := s.getKind
+  unless safeCommands.contains kind.toString do
+    throw (IO.userError s!"forbidden command: {kind}")
+  if kind == ``Command.in then
+    checkCommand s[0]
+    checkCommand s[2]
+  if kind == ``Command.mutual then
+    for cmd in s[1].getArgs do checkCommand cmd
+  if kind == ``Command.declaration then checkCommand s[1]
 def safeOptions : List String := $SAFE_OPTIONS
 
 -- Include relative names conservatively, without elaborating namespace commands.
@@ -547,10 +647,9 @@ partial def checkScope (scopes : List Name) (s : Syntax) : IO Unit := do
       n := n.getPrefix
   for child in s.getArgs do checkScope scopes child
 
-partial def inspectTree (mods : List String) (scopes : List Name) (s : Syntax)
-    (attr := false) : IO Unit := do
+partial def inspectTree (mods : List String) (scopes : List Name) (s : Syntax) : IO Unit := do
   let checkWord := fun (word : String) => do
-    if banned.contains word || (attr && hooks.contains word) then
+    if banned.contains word then
       throw (IO.userError s!"forbidden syntax: {word}")
   match s with
   | .missing => throw (IO.userError "missing syntax")
@@ -560,6 +659,13 @@ partial def inspectTree (mods : List String) (scopes : List Name) (s : Syntax)
   | .node _ kind children =>
     if children.any (fun c => c.isAtom && ["open", "namespace", "export"].contains c.getAtomVal) then
       checkScope scopes s
+    if kind == ``Command.eraseAttr then throw (IO.userError "attribute removal")
+    if kind == ``Term.attrInstance then
+      -- Child zero holds locality; the payload starts with a keyword or simple identifier.
+      let head := s[1][0]
+      let key := if head.isIdent then head.getId.toString else head.getAtomVal
+      unless safeAttributes.contains key do
+        throw (IO.userError s!"forbidden attribute: {key}")
     if kind == ``Command.exit || kind == ``Command.import then
       throw (IO.userError "early terminal command")
     if kind == ``Module.import then
@@ -571,7 +677,7 @@ partial def inspectTree (mods : List String) (scopes : List Name) (s : Syntax)
       unless s[1].isIdent && safeOptions.contains s[1].getId.toString do
         throw (IO.userError "forbidden option")
     for child in (if isOption then children.drop 1 else children) do
-      inspectTree mods scopes child (attr || kind == ``Term.attrInstance)
+      inspectTree mods scopes child
 
 unsafe def main (args : List String) : IO Unit := do
   searchPathRef.set (← getBuiltinSearchPath (← findSysroot))
@@ -613,7 +719,9 @@ unsafe def main (args : List String) : IO Unit := do
     cache := cache.insert key env
     let entries := (parserExtension.ext.getState env).scopedEntries.map
     let scopes := entries.fold (fun acc n _ => n :: acc) []
-    inspectTree mods scopes (← testParseModule env path text)
+    let tree ← testParseModule env path text
+    for cmd in tree[1].getArgs do checkCommand cmd
+    inspectTree mods scopes tree
 """
 
 
@@ -624,9 +732,9 @@ def syntax_audit(root: Path, c: Table, base: Path) -> None:
         for p in files
     ]
     banned = BANNED | {"set_option", "#eval!"} | {"#" + name for name in HASH_COMMANDS}
-    script = SYNTAX_AUDIT.replace("$BANNED", json.dumps(sorted(banned))).replace(
-        "$HOOKS", json.dumps(sorted(ATTRIBUTE_HOOKS))
-    )
+    script = SYNTAX_AUDIT.replace("$BANNED", json.dumps(sorted(banned)))
+    script = script.replace("$SAFE_ATTRIBUTES", json.dumps(sorted(SAFE_ATTRIBUTES)))
+    script = script.replace("$SAFE_COMMANDS", json.dumps(sorted(SAFE_COMMANDS)))
     script = script.replace("$SAFE_OPTIONS", json.dumps(sorted(SAFE_OPTIONS)))
     with tempfile.NamedTemporaryFile(mode="w", suffix=".lean", encoding="utf-8") as f:
         f.write(script)

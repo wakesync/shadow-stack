@@ -41,6 +41,13 @@ are rejected. The pre-build syntax audit loads only `Init` and validated sysroot
 via `notation`, `infix` variants, `prefix`, `postfix`, `mixfix`,
 `declare_syntax_cat` or `binder_predicate`.
 
+Short built-in scoped names (`BitVec`, `Int`, `Do`, `Order`) are reserved even as user namespace suffixes.
+`SAFE_COMMANDS` limits parsed commands to proof declarations, scope management,
+attributes and options. The audit also checks declaration kinds, both sides of
+`in` and every command in `mutual`. `SAFE_ATTRIBUTES` permits only listed proof,
+simplifier and compiler hints, including for `local` and `scoped` attributes.
+Unknown commands, unlisted attributes and attribute removal fail before Lake builds.
+
 Supported `set_option` names (`SAFE_OPTIONS`) are limited to `maxHeartbeats`,
 `maxRecDepth`, `autoImplicit` and `warningAsError`. Leave at least one package
 `weakLeanArgs` or `moreLeanArgs` unset: a temporary sibling Lake config injects
