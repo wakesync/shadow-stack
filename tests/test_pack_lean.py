@@ -532,6 +532,9 @@ def test_round6(project: tuple[Path, list[list[str]]], monkeypatch: pytest.Monke
         'postfix:70 "zz" => Nat.succ',
         'binder_predicate x "zz" y => x = y',
         "example : True := by bv_decide?",
+        'def host : String := include_str "/etc/hostname"',
+        'import Std.Tactic.BVDecide\nexample : True := by bv_check "/etc/passwd"',
+        "def n : Nat := by_elab return Lean.mkNatLit 1",
         "set_option debug.skipKernelTC true",
         "set_option maxHeartbeats 400000 in " + marker.strip(),
     ]

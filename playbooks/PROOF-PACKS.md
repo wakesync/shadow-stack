@@ -41,7 +41,7 @@ are rejected. The pre-build syntax audit loads only `Init` and validated sysroot
 via `notation`, `infix` variants, `prefix`, `postfix`, `mixfix`,
 `declare_syntax_cat` or `binder_predicate`.
 
-Short built-in scoped names (`BitVec`, `Int`, `Do`, `Order`) are reserved even as user namespace suffixes.
+Short built-in scoped names (`BitVec`, `Int`, `Do`, `Order`) may not be opened or entered as namespaces (including nested).
 `SAFE_COMMANDS` limits parsed commands to proof declarations, scope management,
 attributes and options. The audit also checks declaration kinds, both sides of
 `in` and every command in `mutual`. `SAFE_ATTRIBUTES` permits only listed proof,
