@@ -1,71 +1,15 @@
+import tomllib
 from pathlib import Path
 
 from shadow_stack import arch
 
-MATRIX: dict[str, list[str]] = {
-    "__init__": [],
-    "arch": ["config"],
-    "attest": ["config", "patch_guard"],
-    "cache": ["config", "receipts", "toolchain"],
-    "cli": [
-        "__init__",
-        "cache",
-        "config",
-        "doom_loop",
-        "hygiene",
-        "patch_guard",
-        "registry",
-        "replay",
-        "runner",
-        "scaffold",
-        "spec_drift",
-        "vacuity",
-    ],
-    "config": ["registry"],
-    "contract_lock": ["cache", "config", "dafny_expr", "dafny_vacuity", "patch_guard"],
-    "dafny_expr": ["dafny_vacuity"],
-    "dafny_vacuity": ["dafny_expr"],
-    "doom_loop": ["config", "runner"],
-    "extensions": [
-        "arch",
-        "attest",
-        "cli",
-        "config",
-        "contract_lock",
-        "lanes",
-        "properties",
-        "receipts",
-        "registry",
-        "review_fsm",
-        "runner",
-        "sequence",
-        "spec_drift",
-        "structural",
-        "toolchain",
-        "wave",
-    ],
-    "hygiene": ["config"],
-    "lanes": ["wave"],
-    "packs": [],
-    "patch_guard": ["config"],
-    "properties": ["config", "replay"],
-    "receipts": ["cache", "config"],
-    "registry": ["config"],
-    "replay": ["cache", "config"],
-    "review_fsm": [],
-    "runner": ["cache", "config", "receipts", "toolchain", "vacuity"],
-    "scaffold": ["config", "runner"],
-    "schemas": [],
-    "sequence": ["patch_guard", "wave"],
-    "spec_drift": ["cache", "config"],
-    "structural": ["arch", "config", "patch_guard"],
-    "toolchain": ["config", "receipts"],
-    "vacuity": ["cache", "config", "dafny_vacuity"],
-    "wave": ["config", "patch_guard"],
-}
+MATRIX: dict[str, list[str]] = tomllib.loads(
+    (Path(__file__).resolve().parents[1] / "shadow-stack.toml").read_text(encoding="utf-8")
+)["arch"]["layers"]
 
 
 def test_package_matrix() -> None:
+    assert all("*" not in edges for edges in MATRIX.values())
     assert arch.check(Path(__file__).resolve().parents[1], {"layers": MATRIX}) == []
 
 
