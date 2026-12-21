@@ -18,7 +18,11 @@ def handle(args: argparse.Namespace, root: Path) -> int:
         cfg = load_config(
             root, Path(args.config).resolve() if getattr(args, "config", None) else None
         )
-        issues = docs_check.check_configured(root, cfg.sections["docs"])
+        data = cfg.sections["docs"]
+        if not data:
+            # Validate default paths as explicit inputs when the section is absent.
+            data = docs_check.settings(docs_check.settings({}, root), root)
+        issues = docs_check.check_configured(root, data)
         report = {"ok": not issues, "violations": issues}
     except (ValueError, RuntimeError, OSError, TypeError) as exc:
         report = {"ok": False, "error": str(exc)}

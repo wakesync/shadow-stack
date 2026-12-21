@@ -99,9 +99,10 @@ def mask(text: str) -> str:
         in_list = bool(LIST.match(line)) or (in_list and line[0].isspace())
         indented = (blank or indented) and not in_list and bool(re.match(r" {4}| {0,3}\t", line))
         blank = False
-        fence = FENCE.match(line)
+        fence = FENCE.match(line.lstrip(" \t") if in_list else line)
         if fence and (fence[1][0] == "~" or "`" not in fence[2]):
-            closing = re.compile(r" {0,3}" + fence[1][0] + f"{{{len(fence[1])},}}" + r"[ \t]*")
+            indent = r"[ \t]*" if in_list else r" {0,3}"
+            closing = re.compile(indent + fence[1][0] + f"{{{len(fence[1])},}}" + r"[ \t]*")
         lines.append("" if closing or indented else line)
     text = "\n".join(lines)
 
@@ -113,7 +114,7 @@ def mask(text: str) -> str:
     for token in reversed(tokens):
         if token[0].startswith("\n"):
             runs.clear()
-        elif token[0].startswith("`") and not escaped(text, token.start()):
+        elif token[0].startswith("`"):
             size = len(token[0])
             if size in runs:
                 ends[token.start()] = runs[size]
@@ -131,7 +132,7 @@ def mask(text: str) -> str:
             else:
                 blank_line = text.find("\n\n", token.end())
                 end = len(text) if blank_line < 0 else blank_line
-        elif start in ends:
+        elif start in ends and not escaped(text, start):
             end = ends[start]
         else:
             continue
@@ -176,14 +177,19 @@ def destination(text: str, start: int) -> tuple[str, int]:
         else:
             depth += int(c == "(") - int(c == ")")
         i += 1
+    if angle:
+        return "", i
     return text[start:i], i
 
 
 def links(text: str) -> Iterator[tuple[int, str]]:
     text = mask(text.replace("\r\n", "\n").replace("\r", "\n"))
+    skip_until = 0
     stack: list[int] = []
     for match in re.finditer(r"\[|\]|\n\n+", text):
         pos = match.start()
+        if pos < skip_until:
+            continue
         if match[0].startswith("\n"):
             stack.clear()
             continue
@@ -200,8 +206,9 @@ def links(text: str) -> Iterator[tuple[int, str]]:
             while offset < len(text) and text[offset].isspace():
                 offset += 1
             dest, end = destination(text, offset)
-            if not TITLE.match(text, end):
+            if not (title := TITLE.match(text, end)):
                 continue
+            skip_until = title.end()
         else:
             ref = REFERENCE.match(text, text.rfind("\n", 0, start) + 1)
             if not ref or ref.end() <= pos:

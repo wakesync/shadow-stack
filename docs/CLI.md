@@ -8,7 +8,7 @@ Every command, flag, and `shadow-stack.toml` table, checked against `src/shadow_
 - [Command index](#command-index)
 - [Core commands](#core-commands): `init`, `doctor`, `plan`, `gate`, `hygiene`, `vacuity`, `drift`, `contracts`, `replay`, `patch-guard`, `loop`
 - [Coordination commands](#coordination-commands): `wave`, `lane`, `sequence`, `review`, `waive`
-- [Wave 3 honesty packs](#wave-3-honesty-packs): `quint-pack`, `conform`, `lean-pack`, `dafny-pack`, `rust`, `structural`, `arch`, `verifier-intent`, `properties`
+- [Wave 3 honesty packs](#wave-3-honesty-packs): `quint-pack`, `conform`, `lean-pack`, `dafny-pack`, `rust`, `structural`, `arch`, `docs`, `verifier-intent`, `properties`
 - [Configuration reference](#configuration-reference)
 
 ## Global options and conventions
@@ -20,7 +20,7 @@ shadow-stack [--root DIR] [--config PATH] [--version] <command> ...
 - `--root` defaults to `.`. `--config` defaults to `<root>/shadow-stack.toml`. Both go before the command.
 - In a repo that pins dev tools with uv, run `uv run --locked shadow-stack ...` so the pinned `ruff`, `pyright`, `pytest` come first on `PATH`.
 - `init`, `gate --verify-receipt`, `lane`, and `properties` do not require `shadow-stack.toml`.
-- Missing or invalid required config exits `1`, usually with `config error:` on stderr. `doctor` reports it in its own output. `lean-pack`, `dafny-pack`, `structural`, `arch`, and `verifier-intent` emit JSON on stdout; `wave` and `sequence` print `<action>: ...` on stderr.
+- Missing or invalid required config exits `1`, usually with `config error:` on stderr. `doctor` reports it in its own output. `lean-pack`, `dafny-pack`, `structural`, `arch`, `docs`, and `verifier-intent` emit JSON on stdout; `wave` and `sequence` print `<action>: ...` on stderr.
 - The CLI suppresses bytecode writes. Use `doctor --fix` for existing cache artifacts.
 - Verdicts are `PASSED`, `FAILED`, or `INFRA_FAIL`. Missing tools, timeouts, unreadable input, and blocked dependencies are never passes.
 
@@ -544,6 +544,24 @@ fail_on_unused_edges = true
 __init__ = []
 cli = ["core"]                      # or ["*"] for any known layer
 core = []
+
+# Optional per-layer restrictions (examples)
+[arch.forbidden_imports]
+core = ["subprocess"]
+[arch.allowed_external_imports]
+core = ["time"]
+[arch.forbidden_loads]
+core = ["open"]
+[arch.forbidden_calls]
+core = ["time.time"]
+
+[docs]
+docs_dir = "docs"
+scan_paths = ["README.md", "CONTRIBUTING.md", "docs"]
+indexes = ["README.md", "CONTRIBUTING.md"]
+require_indexed = true
+ignore_unindexed = []
+fail_on_symlink = true
 
 [properties]
 enabled = ["exclusive_lease"]

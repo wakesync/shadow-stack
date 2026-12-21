@@ -126,7 +126,10 @@ def guards(tree: ast.Module, context: str, source: str, rel: Path, data: Table) 
         def resolve(self, node: ast.AST) -> str:
             if isinstance(node, ast.Name):
                 return self.names.get(
-                    node.id, "builtins." + node.id if node.id in loads or node.id in calls else ""
+                    node.id,
+                    "builtins." + node.id
+                    if node.id in loads or node.id in calls or f"builtins.{node.id}" in calls
+                    else "",
                 )
             if isinstance(node, ast.Attribute) and (base := self.resolve(node.value)):
                 return base + "." + node.attr
@@ -185,11 +188,22 @@ def guards(tree: ast.Module, context: str, source: str, rel: Path, data: Table) 
                 name = self.resolve(node)
                 if name.startswith("builtins.") and name[9:] in loads:
                     self.report(node.lineno, "forbidden load", name[9:])
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
+                self.names.pop(node.id, None)
             elif isinstance(node, ast.Name):
                 self.names[node.id] = ""
             self.generic_visit(node)
 
         visit_Attribute = visit_Name
+
+        def visit_MatchAs(self, node: ast.MatchAs | ast.MatchStar | ast.MatchMapping) -> None:
+            self.generic_visit(node)
+            name = node.rest if isinstance(node, ast.MatchMapping) else node.name
+            if name:
+                self.names[name] = ""
+
+        visit_MatchStar = visit_MatchAs
+        visit_MatchMapping = visit_MatchAs
 
         def visit_Assign(self, node: ast.Assign | ast.AnnAssign | ast.NamedExpr) -> None:
             value = ""

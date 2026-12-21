@@ -206,3 +206,38 @@ from asyncio import *
             "7: unapproved external import core -> asyncio",
         ]
     ]
+
+
+def test_deleted_bindings_and_canonical_calls(tmp_path: Path) -> None:
+    pkg = tmp_path / "src/shadow_stack"
+    pkg.mkdir(parents=True)
+    (pkg / "core.py").write_text("""open = lambda x: x; del open; open('x')
+try: del eval
+except NameError: pass
+eval('1')
+import builtins
+builtins.eval('2')
+""")
+    assert arch.check(
+        tmp_path,
+        dict(
+            layers={"core": []},
+            forbidden_loads={"core": ["open"]},
+            forbidden_calls={"core": ["builtins.eval"]},
+        ),
+    ) == [
+        "src/shadow_stack/core.py:1: forbidden load core -> open",
+        "src/shadow_stack/core.py:4: forbidden call core -> builtins.eval",
+        "src/shadow_stack/core.py:6: forbidden call core -> builtins.eval",
+    ]
+
+
+@pytest.mark.parametrize("pattern", ["time", "[*time]", "{**time}"])
+def test_pattern_bindings(tmp_path: Path, pattern: str) -> None:
+    pkg = tmp_path / "src/shadow_stack"
+    pkg.mkdir(parents=True)
+    (pkg / "core.py").write_text(f"import time\nmatch x:\n    case {pattern}: time.time()\n")
+    assert (
+        arch.check(tmp_path, dict(layers={"core": []}, forbidden_calls={"core": ["time.time"]}))
+        == []
+    )

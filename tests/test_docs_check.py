@@ -197,3 +197,58 @@ def test_decode(tmp_path: Path) -> None:
 def test_missing(tmp_path: Path, key: str) -> None:
     with pytest.raises(ConfigError, match=f"missing docs.{key}: typo.md"):
         docs_check.check(tmp_path, {key: "typo.md" if key == "docs_dir" else ["typo.md"]})
+
+
+def test_cli_without_docs(tmp_path: Path) -> None:
+    (tmp_path / "shadow-stack.toml").write_text("schema_version = 2\n")
+    cmd = [
+        sys.executable,
+        "-m",
+        "shadow_stack.cli",
+        "--root",
+        str(tmp_path),
+        "docs",
+        "check",
+        "--json",
+    ]
+    result = subprocess.run(cmd, capture_output=True)
+    assert result.returncode == 1 and b"Traceback" not in result.stderr
+    assert json.loads(result.stdout) == {"ok": False, "error": "missing docs.docs_dir: docs"}
+    (tmp_path / "docs").mkdir()
+    for name in ["README.md", "CONTRIBUTING.md"]:
+        (tmp_path / name).touch()
+    assert json.loads(subprocess.check_output(cmd)) == {"ok": True, "violations": []}
+
+
+def test_backslash_span_closers(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/real.md").touch()
+    (
+        tmp_path / "README.md"
+    ).write_text(r"""Avoid `\` in paths; see [missing](docs/missing.md) and `docs_dir`.
+See `\` in [real](docs/real.md) and `other`.
+See [escape `\`](docs/broken1.md) and [also `x`](docs/broken2.md).""")
+    assert docs_check.check(tmp_path, {}) == [
+        "README.md:1: broken local link: docs/missing.md",
+        "README.md:3: broken local link: docs/broken1.md",
+        "README.md:3: broken local link: docs/broken2.md",
+    ]
+
+
+@pytest.mark.parametrize(
+    "opening,closing", [("```markdown", "```"), ("~~~md", "~~~"), ("```", "````")]
+)
+def test_list_fences(opening: str, closing: str) -> None:
+    text = f"10. Step:\n\n    {opening}\n    first\n\n    [ex](missing.md)\n    {closing}\n[real](real.md)"
+    assert list(docs_check.links(text)) == [(8, "real.md")]
+
+
+def test_link_boundaries() -> None:
+    assert list(docs_check.links("[a](<missing)\n)")) == []
+    assert list(docs_check.links('[b](docs/ok.md "see [other](missing.md)")')) == [
+        (1, "docs/ok.md")
+    ]
+    assert list(docs_check.links("[![badge](badge.svg)](docs/guide.md)")) == [
+        (1, "badge.svg"),
+        (1, "docs/guide.md"),
+    ]
