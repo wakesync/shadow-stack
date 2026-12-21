@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "shadow-stack"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic development stack for coding agents: fail-closed gates, tamper-evident receipts, anti-vacuity checks, trace replay, and doom-loop circuit breakers."
 readme = "README.md"
 license = { text = "MIT" }
