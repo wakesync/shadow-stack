@@ -43,7 +43,7 @@ def test_index(tmp_path: Path) -> None:
     assert docs_check.check(tmp_path, {}) == [
         "docs/new.md: not linked from README.md, CONTRIBUTING.md"
     ]
-    assert docs_check.check(tmp_path, {"indexes": []})
+    assert docs_check.check(tmp_path, {"indexes": []}) == ["docs/new.md: not linked from any index"]
     assert docs_check.check(tmp_path, {"ignore_unindexed": ["docs/*.md"]}) == []
     assert docs_check.check(tmp_path, {"require_indexed": False}) == []
     (tmp_path / "README.md").write_text("[id]: docs/new.md")
@@ -55,8 +55,12 @@ def test_escape(tmp_path: Path) -> None:
     docs.mkdir()
     (docs / "link").symlink_to(tmp_path.parent)
     (tmp_path / "README.md").write_text("[a](docs/link)\n[b](%2e%2e/)")
-    assert len(docs_check.check(tmp_path, {})) == 3
-    assert len(docs_check.check(tmp_path, {"fail_on_symlink": False})) == 2
+    expected = [
+        "README.md:1: link escapes repository: docs/link",
+        "README.md:2: link escapes repository: ../",
+    ]
+    assert docs_check.check(tmp_path, {}) == [*expected, "docs/link: symlink not allowed"]
+    assert docs_check.check(tmp_path, {"fail_on_symlink": False}) == expected
     with pytest.raises(ConfigError):
         docs_check.settings({"scan_paths": ["docs/link/file"]}, tmp_path)
 
@@ -99,4 +103,97 @@ def test_cli(tmp_path: Path) -> None:
     cfg.write_text("schema_version = 2\n[docs]\ninvalid = true\n")
     result = subprocess.run(cmd, capture_output=True)
     assert result.returncode == 1
-    assert json.loads(result.stdout)["error"]
+    assert json.loads(result.stdout)["error"] == "invalid docs settings"
+
+
+def test_markdown_blocks(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/real.md").touch()
+    (tmp_path / "README.md").write_text("""- Guides
+    - [Real](docs/real.md)
+1. step
+
+    See [guide](missing.md).
+para
+    [a](a.md)
+```inline``` and [link](x.md)
+```
+```~
+[hidden](bad)
+````
+<!-- unclosed
+[hidden](bad)
+
+[shown](b.md)
+""")
+    assert docs_check.check(tmp_path, {}) == [
+        f"README.md:{line}: broken local link: {name}.md"
+        for line, name in [(16, "b"), (5, "missing"), (7, "a"), (8, "x")]
+    ]
+
+
+def test_inline() -> None:
+    text = r"""\` [escaped](one) `
+
+` [para](two)
+
+` [three](three)
+
+\\[even](four) \[odd](bad) \\`[hidden](bad)`
+[![badge](badge.svg)](docs/guide.md)
+[Array[int]](five)
+[multi
+line](six)
+[^n]: footnote
+[NOTE]: See the docs below.
+[2026-12-21]: Release summary
+[id]: seven (title)
+[x](docs\a.md)
+[not
+
+link](bad)"""
+    assert list(docs_check.links(text.replace("\n", "\r\n"))) == [
+        (1, "one"),
+        (3, "two"),
+        (5, "three"),
+        (7, "four"),
+        (8, "badge.svg"),
+        (8, "docs/guide.md"),
+        (9, "five"),
+        (10, "six"),
+        (15, "seven"),
+        (16, r"docs\a.md"),
+    ]
+
+
+@pytest.mark.parametrize("pattern", ["*.md", "**", "**/*.md", "[tw]??.md"])
+def test_recursive(tmp_path: Path, pattern: str) -> None:
+    root = tmp_path / "repo[1]_test"
+    folder = root / "docs/slices"
+    (folder / "deep").mkdir(parents=True)
+    (folder / "top.md").touch()
+    if "**" in pattern:
+        (folder / "deep/nested.md").touch()
+    assert docs_check.check(root, {"ignore_unindexed": ["docs/slices/" + pattern]}) == []
+
+
+def test_decode(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/guide.md").touch()
+    (tmp_path / "docs/bad.md").write_bytes(b"\xff")
+    (tmp_path / "README.md").write_text(
+        f"[a](../{tmp_path.name}/docs/guide.md)\n[b](%2f{tmp_path.as_posix()[1:]}/docs/guide.md)\n[c](%00)\n[d](C%3A/foo)"
+    )
+    assert docs_check.check(tmp_path, {"require_indexed": False}) == [
+        f"README.md:1: link escapes repository: ../{tmp_path.name}/docs/guide.md",
+        f"README.md:2: link escapes repository: {tmp_path}/docs/guide.md",
+        "README.md:3: broken local link: \0",
+        "README.md:4: link escapes repository: C:/foo",
+        "docs/bad.md: invalid UTF-8",
+    ]
+
+
+@pytest.mark.parametrize("key", ["docs_dir", "indexes", "scan_paths"])
+def test_missing(tmp_path: Path, key: str) -> None:
+    with pytest.raises(ConfigError, match=f"missing docs.{key}: typo.md"):
+        docs_check.check(tmp_path, {key: "typo.md" if key == "docs_dir" else ["typo.md"]})

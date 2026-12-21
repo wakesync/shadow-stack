@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from shadow_stack import registry, structural
+from shadow_stack.cache import compute_gate_input_digest
 from shadow_stack.config import load_config
 from test_patch_guard_v2 import git
 
@@ -153,3 +154,14 @@ def test_offline_pack_validation(tmp_path: Path, pack: str) -> None:
     else:
         report = json.loads(cli(f"{pack}-pack", "check", "--json", root=tmp_path, fails=True))
         assert not report["ok"] and "invalid proof setting: unknown" in report["findings"]
+
+
+@pytest.mark.parametrize("gate", ["lint", "types"])
+def test_stub_digest(tmp_path: Path, gate: str) -> None:
+    spec = load_config(ROOT).gates[gate]
+    stub = tmp_path / "src/pkg/a.pyi"
+    stub.parent.mkdir(parents=True)
+    stub.write_text("x: int")
+    before = compute_gate_input_digest(tmp_path, spec)
+    stub.write_text("x: str")
+    assert compute_gate_input_digest(tmp_path, spec).digest != before.digest

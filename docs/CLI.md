@@ -51,6 +51,7 @@ shadow-stack [--root DIR] [--config PATH] [--version] <command> ...
 | `rust` | Rust test, Clippy, Verus, Kani, DST evidence | `0` ok, `1` failed, `124` timeout, `127` missing tool |
 | `structural` | ast-grep / Opengrep rule packs | `0` ok, `1` otherwise |
 | `arch` | Two-sided architecture matrix | `0` ok, `1` otherwise |
+| `docs` | Local Markdown links and index coverage | `0` ok, `1` otherwise |
 | `verifier-intent` | Classify, create, verify frozen-path intent | `0` ok, `1` error |
 | `properties` | Solid Property Libraries | `0` ok, `1` otherwise |
 
@@ -301,6 +302,22 @@ shadow-stack arch check [--json]
 ```
 
 Each immediate module or directory under `src_root/package` is a layer. Fails on imports not allowed in `[arch.layers]`, on unknown modules (`fail_on_unknown`), and on allowed edges that are never used (`fail_on_unused_edges`). Static imports count, including inside functions; `.py` and `.pyi` only.
+
+Optional per-layer tables under `[arch]` map layer names to lists. `forbidden_imports`
+blocks modules and their descendants. `allowed_external_imports` permits only listed
+external top-level packages; `__future__` is automatically allowed unless explicitly
+forbidden. `forbidden_loads` blocks builtin references. `forbidden_calls` accepts
+builtin names and canonical import targets such as `datetime.datetime.now` and
+`time.time`, including simple aliases. These are static checks, not runtime enforcement.
+
+### `shadow-stack docs check [--json]`
+
+Checks local Markdown links in `[docs]` `scan_paths` and `indexes`. Exit 0 means
+no violations. Configured paths must exist and be repository-relative. With
+`require_indexed = true`, Markdown pages under `docs_dir` must appear in at least
+one index unless matched by an `ignore_unindexed` repository-relative glob
+(`**` spans directories). `fail_on_symlink` rejects symlinks during traversal
+and link checks. Repository escapes always fail.
 
 ### `shadow-stack verifier-intent`
 

@@ -18,7 +18,7 @@ def handle(args: argparse.Namespace, root: Path) -> int:
         cfg = load_config(
             root, Path(args.config).resolve() if getattr(args, "config", None) else None
         )
-        issues = docs_check.check(root, cfg.sections["docs"])
+        issues = docs_check.check_configured(root, cfg.sections["docs"])
         report = {"ok": not issues, "violations": issues}
     except (ValueError, RuntimeError, OSError, TypeError) as exc:
         report = {"ok": False, "error": str(exc)}

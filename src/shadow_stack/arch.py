@@ -111,52 +111,165 @@ def imports(file: Path, base: Path, known: set[str], tree: ast.Module) -> list[t
     return found
 
 
-def call_names(func: ast.expr, aliases: dict[str, set[str]]) -> set[str]:
-    suffix = ""
-    while isinstance(func, ast.Attribute):
-        suffix = "." + func.attr + suffix
-        func = func.value
-    if not isinstance(func, ast.Name):
-        return set()
-    return {name + suffix for name in {func.id, *aliases.get(func.id, set())}}
-
-
 def guards(tree: ast.Module, context: str, source: str, rel: Path, data: Table) -> list[str]:
     banned: list[str] = data["forbidden_imports"].get(source, [])
     allowed: list[str] | None = data["allowed_external_imports"].get(source)
     loads: list[str] = data["forbidden_loads"].get(source, [])
     calls: set[str] = set(data["forbidden_calls"].get(source, []))
-    aliases: dict[str, set[str]] = {}
     issues: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in loads:
-            issues.add(f"{rel}:{node.lineno}: forbidden load {source} -> {node.id}")
-        if not isinstance(node, (ast.Import, ast.ImportFrom)):
-            continue
-        module = (
-            resolve_name("." * node.level + (node.module or ""), context)
-            if isinstance(node, ast.ImportFrom)
-            else ""
-        )
-        for item in node.names:
-            target = f"{module}.{item.name}" if module else item.name
-            top = target.partition(".")[0]
-            if item.asname or module:
-                names = aliases.setdefault(item.asname or item.name, set())
-                names.add(target)
-                if module:
-                    names.add(item.name)
-            blocked = [n for n in banned if target == n or target.startswith(n + ".")]
-            if blocked:
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.names: dict[str, str] = {}
+            self.outer: dict[str, str] | None = None
+
+        def resolve(self, node: ast.AST) -> str:
+            if isinstance(node, ast.Name):
+                return self.names.get(
+                    node.id, "builtins." + node.id if node.id in loads or node.id in calls else ""
+                )
+            if isinstance(node, ast.Attribute) and (base := self.resolve(node.value)):
+                return base + "." + node.attr
+            return ""
+
+        def report(self, line: int, kind: str, name: str) -> None:
+            issues.add(f"{rel}:{line}: {kind} {source} -> {name}")
+
+        def visit_Import(self, node: ast.Import | ast.ImportFrom) -> None:
+            module = (
+                resolve_name("." * node.level + (node.module or ""), context)
+                if isinstance(node, ast.ImportFrom)
+                else ""
+            )
+            for item in node.names:
+                target = f"{module}.{item.name}" if module else item.name
+                top = target.partition(".")[0]
+                star = item.name == "*"
+                if not star and module != "__future__":
+                    self.names[item.asname or (item.name if module else top)] = (
+                        target if module or item.asname else top
+                    )
+                if module == "builtins" and (item.name in loads or (star and loads)):
+                    self.report(node.lineno, "forbidden load", item.name)
+                blocked = {n for n in banned if target == n or target.startswith(n + ".")}
+                if star:
+                    blocked.update(
+                        n
+                        for n in calls.union(banned)
+                        if n == module
+                        or n.startswith(module + ".")
+                        or (module == "builtins" and "." not in n)
+                    )
                 for name in blocked:
-                    issues.add(f"{rel}:{node.lineno}: forbidden import {source} -> {name}")
-            elif allowed is not None and top != data["package"] and top not in allowed:
-                issues.add(f"{rel}:{node.lineno}: unapproved external import {source} -> {top}")
-    if calls:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                for name in calls & call_names(node.func, aliases):
-                    issues.add(f"{rel}:{node.lineno}: forbidden call {source} -> {name}")
+                    self.report(node.lineno, "forbidden import", name)
+                if (
+                    (not blocked or star)
+                    and allowed is not None
+                    and top not in (data["package"], "__future__")
+                    and top not in allowed
+                ):
+                    self.report(node.lineno, "unapproved external import", top)
+
+        visit_ImportFrom = visit_Import
+
+        def visit_Call(self, node: ast.Call) -> None:
+            name = self.resolve(node.func)
+            if name in calls and "." in name:
+                self.report(node.lineno, "forbidden call", name)
+            if name.startswith("builtins.") and name[9:] in calls:
+                self.report(node.lineno, "forbidden call", name[9:])
+            self.generic_visit(node)
+
+        def visit_Name(self, node: ast.Name | ast.Attribute) -> None:
+            if isinstance(node.ctx, ast.Load):
+                name = self.resolve(node)
+                if name.startswith("builtins.") and name[9:] in loads:
+                    self.report(node.lineno, "forbidden load", name[9:])
+            elif isinstance(node, ast.Name):
+                self.names[node.id] = ""
+            self.generic_visit(node)
+
+        visit_Attribute = visit_Name
+
+        def visit_Assign(self, node: ast.Assign | ast.AnnAssign | ast.NamedExpr) -> None:
+            value = ""
+            if node.value:
+                self.visit(node.value)
+                value = self.resolve(node.value)
+            if isinstance(node, ast.AnnAssign):
+                self.visit(node.annotation)
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                self.visit(target)
+                if isinstance(target, ast.Name):
+                    self.names[target.id] = value
+
+        visit_AnnAssign = visit_Assign
+        visit_NamedExpr = visit_Assign
+
+        def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+            if node.type:
+                self.visit(node.type)
+            if node.name:
+                self.names[node.name] = ""
+            for stmt in node.body:
+                self.visit(stmt)
+
+        def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
+            self.visit(node.iter)
+            self.visit(node.target)
+            for stmt in node.body + node.orelse:
+                self.visit(stmt)
+
+        visit_AsyncFor = visit_For
+
+        def child(self) -> "Visitor":
+            visitor = Visitor()
+            visitor.names = (self.names if self.outer is None else self.outer).copy()
+            return visitor
+
+        def visit_FunctionDef(
+            self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda
+        ) -> None:
+            body = [node.body] if isinstance(node, ast.Lambda) else node.body
+            for part in ast.iter_child_nodes(node):
+                if part not in body:
+                    self.visit(part)
+            if not isinstance(node, ast.Lambda):
+                self.names[node.name] = ""
+            child = self.child()
+            if isinstance(node, ast.ClassDef):
+                child.outer = child.names.copy()
+            else:
+                for arg in ast.iter_child_nodes(node.args):
+                    if isinstance(arg, ast.arg):
+                        child.names[arg.arg] = ""
+            for part in body:
+                child.visit(part)
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+        visit_ClassDef = visit_FunctionDef
+        visit_Lambda = visit_FunctionDef
+
+        def visit_ListComp(
+            self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
+        ) -> None:
+            child = self.child()
+            for i, gen in enumerate(node.generators):
+                (child if i else self).visit(gen.iter)
+                child.visit(gen.target)
+                for condition in gen.ifs:
+                    child.visit(condition)
+            if isinstance(node, ast.DictComp):
+                child.visit(node.key)
+                child.visit(node.value)
+            else:
+                child.visit(node.elt)
+
+        visit_SetComp = visit_ListComp
+        visit_DictComp = visit_ListComp
+        visit_GeneratorExp = visit_ListComp
+
+    Visitor().visit(tree)
     return sorted(issues)
 
 

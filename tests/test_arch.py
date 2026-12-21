@@ -87,7 +87,7 @@ uuid.uuid4()
             forbidden_imports={"core": ["os", "asyncio.subprocess", "shadow_stack.peer"]},
             allowed_external_imports={"core": ["time", "datetime", "uuid", "json"]},
             forbidden_loads={"core": ["open", "eval"]},
-            forbidden_calls={"core": ["time.time", "datetime.now", "uuid.uuid4"]},
+            forbidden_calls={"core": ["time.time", "datetime.datetime.now", "uuid.uuid4"]},
         ),
     )
     assert result == sorted(
@@ -98,9 +98,9 @@ uuid.uuid4()
             "3: forbidden import core -> shadow_stack.peer",
             "5: unapproved external import core -> requests",
             "6: forbidden load core -> eval",
-            "7: forbidden load core -> open",
+            "7: forbidden load core -> eval",
             "9: forbidden call core -> time.time",
-            "11: forbidden call core -> datetime.now",
+            "11: forbidden call core -> datetime.datetime.now",
             "13: forbidden call core -> time.time",
             "15: forbidden call core -> time.time",
             "17: forbidden call core -> uuid.uuid4",
@@ -124,3 +124,85 @@ uuid.uuid4()
 def test_guard_validation(tmp_path: Path, key: str, value: object) -> None:
     with pytest.raises(ConfigError):
         arch.settings({"layers": {"core": []}, key: value}, tmp_path)
+
+
+def test_scoped_calls(tmp_path: Path) -> None:
+    pkg = tmp_path / "src/shadow_stack"
+    pkg.mkdir(parents=True)
+    (pkg / "core.py").write_text("""import datetime; datetime.datetime.now()
+import datetime as dt; dt.datetime.now()
+from datetime import datetime; datetime.now()
+from datetime import datetime as dt; dt.now()
+from my_pure_clock import datetime as clk; clk.now()
+def pure(datetime): return datetime.now()
+def f1(): from time import time as x
+def f2(): x = lambda: 1; x()
+import time; fn = time.time; fn()
+mod = time; mod.time()
+async def f(time): time.time()
+(lambda time: time.time())(None)
+[time.time() for time in objects]
+class C:
+ time = clock
+ time.time()
+ def method(self): time.time()
+def local():
+ for time in objects: time.time()
+ with ctx as dt: dt.now()
+ try: pass
+ except Exception as datetime: datetime.now()
+ def eval(): pass
+ eval()
+eval()
+import builtins as b; b.eval()
+from builtins import eval as e; e()
+""")
+    assert arch.check(
+        tmp_path,
+        dict(
+            layers={"core": []},
+            forbidden_calls={"core": ["datetime.datetime.now", "time.time", "eval"]},
+        ),
+    ) == sorted(
+        f"src/shadow_stack/core.py:{i}: forbidden call core -> {target}"
+        for target, lines in [
+            ("datetime.datetime.now", [1, 2, 3, 4]),
+            ("time.time", [9, 10, 17]),
+            ("eval", [25, 26, 27]),
+        ]
+        for i in lines
+    )
+
+
+def test_star_and_builtins(tmp_path: Path) -> None:
+    pkg = tmp_path / "src/shadow_stack"
+    pkg.mkdir(parents=True)
+    (pkg / "core.py").write_text("""from __future__ import annotations
+import builtins; builtins.open
+import builtins as b; b.open
+from builtins import open as f
+from builtins import *
+from time import *
+from asyncio import *
+""")
+    assert arch.check(
+        tmp_path,
+        dict(
+            layers={"core": []},
+            forbidden_calls={"core": ["time.time"]},
+            forbidden_imports={"core": ["asyncio.subprocess"]},
+            forbidden_loads={"core": ["open"]},
+            allowed_external_imports={"core": ["builtins", "time"]},
+        ),
+    ) == [
+        "src/shadow_stack/core.py:" + msg
+        for msg in [
+            "2: forbidden load core -> open",
+            "3: forbidden load core -> open",
+            "4: forbidden load core -> open",
+            "5: forbidden load core -> *",
+            "6: forbidden import core -> time.time",
+            "7: forbidden import core -> asyncio.subprocess",
+            "7: unapproved external import core -> asyncio",
+        ]
+    ]
