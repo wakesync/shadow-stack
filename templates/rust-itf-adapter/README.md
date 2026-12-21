@@ -1,0 +1,2 @@
+# ITF counter adapter
+Copy this crate and build with `cargo build`. Configure the replay command as the binary path (replay appends the trace path). Run with a trace such as `{"states":[{"count":{"#bigint":"1"}}]}`. Unset REPLAY_MUTANT for baseline; `increment` should die on `CountMatches`. Unknown mutants and input errors are setup failures (127). Step indexes start at zero. Replace Counter with your system and dispatch, keeping malformed inputs separate from invariant failures. Tagged helpers borrow values without flattening sets, tuples or non-string keys.

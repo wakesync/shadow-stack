@@ -1,0 +1,6 @@
+Checking harness a...
+warning: using stub
+VERIFICATION:- SUCCESSFUL
+Checking harness b...
+VERIFICATION:- SUCCESSFUL
+Complete - 2 successfully verified harnesses, 0 failures, 2 total.
