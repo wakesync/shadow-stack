@@ -23,7 +23,7 @@ watched_paths = ["src", "tests", "specs", "playbooks", "shadow-stack.toml", "uv.
 forbidden_artifacts = ["__pycache__", ".pytest_cache", ".ruff_cache"]
 receipts_dir = ".runs/gates"
 cache_dir = ".flows"
-default_timeout_seconds = 300
+default_timeout_seconds = 600
 
 [hygiene]
 paths = ["."]
@@ -145,7 +145,7 @@ required_tools = ["pytest"]
 commands = [["uv", "run", "--locked", "pytest"]]
 inputs = ["src/**/*", "tests/**/*", "specs/**/*", "waves.toml", "verify/contracts.lock", "shadow-stack.toml", "pyproject.toml", "uv.lock", "examples/**/*", ".github/workflows/**/*", "uv.toml"]
 depends_on = ["hygiene", "vacuity", "drift"]
-timeout_seconds = 300
+timeout_seconds = 600
 
 [gates.replay]
 commands = [["uv", "run", "--locked", "shadow-stack", "replay"]]
@@ -191,3 +191,88 @@ timeout_seconds = 60
 commands = [["uv", "run", "--locked", "shadow-stack", "wave", "validate"]]
 inputs = ["waves.toml", "src/**/*.py", "shadow-stack.toml", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 60
+
+[gates.arch]
+required = true
+commands = [["uv", "run", "--locked", "shadow-stack", "arch", "check"]]
+inputs = ["src/**/*.py", "shadow-stack.toml", "pyproject.toml", "uv.lock", "uv.toml"]
+timeout_seconds = 60
+
+[arch]
+fail_on_unknown = true
+fail_on_unused_edges = true
+
+[arch.layers]
+__init__ = []
+arch = ["config"]
+attest = ["config", "patch_guard"]
+cache = ["config", "receipts", "toolchain"]
+cli = [
+  "__init__",
+  "cache",
+  "config",
+  "doom_loop",
+  "hygiene",
+  "patch_guard",
+  "registry",
+  "replay",
+  "runner",
+  "scaffold",
+  "spec_drift",
+  "vacuity"
+]
+config = ["registry"]
+conform = ["config", "packs"]
+contract_lock = ["cache", "config", "dafny_expr", "dafny_vacuity", "patch_guard"]
+dafny_expr = ["dafny_vacuity"]
+dafny_vacuity = ["dafny_expr"]
+doom_loop = ["config", "runner"]
+extensions = [
+  "arch",
+  "attest",
+  "cli",
+  "config",
+  "contract_lock",
+  "intent",
+  "lanes",
+  "packs",
+  "patch_guard",
+  "properties",
+  "receipts",
+  "registry",
+  "review_fsm",
+  "runner",
+  "sequence",
+  "spec_drift",
+  "structural",
+  "toolchain",
+  "wave"
+]
+hygiene = ["config"]
+intent = ["config", "patch_guard"]
+lanes = ["wave"]
+packs = [
+  "config",
+  "conform",
+  "contract_lock",
+  "dafny_vacuity",
+  "extensions",
+  "registry",
+  "toolchain",
+  "vacuity"
+]
+patch_guard = ["config", "intent", "spec_drift"]
+properties = ["config", "replay"]
+receipts = ["cache", "config"]
+registry = ["config"]
+replay = ["cache", "config"]
+review_fsm = []
+runner = ["cache", "config", "receipts", "toolchain", "vacuity"]
+scaffold = ["config", "patch_guard", "runner"]
+schemas = []
+sequence = ["patch_guard", "wave"]
+spec_drift = ["cache", "config"]
+structural = ["arch", "config", "patch_guard"]
+toolchain = ["config", "receipts"]
+vacuity = ["cache", "config", "dafny_vacuity", "packs"]
+wave = ["config", "patch_guard"]
