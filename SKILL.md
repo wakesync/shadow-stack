@@ -13,7 +13,7 @@ Full command and config reference: <https://github.com/wakesync/shadow-stack/blo
 
 1. Never weaken a gate, invariant, assertion, or test to turn a verdict green. Never add `skip`, `xfail`, `.only`, `assume false`, `{:verify false}`, `{:axiom}`, `sorry`, or scanner suppressions to get past a check.
 2. Never edit a frozen path (`[patch_guard].frozen_paths`) unless the human explicitly asked for that change. If a fix seems to require it, stop and escalate.
-3. Never claim done without `gate all` passing AND `gate --verify-receipt` succeeding. Cite the receipt path.
+3. Never claim done without `gate all` passing on a clean, committed tree AND `gate --verify-receipt` succeeding. Cite the receipt path.
 4. `INFRA_FAIL` is not a flaky pass. Fix the tool, path, or environment; do not retry blindly.
 5. When `loop record` exits `2`, stop and escalate with the receipt path, diff hash, and failure signatures.
 6. Keep diffs clean: no secrets, no absolute home paths, no em dashes, no private hostnames.
@@ -39,7 +39,7 @@ In repos that pin Shadow Stack as a dev dependency, prefix commands with `uv run
 4. Edit `[gates.test]` to the real test command. Give every gate tight `inputs` globs.
 5. Add a `[patch_guard]` table and freeze the oracles: tests or test vectors, `specs/traces/**`, `.github/workflows/**`, any rule pack and `verify/**`. Add a `[gates.patch_guard]` gate running `shadow-stack patch-guard` with `allow_cache = false`.
 6. For stateful protocols, write the invariant first (`playbooks/SPEC-TO-CODE.md`) with a `covered_files` and `last_checked_digest` header.
-7. Wire CI (see **Anti-drift contract**). Run `shadow-stack doctor`, then the agent loop until the receipt verifies.
+7. Wire CI (see **Anti-drift contract**). Run `shadow-stack doctor`, then check locally with `shadow-stack gate all`. Commit the setup (get human authorization first if required) and rerun the gates on the clean tree before verifying the receipt.
 
 ## Adopt an existing repo (incrementally)
 
@@ -50,7 +50,7 @@ Do not rewrite their CI or reorganize their tests. Wrap first, ratchet later.
 3. Run `shadow-stack hygiene` and `shadow-stack vacuity`. Fix real findings. For legacy findings you cannot fix now, open tickets and report them; do not widen `denylist` or disable rules.
 4. Freeze only the oracles the team already trusts. Add `patch_guard`.
 5. Add specs, `drift`, `contracts`, and `replay` only for the one or two protocols that keep breaking. Add `[[structural]]` with `rules/anti-cheat` and `[arch]` once the baseline is green.
-6. Turn on `strict = true` once `shadow-stack doctor` is clean. Hand the human a short list of what is enforced now and what is deferred.
+6. Once `shadow-stack doctor` is clean, add `schema_version = 2` and `strict = true` at the top of `shadow-stack.toml`. Hand the human a short list of what is enforced now and what is deferred.
 
 ## Anti-drift contract (after setup)
 
@@ -64,12 +64,14 @@ Set these up so the gates outlive the session that installed them:
    with `SHADOW_STACK_PATCH_GUARD_BASE` set to the trusted base commit. If the repo has a local `scripts/gate.py` or Makefile gate chain, move its commands into `[gates.*]` and make the script call `shadow-stack gate` (or delete it). Never maintain two gate definitions.
 2. **Two-sided arch matrix.** Declare every layer and allowed edge in `[arch]`; keep `fail_on_unknown` and `fail_on_unused_edges` at `true`. Run `shadow-stack arch check`.
 3. **Digest anchors and locks.** Every spec has `covered_files` plus an anchor. After intentionally changing covered code, re-verify the spec, then update the anchor from `shadow-stack drift --print-digests`. Pin formal statements with `shadow-stack contracts lock` (reviewed changes only) and gate on `shadow-stack contracts check`.
-4. **Freeze the verifiers.** Add rule packs, `verify/contracts.lock`, and registries to `frozen_paths`. Substantive changes go through `shadow-stack verifier-intent classify|create|verify` with a trusted approver, never through `--allow-frozen` in CI.
+4. **Freeze the verifiers.** Add rule packs, `verify/contracts.lock`, and registries to `frozen_paths`. Follow the repo’s frozen-path approval process, never `--allow-frozen` in CI. Optional `verifier-intent` approvals require trusted approvers in `[patch_guard].intent_approvers`.
 5. **Codify, then delete prose.** When an `AGENTS.md` or review-checklist rule becomes a gate or structural rule, delete the prose so there is one source of truth.
 
 ## The agent loop
 
-Run this for every task, every iteration:
+While editing, run `shadow-stack gate all`. Record failed runs with the `loop record` command below. Do not record a dirty pass: verification rejects it, and `loop record` escalates with `ESCALATE_MISSING_RECEIPT` (exit `2`).
+
+For final evidence, commit the changes (ask the human first if authorization is required). Confirm `git status --short` is empty, then generate a fresh receipt and verify it:
 
 ```bash
 shadow-stack gate all
@@ -79,7 +81,7 @@ shadow-stack loop record --task "$TASK" --author-family "$MY_MODEL_FAMILY"
 
 Read the `loop record` JSON:
 
-- `COMPLETE` (exit `0`): receipt passed. Report the receipt path and request review from `shadow-stack loop next-reviewer --task "$TASK" --author-family "$MY_MODEL_FAMILY"`.
+- `COMPLETE` (exit `0`): receipt passed. Report the receipt path and request review from the family printed by `shadow-stack loop next-reviewer --task "$TASK" --author-family "$MY_MODEL_FAMILY"`. If blank, ask the human for an independent reviewer.
 - `CONTINUE` (exit `0`): fix the specific failing gates named in `failure_signatures`. Change the implementation, not the oracle.
 - `ESCALATE_*` (exit `2`): stop. Report the decision, `reason`, receipt path, `diff_hash`, and signatures to the human. Do not submit the same diff again.
 
@@ -95,7 +97,8 @@ Useful single-gate commands while iterating: `shadow-stack gate <target>`, `shad
 
 ## Before handing off
 
-- [ ] `shadow-stack gate all` printed `verdict: PASSED`.
+- [ ] Changes committed with any required human authorization; working tree clean.
+- [ ] A fresh `shadow-stack gate all` printed `verdict: PASSED`.
 - [ ] `shadow-stack gate --verify-receipt .runs/gates/latest.json` printed `receipt verification PASSED`.
 - [ ] `shadow-stack loop record` returned `COMPLETE`.
 - [ ] No frozen path, gate, rule, or invariant was weakened. No waivers added without the human asking (`shadow-stack waive` needs a reason and expiry and is visible in receipts).

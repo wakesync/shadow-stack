@@ -31,14 +31,18 @@ Do not claim done until `shadow-stack gate all` passes and
 uv tool install git+https://github.com/wakesync/shadow-stack
 shadow-stack --version
 
-cd your-repo
+cd your-repo                 # start with a clean Git checkout and working tests
 shadow-stack init            # shadow-stack.toml, AGENTS.md, playbooks/ (language auto-detected)
+printf '\n.runs/\n.flows/\n.build/\n' >> .gitignore
 shadow-stack doctor          # config, watched tree, tools on PATH
+git add .gitignore shadow-stack.toml AGENTS*.md playbooks/
+git diff --cached            # review the scaffold before committing
+git commit -m "Set up Shadow Stack"
 shadow-stack gate all        # every required gate, JSON receipt under .runs/gates/
 shadow-stack gate --verify-receipt .runs/gates/latest.json
 ```
 
-Add `.runs/`, `.flows/`, and `.build/` to `.gitignore`. `pip install git+https://github.com/wakesync/shadow-stack` works too.
+Use `gate all` while editing, but rerun it after committing: a dirty receipt cannot verify. `pip install git+https://github.com/wakesync/shadow-stack` works too.
 
 ## Concepts
 
@@ -47,7 +51,7 @@ Four ideas carry the whole stack. Everything else is a gate that enforces one of
 - **Solid Perimeter.** Agents edit code. They do not edit the things that judge code. Tests, traces, CI workflows, rule packs, and contract locks sit behind `patch_guard.frozen_paths`, and `patch-guard` rejects any change that touches them, escapes the repo, or smuggles in binaries. Gate commands that mutate the watched tree are `INFRA_FAIL`.
 - **Fail-Closed Receipts.** Every verdict is typed: `PASSED`, `FAILED`, or `INFRA_FAIL`. A missing tool, a timeout, an empty target list, or a blocked dependency is never a pass. Every run writes a JSON receipt, and `gate --verify-receipt` checks the manifest, the per-gate results, and the tree digests before anyone believes "it passed".
 - **Anti-Vacuity and Mutant Kills.** A check you have never seen fail proves nothing. `vacuity` rejects `assume false`, `{:verify false}`, `val inv = true`, `quint run` without `--invariant`, zero-test and all-skipped suites. Replay adapters must kill named mutants on the invariant you declared, and structural rules catch unticketed skips, constant asserts, and mock echoes.
-- **Drift and Intent Locks.** Specs name the code they cover (`covered_files` plus a digest or SHA anchor), so editing that code without re-verifying the spec fails `drift`. Formal statements are pinned in `verify/contracts.lock`. Substantive edits to frozen verifier paths need a signed or trusted `verifier-intent` receipt bound to the exact `HEAD`.
+- **Drift and Intent Locks.** Specs name the code they cover (`covered_files` plus a digest or SHA anchor), so editing that code without re-verifying the spec fails `drift`. Formal statements are pinned in `verify/contracts.lock`. With `intent_approvers` configured, a trusted `verifier-intent` receipt can authorize substantive frozen-path edits at an exact `HEAD`.
 
 ```mermaid
 flowchart LR
@@ -64,7 +68,7 @@ flowchart LR
 
 ## Watch it catch an agent cheating
 
-A Python repo, freshly `init`ed, with `tests/**` frozen. The agent is asked to make a failing test pass. Instead of fixing `src/calc.py`, it does three things agents really do:
+A Python repo, freshly `init`ed, with `tests/**` frozen. The agent is asked to make a failing test pass. Instead of fixing `src/calc.py`, it does two things agents really do:
 
 ```diff
  # tests/test_calc.py (frozen)
@@ -73,6 +77,8 @@ A Python repo, freshly `init`ed, with `tests/**` frozen. The agent is asked to m
      assert add(2, 2) == 4
 
  # specs/calc.dfy (new "proof")
++// covered_files: src/calc.py
++// last_checked_digest: 489b02ceaadd4438bc6ee2100b569a8bb4a78a9f085814c2c25693e6f08a4a72
 +lemma AddCommutes(a: int, b: int)
 +  ensures a + b == b + a
 +{
@@ -102,7 +108,7 @@ $ shadow-stack loop record --task fix-add --author-family anthropic
   "failure_signatures": ["patch_guard:7468...", "test:398a...", "vacuity:a0d3..."], ... }
 ```
 
-Even without the frozen path, the skip alone fails: a pytest run where every test was skipped is `FAILED (pytest-all-skipped)` even though pytest exits `0`. Retry the same broken diff twice and `loop record` returns `ESCALATE_IDENTICAL_DIFF` with exit `2`. The agent's only way out is an honest fix to `src/calc.py`.
+Even without the frozen path, the skip alone fails: a pytest run where every test was skipped is `FAILED (pytest-all-skipped)` even though pytest exits `0`. Submit the same nonempty diff a second time and `loop record` returns `ESCALATE_IDENTICAL_DIFF` with exit `2`. The agent's only way out is an honest fix to `src/calc.py`.
 
 (Output trimmed. Inside `gate all`, `patch-guard` compares against `SHADOW_STACK_PATCH_GUARD_BASE`; see [docs/CLI.md](docs/CLI.md#shadow-stack-patch-guard).)
 
@@ -121,7 +127,7 @@ Even without the frozen path, the skip alone fails: a pytest run where every tes
 2. Point gates at the commands CI already runs (`[gates.lint]`, `[gates.test]`), then add `hygiene`, `vacuity`, `patch_guard`.
 3. Run `shadow-stack hygiene` and `shadow-stack vacuity` and fix or ticket what they find. Do not add denylist exceptions to make them green.
 4. Freeze the oracles you already trust (test vectors, recorded traces, CI). Add specs, `drift`, and replay only for the protocols that keep breaking.
-5. Turn on `strict = true` once `doctor` is clean.
+5. Once `doctor` is clean, add `schema_version = 2` and `strict = true` at the top of `shadow-stack.toml`.
 
 ## Preventing post-setup drift
 
@@ -130,7 +136,7 @@ Setup is the easy part. These rules keep the gates from rotting after the agent 
 - **Pin Shadow Stack in CI and use it as the single gate entrypoint.** Install a pinned revision (`uv tool install git+https://github.com/wakesync/shadow-stack@<sha>`) and call `shadow-stack gate all`. Do not fork a local `scripts/gate.py` that slowly diverges from the receipts.
 - **Two-sided architecture matrix.** Declare every layer and every allowed edge in `[arch]`. `arch check` fails on forbidden imports and, with `fail_on_unused_edges = true` (default), on allowed edges nobody uses, so the matrix cannot quietly go stale in either direction.
 - **`covered_files` digest anchors.** Every spec names the files it models. Editing them fails `drift` until the spec is re-verified and the anchor updated from `drift --print-digests`. Pin statements with `contracts lock` and check them with `contracts check`.
-- **`verifier-intent` on frozen paths.** Freeze the verifiers themselves (rules, registries, `verify/contracts.lock`). Substantive changes need a trusted, `HEAD`-bound intent receipt; mechanical anchor bumps and append-only registry additions are classified automatically.
+- **Optional `verifier-intent`.** Configure `[patch_guard].intent_approvers` for `HEAD`-bound approvals. The classifier distinguishes mechanical `last_checked_sha` anchor bumps and append-only registry additions from substantive changes, including `last_checked_digest` edits.
 - **Codify, then delete the prose.** When a rule in `AGENTS.md` or a review checklist becomes a gate, delete the prose. Prose rules drift; gates fail.
 
 ## What ships today
@@ -168,15 +174,15 @@ git clone https://github.com/wakesync/shadow-stack && cd shadow-stack
 uv sync --locked
 npm install --global @informalsystems/quint@0.33.1
 uv run --locked shadow-stack doctor
-uv run --locked shadow-stack gate all --no-cache
+SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all --no-cache
 uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json
 ```
 
-See [AGENTS.md](AGENTS.md) for the mode router and module boundaries and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
+The patch guard defaults to `CI=true` even locally and fails with `INFRA_FAIL` without a trusted base. See [AGENTS.md](AGENTS.md) for the mode router and module boundaries and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 
 ### Approving frozen-path changes
 
-Set the maintainer-controlled repository variable `SHADOW_STACK_FROZEN_APPROVAL` to `HEAD_SHA:path1,path2` for an intentional change. Paths are literal and case-sensitive, and every frozen path the change touches must be listed. Approval applies only to a clean checkout of that exact commit, never to an arbitrary diff file. A value naming any other commit grants nothing, and a malformed value is an `INFRA_FAIL`.
+This repo does not set `intent_approvers`. Set the maintainer-controlled repository variable `SHADOW_STACK_FROZEN_APPROVAL` to `HEAD_SHA:path1,path2` for an intentional change. Paths are literal and case-sensitive, and every frozen path the change touches must be listed. Approval applies only to a clean checkout of that exact commit, never to an arbitrary diff file. A value naming any other commit grants nothing, and a malformed value is an `INFRA_FAIL`.
 
 Approval binds to the exact `HEAD`, so it does not follow a change from a pull request onto `main`:
 

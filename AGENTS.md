@@ -11,12 +11,14 @@ uv run --locked shadow-stack plan --json --explain-cache
 uv run --locked shadow-stack wave validate
 uv run --locked shadow-stack wave check <SLICE> --head HEAD
 uv run --locked shadow-stack lane status --json
-uv run --locked shadow-stack gate all --no-cache
+SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all --no-cache
 uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json
 uv run --locked shadow-stack loop record --task <ID> --author-family <family>
 ```
 
-Respect `waves.toml` ownership and acquire a lane before edits. Run `contracts lock` only for reviewed statement changes and inspect the diff. Record attested builder and independent reviewer receipts with `review record`, then run `review verify`. Changes to frozen paths need `SHADOW_STACK_FROZEN_APPROVAL` (see README) or a `verifier-intent` receipt.
+Respect `waves.toml` ownership and acquire a lane before edits. Run `contracts lock` only for reviewed statement changes and inspect the diff. Record attested builder and independent reviewer receipts with `review record`, then run `review verify`. Changes to frozen paths need [SHADOW_STACK_FROZEN_APPROVAL](README.md#approving-frozen-path-changes). This repo does not configure `intent_approvers`, so verifier intent is disabled.
+
+Set a trusted patch-guard base even locally (`CI=true` by default, `INFRA_FAIL` without a base). For final verification, run the gates on a clean, committed tree.
 
 Keep caches and run artifacts out of tracked source trees (`.runs/`, `.flows/`, `.build/`, `.venv/`). The gate runner fails closed (`INFRA_FAIL`) if a command mutates watched files or leaves bytecode behind.
 
@@ -35,7 +37,7 @@ Pick one mode before editing:
 
 ## Module Boundaries
 
-Imports flow downward only:
+These layers describe responsibilities, not a strict import order. See the [tested import matrix](tests/test_arch.py). `doom_loop` imports `runner` for receipt verification, and `packs/{dafny,lean}` use helpers from `extensions/proof_packs`.
 
 - Layer 0: `config` (schema, TOML parsing, canonical hashing), `registry` (extension contracts).
 - Layer 1, deterministic checkers and state machines: `cache`, `hygiene`, `vacuity`, `dafny_vacuity`, `dafny_expr`, `spec_drift`, `contract_lock`, `replay`, `conform`, `doom_loop`, `patch_guard`, `intent`, `structural`, `arch`, `lanes`, `wave`, `sequence`, `review_fsm`, `attest`, `receipts`, `toolchain`.

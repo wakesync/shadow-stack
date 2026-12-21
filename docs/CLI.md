@@ -19,7 +19,8 @@ shadow-stack [--root DIR] [--config PATH] [--version] <command> ...
 
 - `--root` defaults to `.`. `--config` defaults to `<root>/shadow-stack.toml`. Both go before the command.
 - In a repo that pins dev tools with uv, run `uv run --locked shadow-stack ...` so the pinned `ruff`, `pyright`, `pytest` come first on `PATH`.
-- `init` and `gate --verify-receipt` need no config. Everywhere else a missing or invalid config exits `1` with a `config error:` line on stderr (`doctor` reports it in its own output).
+- `init`, `gate --verify-receipt`, `lane`, and `properties` do not require `shadow-stack.toml`.
+- Missing or invalid required config exits `1`, usually with `config error:` on stderr. `doctor` reports it in its own output. `lean-pack`, `dafny-pack`, `structural`, `arch`, and `verifier-intent` emit JSON on stdout; `wave` and `sequence` print `<action>: ...` on stderr.
 - The CLI suppresses bytecode writes. Use `doctor --fix` for existing cache artifacts.
 - Verdicts are `PASSED`, `FAILED`, or `INFRA_FAIL`. Missing tools, timeouts, unreadable input, and blocked dependencies are never passes.
 
@@ -61,10 +62,11 @@ shadow-stack [--root DIR] [--config PATH] [--version] <command> ...
 shadow-stack init [--dir DIR] [--lang LANG] [--with-replay none|ts|bun|python] [--force]
 ```
 
-- `--lang`: `auto` (default), `python`, `node-ts`, `bun`, `ts`, `go`, `rust`, `solidity`, `c`, `zephyr`, `generic`. Auto-detects from `pyproject.toml` or `setup.py`, `package.json`, `go.mod`, `Cargo.toml`, `foundry.toml`, in that order.
+- `--lang`: `auto` (default), `python`, `node-ts`, `bun`, `ts`, `go`, `rust`, `solidity`, `c`, `zephyr`, `generic`. Auto-detects from `pyproject.toml` or `setup.py`, then Bun (`bun.lock`, `bun.lockb`, or `bunfig.toml`), `package.json`, `go.mod`, `Cargo.toml`, and `foundry.toml`, in that order.
+- Next, `west.yml`, `prj.conf`, or a `CMakeLists.txt` containing `find_package(Zephyr` or `zephyr_library` selects `zephyr`. Other `CMakeLists.txt` files or a `Makefile` with `.c` files in the root or `src/` select `c`. Otherwise the profile is `generic`.
 - Writes `shadow-stack.toml`, `playbooks/`, and `AGENTS.md`. An existing `AGENTS.md` is never overwritten, even with `--force`; if it differs, an `AGENTS.shadow-stack.md` sidecar is written instead.
-- `--with-replay` scaffolds a starter ITF trace and replay adapter (`ts`/`bun` or `python`).
-- Generated gates: `hygiene`, `vacuity`, `drift`, plus a `test` gate for the language (`pytest`, `npm test`, `bun test`, `go test ./...`, `cargo test`, `forge test`).
+- `--with-replay` with any value except `none` adds `[gates.replay]` and scaffolds a starter ITF trace and replay adapter (`ts`/`bun` or `python`).
+- Generated gates: `hygiene`, `vacuity`, `drift`, plus a `test` gate for the language (`pytest`, `npm test`, `bun test`, `go test ./...`, `cargo test`, `forge test`). C uses `make test`; Zephyr runs `cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error` on a configured build tree. `generic` leaves the test gate commented out.
 
 ### `shadow-stack doctor`
 
@@ -93,6 +95,7 @@ shadow-stack gate [TARGET ...] --verify-receipt RECEIPT.json
 - An unknown target is a config error (exit `1`). An empty target list, duplicate result, missing executable, timeout, failed dependency, or a command that changes the watched tree is `INFRA_FAIL`.
 - Recognized test output with zero tests collected, or every test skipped, is `FAILED` even on exit `0`.
 - Writes `.runs/gates/receipt-<timestamp>-<scope>-<id>.json` and atomically replaces `latest.json`. Preserve the immutable run file, not just `latest.json`.
+- Use `gate all` while editing for feedback. For final evidence, commit (get human authorization first when required), confirm a clean working tree, then rerun `gate all` before verifying. Committing cannot repair an earlier dirty receipt.
 - `--verify-receipt` runs nothing. It requires a non-empty `expected_targets` manifest, exactly one result per target, consistent `verdict`/`ok` fields, a clean tree on every pass, a clean subject, and an overall pass. Named targets must be in the manifest.
 
 ### `shadow-stack hygiene`
@@ -188,14 +191,14 @@ shadow-stack loop reset [--task ID]
 
 | Decision | Meaning |
 | --- | --- |
-| `COMPLETE` | The receipt passed. |
+| `COMPLETE` | The passing receipt verified against its clean, committed subject. |
 | `CONTINUE` | Failed within every budget. Make a targeted fix. |
 | `ESCALATE_IDENTICAL_DIFF` | Same diff submitted `max_identical_diff_count` times. |
 | `ESCALATE_RETRY_BUDGET` | A failure signature recurred past `max_retries_per_signature`. |
 | `ESCALATE_STAGNANT_FAILURE` | Same gates failed `max_consecutive_same_test_fail` times in a row. |
-| `ESCALATE_MISSING_RECEIPT` | No readable, well-formed receipt. Nothing recorded. |
+| `ESCALATE_MISSING_RECEIPT` | Missing, malformed, or unverifiable receipt, including a dirty pass. Nothing recorded. |
 
-Signatures strip timestamps, line numbers, temp paths, and addresses. `next-reviewer` returns the least recently used family other than the author's (falls back to the author's family if it is the only one configured).
+Signatures strip timestamps, line numbers, temp paths, and addresses. `next-reviewer` returns the least recently used family other than the author's (prints an empty line if no distinct family is configured; it never falls back to the author's family).
 
 ## Coordination commands
 
@@ -216,7 +219,7 @@ shadow-stack lane heartbeat LANE_ID [--pid PID] [--generation N] [--head SHA] [-
 shadow-stack lane release LANE_ID [--pid PID] [--generation N]
 ```
 
-`--pid` (or `SHADOW_STACK_HOLDER_PID`) is the persistent owner process. `--state` is one of `queued`, `running`, `blocked`, `paused`, `approval_pending`, `no_progress`, `abandoned`, `done`. Silence alone never authorizes takeover; a head mismatch blocks stealing.
+`acquire`, `heartbeat`, and `release` require the persistent owner PID via `--pid` or `SHADOW_STACK_HOLDER_PID`. `--state` is one of `queued`, `running`, `blocked`, `paused`, `approval_pending`, `no_progress`, `abandoned`, `done`. Silence alone never authorizes takeover; a head mismatch blocks stealing.
 
 ### `shadow-stack sequence`
 
@@ -238,7 +241,7 @@ shadow-stack review park ID --reason TEXT
 shadow-stack review verify ID [--head SHA]
 ```
 
-Record the builder with `--builder`, then each independent reviewer without it. Recording attests runtime identity and commit evidence rather than the requested model name. `ACTION` is one of `BUILDER`, `REVIEW`, `CI_GREEN`, `CI_REBASE`, `FOLLOWUP`, `SPAWN_FIX`, `SPLIT`, `REWRITE`, `TIMEOUT`, `PARK`, `SLA_EXPIRE`, `MERGE`. Without `--apply`, `check-spawn` only previews; `CI_GREEN --apply` requires `--gate-receipt`. `verify` exits `0` only when the head matches, CI is bound, and the state is mergeable; otherwise `3`.
+Use `review record --receipt FILE [--builder]` for `BUILDER` (with `--builder`) and `REVIEW` (without it). Recording attests runtime identity and commit evidence rather than the requested model name. For `check-spawn`, `ACTION` is one of `CI_GREEN`, `CI_REBASE`, `FOLLOWUP`, `SPAWN_FIX`, `SPLIT`, `REWRITE`, `TIMEOUT`, `PARK`, `SLA_EXPIRE`, `MERGE`. Without `--apply`, `check-spawn` only previews; `CI_GREEN --apply` requires `--gate-receipt`. `verify` exits `0` only when the head matches, CI is bound, and the state is mergeable; otherwise `3`.
 
 ### `shadow-stack waive`
 
@@ -270,10 +273,10 @@ Projects real logs to complete scalar states per `[[conform]]` rule and replays 
 
 ```bash
 shadow-stack lean-pack check [--mode fast|full] [--json]
-shadow-stack dafny-pack check [--spec GLOB ...] [--json]
+shadow-stack dafny-pack check [--spec GLOB] [--json]
 ```
 
-Lean: axiom allowlist, claimed theorems from `verify/lean_claims.toml`, kernel replay against a fresh toolchain environment, optional `lean4checker`. Dafny: `dafny audit`, seeded stability reruns, static precheck. Archive `--json` receipts with the revision and require `ok: true`. See [PROOF-PACKS](../playbooks/PROOF-PACKS.md).
+Lean: axiom allowlist, claimed theorems from `verify/lean_claims.toml`, kernel replay against a fresh toolchain environment, optional `lean4checker`. Dafny: `dafny audit`, seeded stability reruns, static precheck. Repeat `--spec GLOB` for multiple patterns. Archive `--json` receipts with the revision and require `ok: true`. See [PROOF-PACKS](../playbooks/PROOF-PACKS.md).
 
 ### `shadow-stack rust`
 
@@ -303,11 +306,11 @@ Each immediate module or directory under `src_root/package` is a layer. Fails on
 
 ```bash
 shadow-stack verifier-intent classify [--base REF] [--head REF] [--json]
-shadow-stack verifier-intent create --reason TEXT [--file PATH ...] [--base REF] [--head REF] [--json]
+shadow-stack verifier-intent create --reason TEXT [--file PATH] [--base REF] [--head REF] [--json]
 shadow-stack verifier-intent verify [--base REF] [--head REF] [--json]
 ```
 
-`--head` defaults to `HEAD`; `--base` defaults to `SHADOW_STACK_PATCH_GUARD_BASE`, then `spec_drift.base_ref`. `classify` labels committed frozen-path changes `mechanical_header` (only a `last_checked_sha` bump), `registry_append` (new `[[targets]]` in an append-only registry), or `substantive`. `create` writes `.runs/verifier-intent/<head>.json` for exactly the substantive set; `create` and `verify` require a trusted Git signature or a matching `SHADOW_STACK_INTENT_APPROVER` listed in `intent_approvers`. Empty `intent_approvers` disables intent. Recheck after every commit.
+Repeat `--file PATH` for multiple files. `--head` defaults to `HEAD`; `--base` falls back to `SHADOW_STACK_PATCH_GUARD_BASE`, then `GITHUB_BASE_SHA`, then `spec_drift.base_ref`. `classify` labels committed frozen-path changes `mechanical_header` (only a `last_checked_sha` bump), `registry_append` (new `[[targets]]` in an append-only registry), or `substantive`. `create` writes `.runs/verifier-intent/<head>.json` for exactly the substantive set; `create` and `verify` require a trusted Git signature or a matching `SHADOW_STACK_INTENT_APPROVER` listed in `intent_approvers`. Empty `intent_approvers` disables intent. Recheck after every commit.
 
 ### `shadow-stack properties`
 
@@ -322,7 +325,7 @@ Five bounded Quint models with manifests, named mutants, and Python replay adapt
 
 ## Configuration reference
 
-Everything lives in `shadow-stack.toml`. Put `schema_version = 2` and `strict = true` before any table to reject unknown keys and tables. Values of the wrong type fail at load time. `gate all` fails closed when no gates exist. The working example is this repository's [shadow-stack.toml](../shadow-stack.toml).
+Everything lives in `shadow-stack.toml`. Put `schema_version = 2` and `strict = true` before any table to reject unknown top-level keys and tables. Core subtables other than `[patch_guard]` ignore unknown keys. Values of the wrong type fail at load time. `gate all` fails closed when no gates exist. The working example is this repository's [shadow-stack.toml](../shadow-stack.toml).
 
 ### Core tables
 
@@ -336,7 +339,7 @@ watched_paths = ["src", "tests", "specs", "playbooks", "shadow-stack.toml"]  # h
 forbidden_artifacts = ["__pycache__", ".pytest_cache", ".ruff_cache"]
 receipts_dir = ".runs/gates"
 cache_dir = ".flows"
-default_timeout_seconds = 300
+default_timeout_seconds = 300  # init writes 300; default 600
 
 [gates.lint]
 commands = [["ruff", "check", "src"]]       # argv lists, never shell strings
@@ -410,7 +413,7 @@ command = ["node", "tests/replay_adapter.mjs"]     # receives one trace path per
 mutant_env_var = "REPLAY_MUTANT"
 mutant_env_value = "1"                             # legacy unattributed mode only
 require_mutant_fail = true
-strict_kills = true
+strict_kills = true  # default false
 expected_kills = { ignore-identical-diff = "inv" }
 declared_actions = ["init", "step"]
 timeout_seconds = 120
@@ -419,11 +422,13 @@ timeout_seconds = 120
 name = "gate-receipts"
 log_glob = ".runs/gates/receipt-*.json"
 command = ["python3", "tests/check_receipt_logs.py"]  # receives every matched path
-allow_empty_logs = true
+allow_empty_logs = true  # default false
 timeout_seconds = 120
 ```
 
-Gate commands run from the repo root with `PYTHONDONTWRITEBYTECODE=1`, `CI` defaulting to `true`, and tool caches pointed into `.build/`. A gate's `env` is applied last. The gate name `all` is reserved and dependency cycles are rejected. A gate is cached only if it declares `inputs`, passed, and left the tree clean.
+Gate commands run from the repo root. The runner merges `env` over variables inherited through `env_allow`, then enforces isolation. Gate settings cannot override `HOME`, `XDG_CACHE_HOME`, `CI` (inherited or `true`), `PYTHONDONTWRITEBYTECODE=1`, `PYTHONUNBUFFERED`, `PYTHONPYCACHEPREFIX`, `INSTA_UPDATE`, or managed cache directories under `.build/` (`UV_CACHE_DIR`, `RUFF_CACHE_DIR`, download caches). Legacy schema v1 can opt out of bytecode suppression if bytecode is not forbidden.
+
+The gate name `all` is reserved and dependency cycles are rejected. A gate is cached only if it declares `inputs`, passed, and left the tree clean.
 
 ### Extension tables
 
@@ -440,6 +445,9 @@ families = { anthropic = ["anthropic", "claude"], openai = ["openai", "codex"], 
 require_files_cover = ["**/auth/**", "**/migrations/**", "specs/**"]                                                     # default
 
 [review_loop]
+state_file = ".runs/review-loop/state.json"
+p2_fix_cap = { product = 2, tooling_or_test = 1 }
+initial_budget = 18
 max_rounds = 4
 max_rewrites = 1
 max_timeouts = 2
