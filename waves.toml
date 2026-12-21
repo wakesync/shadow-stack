@@ -1,5 +1,6 @@
 [[slice]]
 id = "W3-A"
+state = "merged"
 wave = 3
 owned_paths = [
   "src/shadow_stack/packs/__init__.py",
@@ -16,6 +17,7 @@ owned_paths = [
 
 [[slice]]
 id = "W3-B"
+state = "merged"
 wave = 3
 owned_paths = [
   "src/shadow_stack/packs/lean.py",
@@ -31,6 +33,7 @@ owned_paths = [
 
 [[slice]]
 id = "W3-C"
+state = "merged"
 wave = 3
 owned_paths = [
   "src/shadow_stack/packs/rust.py",
@@ -43,6 +46,7 @@ owned_paths = [
 
 [[slice]]
 id = "W3-D"
+state = "merged"
 wave = 3
 owned_paths = [
   "src/shadow_stack/structural.py",
@@ -57,6 +61,7 @@ owned_paths = [
 
 [[slice]]
 id = "W3-E"
+state = "merged"
 wave = 3
 owned_paths = [
   "src/shadow_stack/config.py",
@@ -73,6 +78,7 @@ owned_paths = [
 
 [[slice]]
 id = "W3-F"
+state = "merged"
 wave = 3
 owned_paths = [
   "src/shadow_stack/properties/**",
@@ -98,6 +104,7 @@ owned_paths = [
   "specs/**",
   "verify/contracts.lock",
   ".github/workflows/**",
+  "tests/test_arch.py",
   "tests/test_w3_integration.py"
 ]
 depends_on = ["W3-A", "W3-B", "W3-C", "W3-D", "W3-E", "W3-F"]

@@ -19,7 +19,7 @@ require_files_cover = ["specs/**", "src/shadow_stack/**", "verify/contracts.lock
 
 [project]
 name = "shadow-stack"
-watched_paths = ["src", "tests", "specs", "playbooks", "shadow-stack.toml", "uv.toml", "waves.toml", "verify/contracts.lock", "pyproject.toml", "uv.lock", ".github", "examples"]
+watched_paths = ["src", "tests", "specs", "playbooks", "shadow-stack.toml", "uv.toml", "waves.toml", "verify/contracts.lock", "pyproject.toml", "uv.lock", ".github", "examples", "rules", "templates"]
 forbidden_artifacts = ["__pycache__", ".pytest_cache", ".ruff_cache"]
 receipts_dir = ".runs/gates"
 cache_dir = ".flows"
@@ -141,9 +141,9 @@ inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock", "uv.toml"
 timeout_seconds = 120
 
 [gates.test]
-required_tools = ["pytest"]
+required_tools = ["pytest", "quint"]
 commands = [["uv", "run", "--locked", "pytest"]]
-inputs = ["src/**/*", "tests/**/*", "specs/**/*", "waves.toml", "verify/contracts.lock", "shadow-stack.toml", "pyproject.toml", "uv.lock", "examples/**/*", ".github/workflows/**/*", "uv.toml"]
+inputs = ["rules/**/*", "templates/**/*", "src/**/*", "tests/**/*", "specs/**/*", "waves.toml", "verify/contracts.lock", "shadow-stack.toml", "pyproject.toml", "uv.lock", "examples/**/*", ".github/workflows/**/*", "uv.toml"]
 depends_on = ["hygiene", "vacuity", "drift"]
 timeout_seconds = 600
 
@@ -194,8 +194,9 @@ timeout_seconds = 60
 
 [gates.arch]
 required = true
+allow_cache = false
 commands = [["uv", "run", "--locked", "shadow-stack", "arch", "check"]]
-inputs = ["src/**/*.py", "shadow-stack.toml", "pyproject.toml", "uv.lock", "uv.toml"]
+inputs = ["src/**/*.py", "src/**/*.pyi", "shadow-stack.toml", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 60
 
 [arch]

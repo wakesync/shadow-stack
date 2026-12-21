@@ -9,6 +9,7 @@ MATRIX: dict[str, list[str]] = tomllib.loads(
 
 
 def test_package_matrix() -> None:
+    assert all("*" not in edges for edges in MATRIX.values())
     assert arch.check(Path(__file__).resolve().parents[1], {"layers": MATRIX}) == []
 
 
