@@ -1,7 +1,10 @@
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from shadow_stack import arch
+from shadow_stack.config import ConfigError
 
 MATRIX: dict[str, list[str]] = tomllib.loads(
     (Path(__file__).resolve().parents[1] / "shadow-stack.toml").read_text(encoding="utf-8")
@@ -53,3 +56,71 @@ def test_unknown_stub_layers(tmp_path: Path) -> None:
         "unknown module .hidden",
         "unknown module Bad-Name",
     ]
+
+
+def test_layer_guards(tmp_path: Path) -> None:
+    pkg = tmp_path / "src/shadow_stack"
+    pkg.mkdir(parents=True)
+    (pkg / "peer.py").touch()
+    (pkg / "core.py").write_text("""import os.path
+from asyncio import subprocess
+from . import peer
+import json
+import requests.api
+open = eval
+open('x')
+import time as t
+t.time()
+from datetime import datetime as dt
+dt.now()
+from time import time
+time()
+from time import time as now
+now()
+import uuid
+uuid.uuid4()
+""")
+    result = arch.check(
+        tmp_path,
+        dict(
+            layers={"core": ["peer"], "peer": []},
+            forbidden_imports={"core": ["os", "asyncio.subprocess", "shadow_stack.peer"]},
+            allowed_external_imports={"core": ["time", "datetime", "uuid", "json"]},
+            forbidden_loads={"core": ["open", "eval"]},
+            forbidden_calls={"core": ["time.time", "datetime.now", "uuid.uuid4"]},
+        ),
+    )
+    assert result == sorted(
+        f"src/shadow_stack/core.py:{msg}"
+        for msg in [
+            "1: forbidden import core -> os",
+            "2: forbidden import core -> asyncio.subprocess",
+            "3: forbidden import core -> shadow_stack.peer",
+            "5: unapproved external import core -> requests",
+            "6: forbidden load core -> eval",
+            "7: forbidden load core -> open",
+            "9: forbidden call core -> time.time",
+            "11: forbidden call core -> datetime.now",
+            "13: forbidden call core -> time.time",
+            "15: forbidden call core -> time.time",
+            "17: forbidden call core -> uuid.uuid4",
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("unknown", {}),
+        ("forbidden_calls", {"other": []}),
+        ("forbidden_calls", {"core": ["a..b"]}),
+        ("forbidden_imports", {"core": ["os", "os"]}),
+        ("forbidden_loads", {"core": ["a.b"]}),
+        ("allowed_external_imports", {"core": [""]}),
+        ("forbidden_imports", {"core": "os"}),
+        ("forbidden_calls", []),
+    ],
+)
+def test_guard_validation(tmp_path: Path, key: str, value: object) -> None:
+    with pytest.raises(ConfigError):
+        arch.settings({"layers": {"core": []}, key: value}, tmp_path)

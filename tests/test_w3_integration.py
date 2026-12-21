@@ -35,6 +35,7 @@ def test_discovery_and_plan() -> None:
         "verifier-intent",
         "properties",
         "arch",
+        "docs",
         "structural",
     } <= registry.get_commands().keys()
     assert {
@@ -46,11 +47,13 @@ def test_discovery_and_plan() -> None:
         "rust",
         "properties",
         "arch",
+        "docs",
         "structural",
     } <= registry.get_sections().keys()
     plan = cli("plan", "--json")
     assert plan == cli("plan", "--json")
     assert "arch" in json.loads(plan)["execution_order"]
+    assert "docs" in json.loads(plan)["execution_order"]
 
 
 def test_arch_gate() -> None:

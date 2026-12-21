@@ -19,7 +19,7 @@ require_files_cover = ["specs/**", "src/shadow_stack/**", "verify/contracts.lock
 
 [project]
 name = "shadow-stack"
-watched_paths = ["src", "tests", "specs", "playbooks", "shadow-stack.toml", "uv.toml", "waves.toml", "verify/contracts.lock", "pyproject.toml", "uv.lock", ".github", "examples", "rules", "templates"]
+watched_paths = ["docs", "src", "tests", "specs", "playbooks", "shadow-stack.toml", "uv.toml", "waves.toml", "verify/contracts.lock", "pyproject.toml", "uv.lock", ".github", "examples", "rules", "templates"]
 forbidden_artifacts = ["__pycache__", ".pytest_cache", ".ruff_cache"]
 receipts_dir = ".runs/gates"
 cache_dir = ".flows"
@@ -131,13 +131,13 @@ commands = [
   ["uv", "run", "--locked", "ruff", "check", "src", "tests"],
   ["uv", "run", "--locked", "ruff", "format", "--check", "src", "tests"],
 ]
-inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock", "uv.toml"]
+inputs = ["src/**/*.py", "tests/**/*.py", "src/**/*.pyi", "tests/**/*.pyi", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 120
 
 [gates.types]
 required_tools = ["pyright"]
 commands = [["uv", "run", "--locked", "pyright"]]
-inputs = ["src/**/*.py", "tests/**/*.py", "pyproject.toml", "uv.lock", "uv.toml"]
+inputs = ["src/**/*.py", "tests/**/*.py", "src/**/*.pyi", "tests/**/*.pyi", "pyproject.toml", "uv.lock", "uv.toml"]
 timeout_seconds = 120
 
 [gates.test]
@@ -206,6 +206,7 @@ fail_on_unused_edges = true
 [arch.layers]
 __init__ = []
 arch = ["config"]
+docs_check = ["config"]
 attest = ["config", "patch_guard"]
 cache = ["config", "receipts", "toolchain"]
 cli = [
@@ -229,6 +230,7 @@ dafny_expr = ["dafny_vacuity"]
 dafny_vacuity = ["dafny_expr"]
 doom_loop = ["config", "runner"]
 extensions = [
+  "docs_check",
   "arch",
   "attest",
   "cli",
@@ -277,3 +279,14 @@ structural = ["arch", "config", "patch_guard"]
 toolchain = ["config", "receipts"]
 vacuity = ["cache", "config", "dafny_vacuity", "packs"]
 wave = ["config", "patch_guard"]
+
+[docs]
+indexes = ["README.md", "CONTRIBUTING.md"]
+ignore_unindexed = ["docs/slices/*.md"]
+
+[gates.docs]
+required = true
+allow_cache = false
+commands = [["uv", "run", "--locked", "shadow-stack", "docs", "check"]]
+inputs = ["README.md", "CONTRIBUTING.md", "docs/**/*", "src/**/*.py", "shadow-stack.toml", "pyproject.toml", "uv.lock", "uv.toml"]
+timeout_seconds = 60

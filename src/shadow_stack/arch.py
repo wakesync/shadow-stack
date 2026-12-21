@@ -1,6 +1,7 @@
 """Check both directions of a package's top-level dependency contract."""
 
 import ast
+import keyword
 from importlib.util import resolve_name
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -33,8 +34,19 @@ def local(root: Path, name: Any) -> Path:
     return path
 
 
+GUARDS = {"forbidden_imports", "allowed_external_imports", "forbidden_loads", "forbidden_calls"}
+
+
+def valid_name(name: Any, dotted: bool) -> bool:
+    return isinstance(name, str) and all(
+        part.isidentifier() and not keyword.iskeyword(part)
+        for part in (name.split(".") if dotted else [name])
+    )
+
+
 def settings(raw: Table, root: Path) -> Table:
     data: Table = {
+        **{key: dict[str, list[str]]() for key in GUARDS},
         "package": "shadow_stack",
         "src_root": "src",
         "fail_on_unknown": True,
@@ -42,7 +54,9 @@ def settings(raw: Table, root: Path) -> Table:
     } | raw
     layers: dict[str, list[str]] = data.get("layers", {})
     if (
-        data.keys() - {"package", "src_root", "layers", "fail_on_unknown", "fail_on_unused_edges"}
+        data.keys()
+        - GUARDS
+        - {"package", "src_root", "layers", "fail_on_unknown", "fail_on_unused_edges"}
         or not isinstance(data["package"], str)
         or not str(data["package"]).isidentifier()
         or type(layers) is not dict
@@ -59,14 +73,27 @@ def settings(raw: Table, root: Path) -> Table:
             or len(edges) != len(set(edges))
         ):
             raise ConfigError(f"invalid arch targets for {name}")
+    for key in GUARDS:
+        rules: dict[str, list[str]] = data[key]
+        if type(rules) is not dict or rules.keys() - layers.keys():
+            raise ConfigError(f"invalid layers for {key}")
+        for names in rules.values():
+            if (
+                type(names) is not list
+                or not all(
+                    valid_name(n, key in {"forbidden_calls", "forbidden_imports"}) for n in names
+                )
+                or len(set(names)) != len(names)
+            ):
+                raise ConfigError(f"invalid names for {key}")
     return data
 
 
-def imports(file: Path, base: Path, known: set[str]) -> list[tuple[int, str]]:
+def imports(file: Path, base: Path, known: set[str], tree: ast.Module) -> list[tuple[int, str]]:
     package = base.name
     context = ".".join((package, *file.relative_to(base).parts[:-1]))
     found: list[tuple[int, str]] = []
-    for node in ast.walk(ast.parse(file.read_bytes(), filename=file.name)):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names = [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom):
@@ -82,6 +109,55 @@ def imports(file: Path, base: Path, known: set[str]) -> list[tuple[int, str]]:
             if name == package or name.startswith(package + "."):
                 found.append((node.lineno, "__init__" if name == package else name.split(".")[1]))
     return found
+
+
+def call_names(func: ast.expr, aliases: dict[str, set[str]]) -> set[str]:
+    suffix = ""
+    while isinstance(func, ast.Attribute):
+        suffix = "." + func.attr + suffix
+        func = func.value
+    if not isinstance(func, ast.Name):
+        return set()
+    return {name + suffix for name in {func.id, *aliases.get(func.id, set())}}
+
+
+def guards(tree: ast.Module, context: str, source: str, rel: Path, data: Table) -> list[str]:
+    banned: list[str] = data["forbidden_imports"].get(source, [])
+    allowed: list[str] | None = data["allowed_external_imports"].get(source)
+    loads: list[str] = data["forbidden_loads"].get(source, [])
+    calls: set[str] = set(data["forbidden_calls"].get(source, []))
+    aliases: dict[str, set[str]] = {}
+    issues: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in loads:
+            issues.add(f"{rel}:{node.lineno}: forbidden load {source} -> {node.id}")
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        module = (
+            resolve_name("." * node.level + (node.module or ""), context)
+            if isinstance(node, ast.ImportFrom)
+            else ""
+        )
+        for item in node.names:
+            target = f"{module}.{item.name}" if module else item.name
+            top = target.partition(".")[0]
+            if item.asname or module:
+                names = aliases.setdefault(item.asname or item.name, set())
+                names.add(target)
+                if module:
+                    names.add(item.name)
+            blocked = [n for n in banned if target == n or target.startswith(n + ".")]
+            if blocked:
+                for name in blocked:
+                    issues.add(f"{rel}:{node.lineno}: forbidden import {source} -> {name}")
+            elif allowed is not None and top != data["package"] and top not in allowed:
+                issues.add(f"{rel}:{node.lineno}: unapproved external import {source} -> {top}")
+    if calls:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for name in calls & call_names(node.func, aliases):
+                    issues.add(f"{rel}:{node.lineno}: forbidden call {source} -> {name}")
+    return sorted(issues)
 
 
 def check(root: Path, raw: Table) -> list[str]:
@@ -112,7 +188,11 @@ def check(root: Path, raw: Table) -> list[str]:
     used: set[tuple[str, str]] = set()
     for file in files:
         source = file.stem if file.parent == base else file.relative_to(base).parts[0]
-        for line, target in imports(file, base, known):
+        tree = ast.parse(file.read_bytes(), filename=file.name)
+        if any(source in data[key] for key in GUARDS):
+            context = ".".join((base.name, *file.relative_to(base).parts[:-1]))
+            issues.extend(guards(tree, context, source, file.relative_to(root), data))
+        for line, target in imports(file, base, known, tree):
             if target == source or source not in layers:
                 continue
             used.add((source, target))
