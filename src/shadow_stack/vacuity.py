@@ -17,22 +17,12 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
 
 from shadow_stack import dafny_vacuity
 from shadow_stack.cache import expand_input_globs
 from shadow_stack.config import VacuityConfig
-
-QUINT_RUN_CMD = re.compile(r"\bquint\s+run\b([^\n;&|]*)")
-QUINT_INV_FLAG = re.compile(r"--invariant(?:=|\s+)([A-Za-z_][A-Za-z0-9_]*)")
-QUINT_TRIVIAL_INV = re.compile(
-    r"^\s*(?:pure\s+)?val\s+[A-Za-z0-9_]*inv[A-Za-z0-9_]*\s*(?::\s*bool\s*)?=\s*true\s*$",
-    re.IGNORECASE,
-)
-QUINT_ASSUME_FALSE = re.compile(r"\bassume\s*\(\s*false\s*\)")
 
 ZERO_TEST_OUTPUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("jest-zero-tests", re.compile(r"\bNo tests found, exiting with code 0\b")),
@@ -245,64 +235,9 @@ def _has_spec_drift_header(text: str) -> bool:
 
 
 def check_quint_spec(rel_path: str, text: str, require_headers: bool) -> list[VacuityFinding]:
-    """Audit one Quint specification for vacuous invariants or missing structure."""
-    findings: list[VacuityFinding] = []
-    if require_headers and not _has_spec_drift_header(text):
-        findings.append(
-            VacuityFinding(
-                path=rel_path,
-                line=1,
-                rule="missing-spec-header",
-                message="Quint spec missing covered_files + last_checked_sha/last_checked_digest header",
-            )
-        )
+    from shadow_stack.packs import quint
 
-    has_action = False
-    has_invariant = False
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        stripped = line.split("//", 1)[0]
-        if re.search(r"\baction\s+[A-Za-z_]", stripped):
-            has_action = True
-        if re.search(r"\bval\s+[A-Za-z0-9_]*inv[A-Za-z0-9_]*\b", stripped, re.IGNORECASE):
-            has_invariant = True
-        if QUINT_TRIVIAL_INV.match(stripped):
-            findings.append(
-                VacuityFinding(
-                    path=rel_path,
-                    line=lineno,
-                    rule="quint-trivial-invariant",
-                    message="Quint invariant is hardcoded to true",
-                )
-            )
-        if QUINT_ASSUME_FALSE.search(stripped):
-            findings.append(
-                VacuityFinding(
-                    path=rel_path,
-                    line=lineno,
-                    rule="quint-assume-false",
-                    message="Quint spec contains assume(false)",
-                )
-            )
-
-    if not has_action:
-        findings.append(
-            VacuityFinding(
-                path=rel_path,
-                line=1,
-                rule="quint-no-actions",
-                message="Quint spec declares no action transitions",
-            )
-        )
-    if not has_invariant:
-        findings.append(
-            VacuityFinding(
-                path=rel_path,
-                line=1,
-                rule="quint-no-invariant",
-                message="Quint spec declares no invariant value (val *inv*)",
-            )
-        )
-    return findings
+    return quint.check_quint_spec(rel_path, text, require_headers)
 
 
 def check_dafny_spec(
@@ -355,66 +290,10 @@ def _audit_dafny(root: Path, rel: str) -> list[VacuityFinding]:
     return []
 
 
-def _argv_has_quint_run_without_inv(argv: list[str]) -> bool:
-    for idx in range(len(argv) - 1):
-        cmd_name = Path(argv[idx]).name
-        if cmd_name == "quint" and argv[idx + 1] == "run":
-            rest = argv[idx + 2 :]
-            has_inv = any(
-                part.startswith("--invariant=") or (part == "--invariant" and j + 1 < len(rest))
-                for j, part in enumerate(rest)
-            )
-            if not has_inv:
-                return True
-    return False
-
-
 def check_command_file(rel_path: str, text: str) -> list[VacuityFinding]:
-    """Check build/CI/config files for vacuous formal verification invocations."""
-    findings: list[VacuityFinding] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        for match in QUINT_RUN_CMD.finditer(line):
-            args_segment = match.group(1)
-            # Ignore `quint run --mbt --out-itf` trace generation commands only if
-            # `--invariant` is also supplied; MBT without invariants can still hide violations.
-            if not QUINT_INV_FLAG.search(args_segment):
-                findings.append(
-                    VacuityFinding(
-                        path=rel_path,
-                        line=lineno,
-                        rule="quint-run-missing-invariant",
-                        message="quint run invoked without --invariant=<name>",
-                    )
-                )
+    from shadow_stack.packs import quint
 
-    if rel_path.endswith(".toml"):
-        try:
-            parsed = tomllib.loads(text)
-        except tomllib.TOMLDecodeError:
-            parsed = {}
-        raw_gates = parsed.get("gates", {})
-        if isinstance(raw_gates, dict):
-            for gate_name, gate_body in cast(dict[str, Any], raw_gates).items():
-                if not isinstance(gate_body, dict):
-                    continue
-                commands = cast(dict[str, Any], gate_body).get("commands", [])
-                if not isinstance(commands, list):
-                    continue
-                for raw_cmd in cast(list[Any], commands):
-                    if isinstance(raw_cmd, list) and all(
-                        isinstance(x, str) for x in cast(list[Any], raw_cmd)
-                    ):
-                        argv = cast(list[str], raw_cmd)
-                        if _argv_has_quint_run_without_inv(argv):
-                            findings.append(
-                                VacuityFinding(
-                                    path=rel_path,
-                                    line=1,
-                                    rule="quint-run-missing-invariant",
-                                    message=f"Gate '{gate_name}' invokes quint run without --invariant=<name>",
-                                )
-                            )
-    return findings
+    return quint.check_command_file(rel_path, text)
 
 
 def check_test_file_vacuity(rel_path: str, text: str) -> list[VacuityFinding]:
