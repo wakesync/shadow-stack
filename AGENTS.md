@@ -18,7 +18,7 @@ uv run --locked shadow-stack loop record --task <ID> --author-family <family>
 
 Respect `waves.toml` ownership and acquire a lane before edits. Run `contracts lock` only for reviewed statement changes and inspect the diff. Record attested builder and independent reviewer receipts with `review record`, then run `review verify`. Changes to frozen paths need [SHADOW_STACK_FROZEN_APPROVAL](README.md#approving-frozen-path-changes). This repo does not configure `intent_approvers`, so verifier intent is disabled.
 
-Set a trusted patch-guard base even locally (`CI=true` by default: standalone `patch-guard` prints `INFRA_FAIL` without a base, and `gate all` records `[gate:patch_guard] FAILED`). For final verification, run the gates on a clean, committed tree.
+Gate subprocesses default `CI=true` even locally, so set a trusted patch-guard base (`SHADOW_STACK_PATCH_GUARD_BASE`) when running `gate all` (without a base, the `patch_guard` gate prints `patch-guard: INFRA_FAIL` and `gate all` records `[gate:patch_guard] FAILED`; standalone `patch-guard` compares against `HEAD` unless `CI` or `GITHUB_ACTIONS` is set). For final verification, run the gates on a clean, committed tree.
 
 Keep caches and run artifacts out of tracked source trees (`.runs/`, `.flows/`, `.build/`, `.venv/`). The gate runner fails closed (`INFRA_FAIL`) if a command mutates watched files or leaves bytecode behind.
 
