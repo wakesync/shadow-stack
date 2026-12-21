@@ -39,7 +39,7 @@ In repos that pin Shadow Stack as a dev dependency, prefix commands with `uv run
 4. Edit `[gates.test]` to the real test command. Give every gate tight `inputs` globs.
 5. Add a `[patch_guard]` table and freeze the oracles: tests or test vectors, `specs/traces/**`, `.github/workflows/**`, any rule pack and `verify/**`. Add a `[gates.patch_guard]` gate running `shadow-stack patch-guard` with `allow_cache = false`.
 6. For stateful protocols, write the invariant first (`playbooks/SPEC-TO-CODE.md`) with a `covered_files` and `last_checked_digest` header.
-7. Wire CI (see **Anti-drift contract**). Run `shadow-stack doctor`, then check locally with `shadow-stack gate all`. Commit the setup (get human authorization first if required) and rerun the gates on the clean tree before verifying the receipt.
+7. Wire CI (see **Anti-drift contract**). Run `shadow-stack doctor`, then check locally with `SHADOW_STACK_PATCH_GUARD_BASE=<base> shadow-stack gate all`. Commit the setup (get human authorization first if required) and rerun the gates on the clean tree before verifying the receipt.
 
 ## Adopt an existing repo (incrementally)
 
@@ -64,7 +64,7 @@ Set these up so the gates outlive the session that installed them:
    with `SHADOW_STACK_PATCH_GUARD_BASE` set to the trusted base commit. If the repo has a local `scripts/gate.py` or Makefile gate chain, move its commands into `[gates.*]` and make the script call `shadow-stack gate` (or delete it). Never maintain two gate definitions.
 2. **Two-sided arch matrix.** Declare every layer and allowed edge in `[arch]`; keep `fail_on_unknown` and `fail_on_unused_edges` at `true`. Run `shadow-stack arch check`.
 3. **Digest anchors and locks.** Every spec has `covered_files` plus an anchor. After intentionally changing covered code, re-verify the spec, then update the anchor from `shadow-stack drift --print-digests`. Pin formal statements with `shadow-stack contracts lock` (reviewed changes only) and gate on `shadow-stack contracts check`.
-4. **Freeze the verifiers.** Add rule packs, `verify/contracts.lock`, and registries to `frozen_paths`. Follow the repo’s frozen-path approval process, never `--allow-frozen` in CI. Optional `verifier-intent` approvals require trusted approvers in `[patch_guard].intent_approvers`.
+4. **Freeze the verifiers.** Add rule packs, `verify/contracts.lock`, and registries to `frozen_paths`. Follow the repo's frozen-path approval process, never `--allow-frozen` in CI. Optional `verifier-intent` approvals require trusted approvers in `[patch_guard].intent_approvers`.
 5. **Codify, then delete prose.** When an `AGENTS.md` or review-checklist rule becomes a gate or structural rule, delete the prose so there is one source of truth.
 
 ## The agent loop
@@ -87,8 +87,8 @@ Read the `loop record` JSON:
 
 Reading gate output:
 
-- `FAILED`: the check ran and your change is wrong. Fix the code.
-- `INFRA_FAIL`: missing tool, timeout, blocked dependency, watched-tree mutation, or no patch-guard base. Fix the setup (install the tool, set `SHADOW_STACK_PATCH_GUARD_BASE`, stop writing into `src/` from tests) and rerun.
+- `FAILED`: the check ran and exited non-zero. Either your change is wrong (fix the code), or a `patch_guard` gate is missing its base (its output prints `patch-guard: INFRA_FAIL`; set `SHADOW_STACK_PATCH_GUARD_BASE` and rerun).
+- `INFRA_FAIL`: missing tool, timeout, blocked dependency, or watched-tree mutation. Fix the setup (install the tool, stop writing into `src/` from tests) and rerun.
 - `pytest-all-skipped` or zero tests: something is skipping or not collecting tests. Find it; do not add more tests just to pad the count.
 - `[frozen-path]`: you touched the perimeter. Revert that file.
 - `[spec-digest-drift]`: you changed code a spec covers. Re-check the spec against the new behavior, then update the anchor.

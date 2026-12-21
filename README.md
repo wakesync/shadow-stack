@@ -178,7 +178,7 @@ SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all 
 uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json
 ```
 
-The patch guard defaults to `CI=true` even locally and fails with `INFRA_FAIL` without a trusted base. See [AGENTS.md](AGENTS.md) for the mode router and module boundaries and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
+The patch guard defaults to `CI=true` even locally: standalone `patch-guard` prints `INFRA_FAIL` without a trusted base, and `gate all` records `[gate:patch_guard] FAILED`. See [AGENTS.md](AGENTS.md) for the mode router and module boundaries and [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
 
 ### Approving frozen-path changes
 
