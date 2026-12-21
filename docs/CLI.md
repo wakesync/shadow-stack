@@ -8,7 +8,7 @@ Every command, flag, and `shadow-stack.toml` table, checked against `src/shadow_
 - [Command index](#command-index)
 - [Core commands](#core-commands): `init`, `doctor`, `plan`, `gate`, `hygiene`, `vacuity`, `drift`, `contracts`, `replay`, `patch-guard`, `loop`
 - [Coordination commands](#coordination-commands): `wave`, `lane`, `sequence`, `review`, `waive`
-- [Wave 3 honesty packs](#wave-3-honesty-packs): `quint-pack`, `conform`, `lean-pack`, `dafny-pack`, `rust`, `structural`, `arch`, `verifier-intent`, `properties`
+- [Wave 3 honesty packs](#wave-3-honesty-packs): `quint-pack`, `conform`, `lean-pack`, `dafny-pack`, `rust`, `structural`, `arch`, `docs`, `verifier-intent`, `properties`
 - [Configuration reference](#configuration-reference)
 
 ## Global options and conventions
@@ -20,7 +20,7 @@ shadow-stack [--root DIR] [--config PATH] [--version] <command> ...
 - `--root` defaults to `.`. `--config` defaults to `<root>/shadow-stack.toml`. Both go before the command.
 - In a repo that pins dev tools with uv, run `uv run --locked shadow-stack ...` so the pinned `ruff`, `pyright`, `pytest` come first on `PATH`.
 - `init`, `gate --verify-receipt`, `lane`, and `properties` do not require `shadow-stack.toml`.
-- Missing or invalid required config exits `1`, usually with `config error:` on stderr. `doctor` reports it in its own output. `lean-pack`, `dafny-pack`, `structural`, `arch`, and `verifier-intent` emit JSON on stdout; `wave` and `sequence` print `<action>: ...` on stderr.
+- Missing or invalid required config exits `1`, usually with `config error:` on stderr. `doctor` reports it in its own output. `lean-pack`, `dafny-pack`, `structural`, `arch`, `docs`, and `verifier-intent` emit JSON on stdout; `wave` and `sequence` print `<action>: ...` on stderr.
 - The CLI suppresses bytecode writes. Use `doctor --fix` for existing cache artifacts.
 - Verdicts are `PASSED`, `FAILED`, or `INFRA_FAIL`. Missing tools, timeouts, unreadable input, and blocked dependencies are never passes.
 
@@ -51,6 +51,7 @@ shadow-stack [--root DIR] [--config PATH] [--version] <command> ...
 | `rust` | Rust test, Clippy, Verus, Kani, DST evidence | `0` ok, `1` failed, `124` timeout, `127` missing tool |
 | `structural` | ast-grep / Opengrep rule packs | `0` ok, `1` otherwise |
 | `arch` | Two-sided architecture matrix | `0` ok, `1` otherwise |
+| `docs` | Local Markdown links and index coverage | `0` ok, `1` otherwise |
 | `verifier-intent` | Classify, create, verify frozen-path intent | `0` ok, `1` error |
 | `properties` | Solid Property Libraries | `0` ok, `1` otherwise |
 
@@ -302,6 +303,22 @@ shadow-stack arch check [--json]
 
 Each immediate module or directory under `src_root/package` is a layer. Fails on imports not allowed in `[arch.layers]`, on unknown modules (`fail_on_unknown`), and on allowed edges that are never used (`fail_on_unused_edges`). Static imports count, including inside functions; `.py` and `.pyi` only.
 
+Optional per-layer tables under `[arch]` map layer names to lists. `forbidden_imports`
+blocks modules and their descendants. `allowed_external_imports` permits only listed
+external top-level packages; `__future__` is automatically allowed unless explicitly
+forbidden. `forbidden_loads` blocks builtin references. `forbidden_calls` accepts
+builtin names and canonical import targets such as `datetime.datetime.now` and
+`time.time`, including simple aliases. These are static checks, not runtime enforcement.
+
+### `shadow-stack docs check [--json]`
+
+Checks local Markdown links in `[docs]` `scan_paths` and `indexes`. Exit 0 means
+no violations. Configured paths must exist and be repository-relative. With
+`require_indexed = true`, Markdown pages under `docs_dir` must appear in at least
+one index unless matched by an `ignore_unindexed` repository-relative glob
+(`**` spans directories). `fail_on_symlink` rejects symlinks during traversal
+and link checks. Repository escapes always fail.
+
 ### `shadow-stack verifier-intent`
 
 ```bash
@@ -527,6 +544,24 @@ fail_on_unused_edges = true
 __init__ = []
 cli = ["core"]                      # or ["*"] for any known layer
 core = []
+
+# Optional per-layer restrictions (examples)
+[arch.forbidden_imports]
+core = ["subprocess"]
+[arch.allowed_external_imports]
+core = ["time"]
+[arch.forbidden_loads]
+core = ["open"]
+[arch.forbidden_calls]
+core = ["time.time"]
+
+[docs]
+docs_dir = "docs"
+scan_paths = ["README.md", "CONTRIBUTING.md", "docs"]
+indexes = ["README.md", "CONTRIBUTING.md"]
+require_indexed = true
+ignore_unindexed = []
+fail_on_symlink = true
 
 [properties]
 enabled = ["exclusive_lease"]
